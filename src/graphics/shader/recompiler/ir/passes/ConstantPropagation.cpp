@@ -228,6 +228,354 @@ bool FoldBitCast(Inst& inst, ValueOpcode reverse) {
 	return false;
 }
 
+// 16-bit lane plumbing. Guest 16-bit results are merged into 32-bit registers (And/Shl/Or) and read
+// back with BitFieldUExtract, so a chain of f16 ops repacks its halves after every instruction.
+// Known-zero bits and the bits a consumer demands let those reads see the written half directly.
+// KYTY_LANE_FOLDS=0 disables these folds (diagnostic; the program store keeps what it compiled).
+bool LaneFoldsEnabled() {
+	static const bool enabled = [] {
+		const char* value = std::getenv("KYTY_LANE_FOLDS");
+		return value == nullptr || value[0] != '0';
+	}();
+	return enabled;
+}
+
+constexpr uint32_t LaneFoldDepth = 6;
+
+uint32_t FieldMask(uint32_t count) {
+	return count >= 32u ? UINT32_MAX : (uint32_t {1} << count) - 1u;
+}
+
+bool ImmediateField(const Inst& inst, uint32_t& offset, uint32_t& count) {
+	const auto off = Arg(inst, 1);
+	const auto cnt = Arg(inst, 2);
+	if (!IsImmediate(off, Type::U32) || !IsImmediate(cnt, Type::U32) || cnt.U32() == 0u ||
+	    off.U32() > 32u || cnt.U32() > 32u - off.U32()) {
+		return false;
+	}
+	offset = off.U32();
+	count  = cnt.U32();
+	return true;
+}
+
+// Bits of a U32 value that are zero whatever the inputs.
+uint32_t KnownZeroBits(Value value, uint32_t depth = 0) {
+	if (IsImmediate(value, Type::U32)) {
+		return ~value.U32();
+	}
+	const auto* inst = value.TryInstruction();
+	if (inst == nullptr || depth >= LaneFoldDepth) {
+		return 0u;
+	}
+	const auto shift_amount = [&](uint32_t& shift) {
+		const auto amount = Arg(*inst, 1);
+		if (!IsImmediate(amount, Type::U32) || amount.U32() >= 32u) return false;
+		shift = amount.U32();
+		return true;
+	};
+	uint32_t shift = 0;
+	switch (inst->GetOpcode()) {
+		case ValueOpcode::BitwiseAnd32:
+			return KnownZeroBits(Arg(*inst, 0), depth + 1) | KnownZeroBits(Arg(*inst, 1), depth + 1);
+		case ValueOpcode::BitwiseOr32:
+		case ValueOpcode::BitwiseXor32:
+			return KnownZeroBits(Arg(*inst, 0), depth + 1) & KnownZeroBits(Arg(*inst, 1), depth + 1);
+		case ValueOpcode::SelectU32:
+			return KnownZeroBits(Arg(*inst, 1), depth + 1) & KnownZeroBits(Arg(*inst, 2), depth + 1);
+		case ValueOpcode::ShiftLeftLogical32:
+			if (!shift_amount(shift)) return 0u;
+			return (KnownZeroBits(Arg(*inst, 0), depth + 1) << shift) | FieldMask(shift);
+		case ValueOpcode::ShiftRightLogical32:
+			if (!shift_amount(shift)) return 0u;
+			return (KnownZeroBits(Arg(*inst, 0), depth + 1) >> shift) | ~(UINT32_MAX >> shift);
+		case ValueOpcode::BitFieldUExtract: {
+			uint32_t offset = 0;
+			uint32_t count  = 0;
+			if (!ImmediateField(*inst, offset, count)) return 0u;
+			const auto mask = FieldMask(count);
+			return ~mask | ((KnownZeroBits(Arg(*inst, 0), depth + 1) >> offset) & mask);
+		}
+		case ValueOpcode::ConvertU32U16: return 0xffff0000u;
+		case ValueOpcode::ConvertU32U8: return 0xffffff00u;
+		default: return 0u;
+	}
+}
+
+// A value equal to `value` on the `demanded` bits, looking through masks and merges that only
+// change other bits. Never exposes the packed ancillary builtin (its raw consumers are unsupported).
+Value SimplifyDemanded(Value value, uint32_t demanded, uint32_t depth = 0) {
+	const auto* inst = value.TryInstruction();
+	if (inst == nullptr || depth >= LaneFoldDepth) {
+		return value;
+	}
+	Value next;
+	switch (inst->GetOpcode()) {
+		case ValueOpcode::BitwiseAnd32:
+			for (uint32_t arm = 0; arm < 2u && next.IsEmpty(); ++arm) {
+				const auto mask = Arg(*inst, arm);
+				if (IsImmediate(mask, Type::U32) && (mask.U32() & demanded) == demanded) {
+					next = Arg(*inst, arm ^ 1u);
+				}
+			}
+			break;
+		case ValueOpcode::BitwiseOr32:
+		case ValueOpcode::BitwiseXor32:
+			for (uint32_t arm = 0; arm < 2u && next.IsEmpty(); ++arm) {
+				if ((KnownZeroBits(Arg(*inst, arm)) & demanded) == demanded) {
+					next = Arg(*inst, arm ^ 1u);
+				}
+			}
+			break;
+		case ValueOpcode::BitFieldUExtract:
+		case ValueOpcode::BitFieldSExtract: {
+			uint32_t offset = 0;
+			uint32_t count  = 0;
+			if (ImmediateField(*inst, offset, count) && offset == 0u &&
+			    (FieldMask(count) & demanded) == demanded) {
+				next = Arg(*inst, 0);
+			}
+			break;
+		}
+		default: break;
+	}
+	if (next.IsEmpty()) {
+		return value;
+	}
+	if (const auto* source = next.TryInstruction();
+	    source != nullptr && source->GetOpcode() == ValueOpcode::GetBuiltin) {
+		return value;
+	}
+	return SimplifyDemanded(next, demanded, depth + 1);
+}
+
+bool IsLaneWiseF16x2(ValueOpcode opcode) {
+	return opcode == ValueOpcode::FPAdd16x2 || opcode == ValueOpcode::FPMul16x2 ||
+	       opcode == ValueOpcode::FPFma16x2 || opcode == ValueOpcode::FPClamp16x2;
+}
+
+uint32_t LaneMask(uint32_t bits) {
+	return ((bits & 0x0000ffffu) != 0u ? 0x0000ffffu : 0u) | ((bits & 0xffff0000u) != 0u ? 0xffff0000u : 0u);
+}
+
+// Bits of a U32 result its users read (UINT32_MAX when unknown).
+uint32_t DemandedBits(const Inst& inst, uint32_t depth = 0) {
+	if (depth >= LaneFoldDepth) {
+		return UINT32_MAX;
+	}
+	uint32_t demanded = 0;
+	for (const auto& use: inst.Uses()) {
+		const auto& user = *use.user;
+		uint32_t    bits = UINT32_MAX;
+		uint32_t    offset = 0;
+		uint32_t    count  = 0;
+		switch (user.GetOpcode()) {
+			case ValueOpcode::BitwiseAnd32: {
+				const auto mask = Arg(user, use.operand ^ 1u);
+				if (IsImmediate(mask, Type::U32)) bits = mask.U32();
+				break;
+			}
+			case ValueOpcode::BitFieldUExtract:
+			case ValueOpcode::BitFieldSExtract:
+				if (use.operand == 0u && ImmediateField(user, offset, count)) {
+					bits = FieldMask(count) << offset;
+				}
+				break;
+			case ValueOpcode::ShiftLeftLogical32:
+			case ValueOpcode::ShiftRightLogical32: {
+				const auto amount = Arg(user, 1);
+				if (use.operand == 0u && IsImmediate(amount, Type::U32) && amount.U32() < 32u) {
+					bits = user.GetOpcode() == ValueOpcode::ShiftLeftLogical32 ? UINT32_MAX >> amount.U32()
+					                                                          : UINT32_MAX << amount.U32();
+				}
+				break;
+			}
+			case ValueOpcode::ConvertU16U32: bits = 0x0000ffffu; break;
+			case ValueOpcode::ConvertU8U32: bits = 0x000000ffu; break;
+			default:
+				if (IsLaneWiseF16x2(user.GetOpcode())) bits = LaneMask(DemandedBits(user, depth + 1));
+				break;
+		}
+		demanded |= bits;
+		if (demanded == UINT32_MAX) break;
+	}
+	return demanded;
+}
+
+// Replaces argument `index` with a simpler value equal on the demanded bits.
+bool SimplifyDemandedArg(Inst& inst, size_t index, uint32_t demanded) {
+	const auto value = Arg(inst, index);
+	const auto simpler = SimplifyDemanded(value, demanded);
+	if (simpler == value) {
+		return false;
+	}
+	inst.SetArg(index, simpler);
+	return true;
+}
+
+// f32 -> f16 bits, round to nearest even (the guest's f16 inline constants, e.g. 1/(2*pi) = 0x3118).
+uint16_t F32ToF16BitsRte(float value) {
+	const auto bits = std::bit_cast<uint32_t>(value);
+	const auto sign = static_cast<uint16_t>((bits >> 16u) & 0x8000u);
+	const auto exponent = static_cast<int32_t>((bits >> 23u) & 0xffu);
+	auto mantissa = bits & 0x7fffffu;
+	if (exponent == 0xff) {
+		return static_cast<uint16_t>(sign | 0x7c00u | (mantissa != 0u ? 0x200u | (mantissa >> 13u) : 0u));
+	}
+	const int32_t half_exponent = exponent - 127 + 15;
+	if (half_exponent >= 31) {
+		return static_cast<uint16_t>(sign | 0x7c00u);
+	}
+	if (half_exponent <= 0) {
+		if (half_exponent < -10) {
+			return sign;
+		}
+		mantissa |= 0x800000u;
+		const auto shift = static_cast<uint32_t>(14 - half_exponent);
+		auto half = mantissa >> shift;
+		const auto rest = mantissa & ((uint32_t {1} << shift) - 1u);
+		const auto halfway = uint32_t {1} << (shift - 1u);
+		if (rest > halfway || (rest == halfway && (half & 1u) != 0u)) half++;
+		return static_cast<uint16_t>(sign | half);
+	}
+	auto half = (static_cast<uint32_t>(half_exponent) << 10u) | (mantissa >> 13u);
+	const auto rest = mantissa & 0x1fffu;
+	if (rest > 0x1000u || (rest == 0x1000u && (half & 1u) != 0u)) half++;
+	return static_cast<uint16_t>(sign | half);
+}
+
+float F16BitsToF32(uint16_t bits) {
+	const uint32_t sign = (bits & 0x8000u) << 16u;
+	const uint32_t exponent = (bits >> 10u) & 0x1fu;
+	uint32_t mantissa = bits & 0x3ffu;
+	if (exponent == 0x1fu) {
+		return std::bit_cast<float>(sign | 0x7f800000u | (mantissa << 13u));
+	}
+	if (exponent != 0u) {
+		return std::bit_cast<float>(sign | ((exponent + 112u) << 23u) | (mantissa << 13u));
+	}
+	if (mantissa == 0u) {
+		return std::bit_cast<float>(sign);
+	}
+	uint32_t e = 113u;
+	while ((mantissa & 0x400u) == 0u) {
+		mantissa <<= 1u;
+		e--;
+	}
+	return std::bit_cast<float>(sign | (e << 23u) | ((mantissa & 0x3ffu) << 13u));
+}
+
+void FoldLaneArgs(Inst& inst) {
+	if (!LaneFoldsEnabled()) {
+		return;
+	}
+	const auto opcode = inst.GetOpcode();
+	if (IsLaneWiseF16x2(opcode)) {
+		// Each result lane reads only the same lane of every source.
+		const auto lanes = LaneMask(DemandedBits(inst));
+		if (lanes != UINT32_MAX && lanes != 0u) {
+			for (size_t index = 0; index < inst.NumArgs(); ++index) SimplifyDemandedArg(inst, index, lanes);
+		}
+		return;
+	}
+	switch (opcode) {
+		case ValueOpcode::BitwiseAnd32:
+		case ValueOpcode::BitwiseOr32:
+		case ValueOpcode::BitwiseXor32:
+		case ValueOpcode::SelectU32: {
+			// Bitwise results (and select arms) read each source bit only for the same result bit.
+			const auto demanded = DemandedBits(inst);
+			if (demanded != UINT32_MAX && demanded != 0u) {
+				for (size_t index = opcode == ValueOpcode::SelectU32 ? 1u : 0u; index < inst.NumArgs(); ++index) {
+					SimplifyDemandedArg(inst, index, demanded);
+				}
+			}
+			return;
+		}
+		case ValueOpcode::ShiftLeftLogical32:
+		case ValueOpcode::ShiftRightLogical32: {
+			const auto amount = Arg(inst, 1);
+			if (IsImmediate(amount, Type::U32) && amount.U32() < 32u) {
+				SimplifyDemandedArg(inst, 0,
+				                    opcode == ValueOpcode::ShiftLeftLogical32 ? UINT32_MAX >> amount.U32()
+				                                                             : UINT32_MAX << amount.U32());
+			}
+			return;
+		}
+		case ValueOpcode::ConvertU16U32: SimplifyDemandedArg(inst, 0, 0x0000ffffu); return;
+		case ValueOpcode::ConvertU8U32: SimplifyDemandedArg(inst, 0, 0x000000ffu); return;
+		default: return;
+	}
+}
+
+// BitwiseAnd32 with an immediate mask: drop masks and merges the mask hides, and the mask itself
+// when the other bits are already zero. Returns true when the instruction changed.
+bool FoldLaneAnd(Inst& inst) {
+	if (!LaneFoldsEnabled()) {
+		return false;
+	}
+	for (uint32_t arm = 0; arm < 2u; ++arm) {
+		const auto mask = Arg(inst, arm);
+		if (!IsImmediate(mask, Type::U32)) continue;
+		const bool simplified = SimplifyDemandedArg(inst, arm ^ 1u, mask.U32());
+		const auto value      = Arg(inst, arm ^ 1u);
+		if ((~mask.U32() & ~KnownZeroBits(value)) == 0u) {
+			Replace(inst, value);
+			return true;
+		}
+		return simplified;
+	}
+	return false;
+}
+
+// BitFieldU/SExtract with an immediate field: read through shifts, nested extracts and merges.
+// Returns true when the instruction changed.
+bool FoldLaneExtract(Inst& inst) {
+	if (!LaneFoldsEnabled()) {
+		return false;
+	}
+	uint32_t offset = 0;
+	uint32_t count  = 0;
+	if (!ImmediateField(inst, offset, count)) {
+		return false;
+	}
+	if (SimplifyDemandedArg(inst, 0, FieldMask(count) << offset)) {
+		return true;
+	}
+	if (const auto* source = Arg(inst, 0).TryInstruction(); source != nullptr) {
+		const auto amount = source->NumArgs() > 1u ? Arg(*source, 1) : Value {};
+		const bool shift  = IsImmediate(amount, Type::U32) && amount.U32() < 32u;
+		uint32_t   inner_offset = 0;
+		uint32_t   inner_count  = 0;
+		uint32_t   new_offset   = 0;
+		bool       through      = false;
+		if (shift && source->GetOpcode() == ValueOpcode::ShiftLeftLogical32 && offset >= amount.U32()) {
+			new_offset = offset - amount.U32();
+			through    = true;
+		} else if (shift && source->GetOpcode() == ValueOpcode::ShiftRightLogical32 &&
+		           offset + count + amount.U32() <= 32u) {
+			new_offset = offset + amount.U32();
+			through    = true;
+		} else if ((source->GetOpcode() == ValueOpcode::BitFieldUExtract ||
+		            source->GetOpcode() == ValueOpcode::BitFieldSExtract) &&
+		           ImmediateField(*source, inner_offset, inner_count) && offset + count <= inner_count) {
+			new_offset = inner_offset + offset;
+			through    = true;
+		}
+		if (through) {
+			const auto value = Arg(*source, 0);
+			inst.SetArg(0, value);
+			inst.SetArg(1, Value(new_offset));
+			return true;
+		}
+	}
+	if (inst.GetOpcode() == ValueOpcode::BitFieldUExtract && offset == 0u &&
+	    (KnownZeroBits(Arg(inst, 0)) | FieldMask(count)) == UINT32_MAX) {
+		Replace(inst, Arg(inst, 0));
+		return true;
+	}
+	return false;
+}
+
 bool FoldCompositeExtract(Inst& inst, ValueOpcode construct, size_t components) {
 	const auto composite = Arg(inst, 0);
 	const auto index     = Arg(inst, 1);
@@ -300,6 +648,8 @@ void FoldInstruction(Block& block, Block::iterator instruction,
 			}
 			return;
 		case ValueOpcode::SelectU32:
+			if (!FoldSelect(inst)) FoldLaneArgs(inst);
+			return;
 		case ValueOpcode::SelectF32: FoldSelect(inst); return;
 		case ValueOpcode::FPCmpClass32: {
 			const auto mask = Arg(inst, 1);
@@ -376,6 +726,9 @@ void FoldInstruction(Block& block, Block::iterator instruction,
 					}
 				}
 			}
+			if (!IsImmediate(value, Type::U32) && FoldLaneExtract(inst)) {
+				return;
+			}
 			if (!IsImmediate(value, Type::U32) || !IsImmediate(offset, Type::U32) ||
 			    !IsImmediate(count, Type::U32) || offset.U32() > 32u ||
 			    count.U32() > 32u - offset.U32()) {
@@ -403,9 +756,34 @@ void FoldInstruction(Block& block, Block::iterator instruction,
 			const auto value = Arg(inst, 0);
 			if (IsImmediate(value, Type::U32)) {
 				Replace(inst, Value(static_cast<uint16_t>(value.U32())));
+			} else {
+				FoldLaneArgs(inst);
 			}
 			return;
 		}
+		case ValueOpcode::ConvertF16F32: {
+			if (!LaneFoldsEnabled()) return;
+			const auto value = Arg(inst, 0);
+			if (IsImmediate(value, Type::F32)) {
+				Replace(inst, Value::F16(F32ToF16BitsRte(value.F32Value())));
+			} else if (const auto* producer = value.TryInstruction();
+			           producer != nullptr && producer->GetOpcode() == ValueOpcode::ConvertF32F16) {
+				// f16 -> f32 is exact, so converting back returns the original half.
+				Replace(inst, Arg(*producer, 0));
+			}
+			return;
+		}
+		case ValueOpcode::ConvertF32F16: {
+			const auto value = Arg(inst, 0);
+			if (LaneFoldsEnabled() && IsImmediate(value, Type::F16)) {
+				Replace(inst, Value::F32(F16BitsToF32(value.F16Bits())));
+			}
+			return;
+		}
+		case ValueOpcode::FPAdd16x2:
+		case ValueOpcode::FPMul16x2:
+		case ValueOpcode::FPFma16x2:
+		case ValueOpcode::FPClamp16x2: FoldLaneArgs(inst); return;
 		case ValueOpcode::ConvertU32U16: {
 			const auto value = Arg(inst, 0);
 			if (IsImmediate(value, Type::U16)) {
@@ -549,6 +927,8 @@ void FoldInstruction(Block& block, Block::iterator instruction,
 				const auto shift = Arg(inst, 1);
 				if (IsImmediate(shift, Type::U32) && (shift.U32() & 31u) == 0u) {
 					Replace(inst, Arg(inst, 0));
+				} else {
+					FoldLaneArgs(inst);
 				}
 			}
 			return;
@@ -561,6 +941,8 @@ void FoldInstruction(Block& block, Block::iterator instruction,
 				const auto shift = Arg(inst, 1);
 				if (IsImmediate(shift, Type::U32) && (shift.U32() & 31u) == 0u) {
 					Replace(inst, Arg(inst, 0));
+				} else {
+					FoldLaneArgs(inst);
 				}
 			}
 			return;
@@ -592,7 +974,7 @@ void FoldInstruction(Block& block, Block::iterator instruction,
 			return;
 		case ValueOpcode::BitwiseAnd32:
 			if (FoldU32(inst, [](uint32_t a, uint32_t b) { return a & b; }) ||
-			    ReplaceBinaryIdentity(inst, Type::U32, UINT32_MAX)) return;
+			    ReplaceBinaryIdentity(inst, Type::U32, UINT32_MAX) || FoldLaneAnd(inst)) return;
 			for (uint32_t arm = 0; arm < 2u; ++arm) {
 				const auto mask = Arg(inst, arm);
 				if (!IsImmediate(mask, Type::U32)) continue;
@@ -616,6 +998,7 @@ void FoldInstruction(Block& block, Block::iterator instruction,
 				    {Value(&*masked), shift})));
 				return;
 			}
+			FoldLaneArgs(inst);
 			return;
 		case ValueOpcode::BitwiseAnd64:
 			if (!FoldU64(inst, [](uint64_t a, uint64_t b) { return a & b; })) {
@@ -626,8 +1009,9 @@ void FoldInstruction(Block& block, Block::iterator instruction,
 		case ValueOpcode::BitwiseXor32:
 			if (!FoldU32(inst, [opcode = inst.GetOpcode()](uint32_t a, uint32_t b) {
 				    return opcode == ValueOpcode::BitwiseOr32 ? a | b : a ^ b;
-			    })) {
-				ReplaceBinaryIdentity(inst, Type::U32, 0u);
+			    }) &&
+			    !ReplaceBinaryIdentity(inst, Type::U32, 0u)) {
+				FoldLaneArgs(inst);
 			}
 			return;
 		case ValueOpcode::BitwiseNot32: {
