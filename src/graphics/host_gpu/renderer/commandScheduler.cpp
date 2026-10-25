@@ -256,17 +256,20 @@ void DumpDeviceFault(vk::Device device) {
 // back without waiting after every Submit and accumulated per (kind, hash_a, hash_b). Every few
 // seconds the top keys by total GPU time are printed. The begin/end timestamps are
 // top-of-pipe/bottom-of-pipe, so back-to-back commands that overlap on the GPU are each charged for
-// the overlap; the sum can exceed the real GPU-busy time.
+// the overlap; the sum can exceed the real GPU-busy time. A second summary groups the same samples by
+// (kind, first colour target extent), so whole passes (scene, shadows, post) can be compared.
 constexpr uint32_t GPU_TIMING_PAIRS      = 16384;
 constexpr uint32_t GPU_TIMING_READ_CHUNK = 256;
 constexpr double   GPU_TIMING_WINDOW_SEC = 5.0;
 constexpr size_t   GPU_TIMING_TOP        = 20;
+constexpr size_t   GPU_TIMING_TOP_TARGET = 16;
 
 struct GpuTimingSlot {
 	const char* kind   = nullptr;
 	uint64_t    hash_a = 0;
 	uint64_t    hash_b = 0;
 	uint64_t    info   = 0;
+	uint32_t    extent = 0; // width << 16 | height of the first colour target, 0 = none
 };
 
 struct GpuTimingAccum {
@@ -275,7 +278,8 @@ struct GpuTimingAccum {
 	uint64_t info     = 0;
 };
 
-using GpuTimingKey = std::tuple<std::string, uint64_t, uint64_t>;
+using GpuTimingKey       = std::tuple<std::string, uint64_t, uint64_t>;
+using GpuTimingTargetKey = std::pair<std::string, uint32_t>;
 
 struct GpuTimingState {
 	std::mutex                            mutex;
@@ -294,6 +298,7 @@ struct GpuTimingState {
 	std::vector<GpuTimingSlot>            slots;
 	std::vector<uint64_t>                 results;
 	std::map<GpuTimingKey, GpuTimingAccum> accum;
+	std::map<GpuTimingTargetKey, GpuTimingAccum> by_target;
 };
 
 GpuTimingState g_timing;
@@ -387,8 +392,23 @@ void GpuTimingReport() {
 		            static_cast<unsigned long long>(std::get<2>(key)),
 		            static_cast<unsigned long long>(acc.info));
 	}
+	std::vector<std::pair<const GpuTimingTargetKey*, const GpuTimingAccum*>> targets;
+	for (const auto& [key, acc]: g_timing.by_target) {
+		targets.emplace_back(&key, &acc);
+	}
+	std::sort(targets.begin(), targets.end(),
+	          [](const auto& l, const auto& r) { return l.second->total_ms > r.second->total_ms; });
+	for (size_t i = 0; i < targets.size() && i < GPU_TIMING_TOP_TARGET; i++) {
+		const GpuTimingTargetKey& key = *targets[i].first;
+		const GpuTimingAccum&     acc = *targets[i].second;
+		std::printf("NHL27GPU: target %s %ux%u %.2f ms %.1f%% n=%llu\n", key.first.c_str(),
+		            key.second >> 16u, key.second & 0xffffu, acc.total_ms,
+		            g_timing.total_ms > 0.0 ? 100.0 * acc.total_ms / g_timing.total_ms : 0.0,
+		            static_cast<unsigned long long>(acc.count));
+	}
 	std::fflush(stdout);
 	g_timing.accum.clear();
+	g_timing.by_target.clear();
 	g_timing.total_ms     = 0.0;
 	g_timing.samples      = 0;
 	g_timing.dropped      = 0;
@@ -416,11 +436,14 @@ void GpuTimingPollLocked() {
 			const auto&    slot = g_timing.slots[first + done];
 			const uint64_t diff = (r[2] - r[0]) & g_timing.valid_mask;
 			const double   ms   = static_cast<double>(diff) * g_timing.period_ns * 1e-6;
-			auto&          acc  = g_timing.accum[GpuTimingKey {
-                slot.kind != nullptr ? slot.kind : "?", slot.hash_a, slot.hash_b}];
+			const char*    kind = slot.kind != nullptr ? slot.kind : "?";
+			auto&          acc  = g_timing.accum[GpuTimingKey {kind, slot.hash_a, slot.hash_b}];
 			acc.total_ms += ms;
 			acc.count++;
 			acc.info = slot.info;
+			auto& target = g_timing.by_target[GpuTimingTargetKey {kind, slot.extent}];
+			target.total_ms += ms;
+			target.count++;
 			g_timing.total_ms += ms;
 			g_timing.samples++;
 		}
@@ -438,7 +461,7 @@ void GpuTimingPollLocked() {
 
 // Returns the slot index + 1, or 0 when timing is off or the sample is dropped.
 uint32_t GpuTimingBegin(GraphicContext& graphics, const CommandRecorder& cmd, const char* kind,
-                        uint64_t hash_a, uint64_t hash_b, uint64_t info) {
+                        uint64_t hash_a, uint64_t hash_b, uint64_t info, uint64_t aux) {
 	if (g_timing.initialized && !g_timing.available) {
 		return 0;
 	}
@@ -455,7 +478,7 @@ uint32_t GpuTimingBegin(GraphicContext& graphics, const CommandRecorder& cmd, co
 	}
 	const uint32_t slot = static_cast<uint32_t>(g_timing.head % GPU_TIMING_PAIRS);
 	g_timing.head++;
-	g_timing.slots[slot] = {kind, hash_a, hash_b, info};
+	g_timing.slots[slot] = {kind, hash_a, hash_b, info, static_cast<uint32_t>(aux)};
 	// The previous use of this pair has been read back (tail passed it), so the host reset is safe.
 	VULKAN_HPP_DEFAULT_DISPATCHER.vkResetQueryPool(static_cast<VkDevice>(g_timing.device),
 	                                               static_cast<VkQueryPool>(g_timing.pool), slot * 2u,
@@ -503,7 +526,7 @@ uint64_t BreadcrumbBegin(GraphicContext& graphics, const CommandRecorder& cmd, c
 			                         id);
 		}
 	}
-	const uint32_t timing = GpuTimingBegin(graphics, cmd, kind, hash_a, hash_b, info);
+	const uint32_t timing = GpuTimingBegin(graphics, cmd, kind, hash_a, hash_b, info, aux);
 	const uint32_t trace = GpuTraceCmdBegin(graphics, cmd, kind, hash_a, hash_b, info, aux);
 	return (static_cast<uint64_t>(trace) << 47u) | (static_cast<uint64_t>(timing & 0x7fffu) << 32u) | id;
 }
