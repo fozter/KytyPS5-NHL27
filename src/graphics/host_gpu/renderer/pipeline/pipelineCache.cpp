@@ -2090,12 +2090,22 @@ struct PipelineCache::ProgramCache {
 	}
 
 	std::unique_ptr<ProgramStore> store;
+	// The permutations loaded from the store (read-only after LoadStore): a stored program compiled
+	// again because its job was taken back (WaitForCompile) is not appended a second time, so the
+	// store does not grow with duplicates every boot. A new specialization of it is still stored.
+	std::unordered_map<ProgramKey, std::vector<ShaderRecompiler::IR::ResourceSpecialization>, ProgramKeyHash>
+	    store_specializations;
 
 	template <typename InputInfo>
 	void Store(const ProgramKey& key, const ShaderParams& params, const InputInfo& input_info,
 	           uint32_t                                            push_data_cursor,
 	           const ShaderRecompiler::IR::ResourceSpecialization& specialization) {
 		if (store == nullptr || replaying != nullptr) {
+			return;
+		}
+		if (const auto stored = store_specializations.find(key);
+		    stored != store_specializations.end() &&
+		    std::ranges::find(stored->second, specialization) != stored->second.end()) {
 			return;
 		}
 		StoredProgram program;
@@ -2190,6 +2200,9 @@ struct PipelineCache::ProgramCache {
 			job->push_data_cursor       = program.push_data_cursor;
 			job->specialization         = std::move(program.specialization);
 			job->stored                 = true;
+			if (job->specialization.has_value()) {
+				store_specializations[job->key].push_back(*job->specialization);
+			}
 			LockPrograms();
 			in_flight[job->key]++;
 			UnlockPrograms();
