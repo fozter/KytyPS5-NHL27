@@ -200,6 +200,39 @@ struct State {
 		const uint64_t defaults = EnvironmentMask();
 		mask.store(defaults, std::memory_order_relaxed);
 		ApplyCpuSets(defaults);
+		// A/B inside one run: KYTY_EXPERIMENT_ALTERNATE_BITS=<mask> (decimal, or 0x hex) and
+		// KYTY_EXPERIMENT_ALTERNATE=S turn those bits on in even S-second windows of the wall clock
+		// (Unix time / S) and off in odd ones, so a log with wall-clock times can be split into
+		// ON and OFF windows. Bits that change shader keys recompile on their first use per setting.
+		const char* bits_env   = std::getenv("KYTY_EXPERIMENT_ALTERNATE_BITS");
+		const char* period_env = std::getenv("KYTY_EXPERIMENT_ALTERNATE");
+		if (bits_env != nullptr && period_env != nullptr) {
+			const uint64_t bits   = std::strtoull(bits_env, nullptr, 0);
+			const uint64_t period = std::strtoull(period_env, nullptr, 10);
+			if (bits != 0 && period != 0) {
+				std::printf("Experiments: alternating bits 0x%" PRIx64 " every %" PRIu64 " s (defaults %" PRIu64 ")\n",
+				            bits, period, defaults);
+				std::fflush(stdout);
+				std::thread([this, defaults, bits, period] {
+					uint64_t last = defaults;
+					for (;;) {
+						const auto now = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::seconds>(
+						                                           std::chrono::system_clock::now().time_since_epoch())
+						                                           .count());
+						const uint64_t value = (now / period) % 2 == 0 ? (defaults | bits) : (defaults & ~bits);
+						if (value != last) {
+							mask.store(value, std::memory_order_relaxed);
+							ApplyCpuSets(value);
+							std::printf("Experiments: alternate mask %" PRIu64 " -> %" PRIu64 "\n", last, value);
+							std::fflush(stdout);
+							last = value;
+						}
+						std::this_thread::sleep_for(std::chrono::milliseconds(20));
+					}
+				}).detach();
+				return;
+			}
+		}
 		const char* path_env = std::getenv("KYTY_EXPERIMENT_FILE");
 		if (path_env == nullptr || path_env[0] == '\0') {
 			return;
