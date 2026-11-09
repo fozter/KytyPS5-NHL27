@@ -386,6 +386,40 @@ void TestInvariantIndirectImageMaterialization() {
         "malformed image table tracking was not transactional");
 }
 
+void CollectsDeepScalarPhiChainWithoutOverflowingTheCallStack() {
+  constexpr uint32_t depth = 4096;
+  Fixture fixture;
+  MemoryInfo root_memory;
+  root_memory.kind = ResourceKind::ScalarBuffer;
+  root_memory.offset = 12u;
+  const auto root = fixture.Buffer(
+      {fixture.UserData(0), fixture.UserData(1), fixture.UserData(2), fixture.UserData(3)});
+  auto word = fixture.Emit(ValueOpcode::ReadConstBuffer, {root, Value(12u)},
+                           fixture.AddMemory(root_memory, 0x1000));
+  for (uint32_t i = 0; i < depth; ++i) {
+    auto *loop = fixture.AddBlock();
+    fixture.block->AddBranch(loop);
+    loop->AddBranch(loop);
+    auto &phi = loop->AppendNewInst(ValueOpcode::Phi, {},
+                                    static_cast<uint64_t>(Type::U32));
+    phi.AddPhiOperand(fixture.block, word);
+    phi.AddPhiOperand(loop, Value(&phi));
+    fixture.block = loop;
+    word = Value(&phi);
+  }
+  const auto handle =
+      fixture.Buffer({word, Value(0u), Value(64u), Value(0u)}, 0x1010);
+  MemoryInfo memory;
+  memory.kind = ResourceKind::Buffer;
+  fixture.Emit(ValueOpcode::LoadBufferU32,
+               {handle, Value(0u), Value(0u), Value(0u), Value(true)},
+               fixture.AddMemory(memory, 0x1020));
+  fixture.PlanAndTrack();
+  Check(fixture.program.srt_plan_complete && fixture.program.srt_reads.size() == 1u &&
+            fixture.program.info.buffers.size() == 1u,
+        "deep scalar phi chain did not retain its root scalar read");
+}
+
 void TestBoundedImageViewEligibility() {
   using Type = Libs::Graphics::Prospero::ImageType;
   auto fixture = MakeIndirectImageFixture(false, 48u, 0u, 16u);
@@ -4078,6 +4112,7 @@ int main() {
     Run("live shader data collection", TestLiveShaderDataCollection);
     Run("resource limit", TestResourceLimitIsTransactional);
     Run("malformed memory kinds", TestMalformedMemoryKindsRejected);
+    Run("deep scalar phi chain", CollectsDeepScalarPhiChainWithoutOverflowingTheCallStack);
   } catch (const std::exception &exception) {
     std::cerr << "resource tracking test failed: " << exception.what() << '\n';
     return 1;
