@@ -445,6 +445,10 @@ function(add_kyty_full_emulator_test target source)
 	target_include_directories(${target} PRIVATE ${inc_headers})
 	if (WIN32)
 		target_link_libraries(${target} iphlpapi)
+		# The tests drive a whole RenderContext (plus deep inlined checking code)
+		# on the main thread; the 1 MiB default reserve overflows (c00000fd in
+		# CheckComparisonDepthTexture under ThinLTO inlining).
+		target_link_options(${target} PRIVATE "/STACK:8388608")
 	endif()
 	if (KYTY_CLANG_CL)
 		target_link_libraries(${target} onecore)
