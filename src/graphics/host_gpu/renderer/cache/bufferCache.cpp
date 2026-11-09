@@ -1005,16 +1005,10 @@ bool BufferCache::DownloadBufferMemory(Buffer& buffer, uint64_t vaddr, uint64_t 
 	Common::DebugCounters::Add(Common::DebugCounters::Counter::BufferDownloadBytes, total_size);
 
 
-	auto [mapped, offset] = m_download_buffer.Map(total_size, 64);
-	std::unique_ptr<Buffer> temporary;
-	if (mapped == nullptr) {
-		temporary = std::make_unique<Buffer>(m_graphics, m_scheduler, MemoryUsage::Download, 0,
-		                                     vk::BufferUsageFlagBits::eTransferDst, total_size);
-		mapped = temporary->Mapped().data();
-	} else {
-		m_download_buffer.Commit();
-	}
-	const auto& download = temporary ? *temporary : m_download_buffer;
+	auto        download_reservation = m_download_buffer.MapDownload(total_size, 64);
+	auto*       mapped               = download_reservation.data;
+	const auto  offset               = download_reservation.offset;
+	auto&       download             = *download_reservation.buffer;
 	for (auto& copy: copies) {
 		copy.dstOffset += offset;
 	}
@@ -1035,7 +1029,7 @@ bool BufferCache::DownloadBufferMemory(Buffer& buffer, uint64_t vaddr, uint64_t 
 		}
 	}
 	auto publish = [this, mapped, offset, total_size, buffer_address, copies = copies, unmap_sequence,
-	                owner = std::move(temporary), snapshot = std::move(snapshot)]() mutable {
+	                owner = std::move(download_reservation.temporary), snapshot = std::move(snapshot)]() mutable {
 		(owner ? *owner : m_download_buffer).Invalidate(offset, total_size);
 		uint64_t at = 0;
 		for (const auto& copy: copies) {

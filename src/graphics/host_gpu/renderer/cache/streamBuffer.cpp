@@ -309,6 +309,20 @@ std::pair<uint8_t*, uint64_t> StreamBuffer::Map(uint64_t size, uint64_t alignmen
 	return {Mapped().data() + m_offset, m_offset};
 }
 
+StreamBuffer::Download StreamBuffer::MapDownload(uint64_t size, uint64_t alignment) {
+	if (const auto [data, offset] = Map(size, alignment); data != nullptr) {
+		Commit();
+		return {.buffer = this, .data = data, .offset = offset};
+	}
+	auto temporary =
+	    std::make_unique<Buffer>(Graphics(), Scheduler(), Usage(), 0, AllFlags, size);
+	auto* const buffer = temporary.get();
+	return {.buffer    = buffer,
+	        .data      = buffer->Mapped().data(),
+	        .offset    = 0,
+	        .temporary = std::move(temporary)};
+}
+
 void StreamBuffer::Commit() {
 	if (Usage() != MemoryUsage::Download && m_mapped_size != 0) {
 		Flush(m_offset, m_mapped_size);

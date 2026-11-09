@@ -2602,20 +2602,22 @@ bool TextureCache::DownloadImageMemory(ImageId id, bool tolerant_write) {
 	if (!image.SafeToDownload() || !CanDownload(image)) {
 		return false;
 	}
-	const auto range    = image.info.data;
-	auto&      download = m_buffer_cache.GetUtilityBuffer(MemoryUsage::Download);
-	auto [mapped, offset] =
-	    download.Map(range.size, std::max<uint64_t>(image.info.bytes_per_block, 4));
-	if (mapped == nullptr) {
-		EXIT("TextureCache: failed to map reusable download buffer\n");
+	const auto range = image.info.data;
+	auto       download =
+	    m_buffer_cache.GetUtilityBuffer(MemoryUsage::Download)
+	        .MapDownload(range.size, std::max<uint64_t>(image.info.bytes_per_block, 4));
+	if (download.data == nullptr) {
+		EXIT("TextureCache: download buffer is not host mapped\n");
 	}
-	download.Commit();
+	auto*      mapped          = download.data;
+	const auto offset          = download.offset;
+	auto*      download_buffer = download.buffer;
 	if (!LibKernel::Memory::TryReadBacking(range.address, mapped, range.size)) {
 		return false;
 	}
-	download.Flush(offset, range.size);
+	download_buffer->Flush(offset, range.size);
 
-	DownloadImage(image, download, offset, range.size, image.info.resources.levels);
+	DownloadImage(image, *download_buffer, offset, range.size, image.info.resources.levels);
 	Common::DebugCounters::Add(Common::DebugCounters::Counter::TextureDownloadBytes, range.size);
 	vk::BufferMemoryBarrier barrier {};
 	barrier.srcAccessMask = vk::AccessFlagBits::eMemoryWrite | vk::AccessFlagBits::eTransferWrite |
@@ -2623,7 +2625,7 @@ bool TextureCache::DownloadImageMemory(ImageId id, bool tolerant_write) {
 	barrier.dstAccessMask = vk::AccessFlagBits::eHostRead;
 	barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
 	barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-	barrier.buffer              = download.Handle();
+	barrier.buffer              = download_buffer->Handle();
 	barrier.offset              = offset;
 	barrier.size                = range.size;
 	m_scheduler.EndRendering();
@@ -2632,8 +2634,9 @@ bool TextureCache::DownloadImageMemory(ImageId id, bool tolerant_write) {
 	                                               1, &barrier, 0, nullptr);
 	// Only what is still mapped by then (unmaps no longer wait for the publish).
 	const auto unmap_sequence = m_scheduler.Context().UnmapSequence();
-	m_scheduler.DeferPriorityOperation([this, &download, range, mapped, offset, tolerant_write, unmap_sequence] {
-		download.Invalidate(offset, range.size);
+	m_scheduler.DeferPriorityOperation([this, download_buffer, owner = std::move(download.temporary), range, mapped, offset, tolerant_write, unmap_sequence] {
+		(void)owner;
+		download_buffer->Invalidate(offset, range.size);
 		m_scheduler.Context().WriteUnlessUnmapped(
 		    unmap_sequence, range.address, range.size, [&](uint64_t address, uint64_t bytes) {
 			    const auto* data = static_cast<const uint8_t*>(mapped) + (address - range.address);

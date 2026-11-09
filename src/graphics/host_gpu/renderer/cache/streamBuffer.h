@@ -6,6 +6,7 @@
 #include "graphics/host_gpu/vulkanCommon.h"
 
 #include <cstdint>
+#include <memory>
 #include <optional>
 #include <span>
 #include <utility>
@@ -107,8 +108,16 @@ public:
 	StreamBuffer(GraphicContext& graphics, CommandScheduler& scheduler, MemoryUsage usage,
 	             uint64_t size);
 
+	struct Download {
+		Buffer*                 buffer = nullptr;
+		uint8_t*                data   = nullptr;
+		uint64_t                offset = 0;
+		std::unique_ptr<Buffer> temporary;
+	};
+
 	[[nodiscard]] std::pair<uint8_t*, uint64_t> Map(uint64_t size, uint64_t alignment = 0,
 	                                                bool allow_wait = true);
+	[[nodiscard]] Download                      MapDownload(uint64_t size, uint64_t alignment = 0);
 	void                                        Commit();
 	[[nodiscard]] uint64_t Copy(const void* source, uint64_t size, uint64_t alignment = 0);
 	// Advances whenever Map() wraps around to the start: data committed in the current lap stays
