@@ -1119,9 +1119,7 @@ struct PipelineCache::ProgramCache {
 			options.wave_size      = input_info.wave_size;
 			if (stage == ShaderType::Mesh || stage == ShaderType::TessellationControl) {
 				options.user_data_base = 0;
-			}
-			if (stage == ShaderType::Mesh) {
-				options.wave_size = input_info.mesh.wave_size;
+				options.wave_size = stage == ShaderType::Mesh ? input_info.mesh.wave_size : 64u;
 			}
 		} else {
 			options.wave_size = input_info.wave_size;

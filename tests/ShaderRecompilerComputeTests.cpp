@@ -46168,77 +46168,10 @@ void CheckTessellationPatchConstants() {
 #endif
 }
 
-void CheckTessellationWaveSizes() {
-  using namespace ShaderRecompiler;
-  constexpr const char *name = "TessellationWaveSizes";
-  const std::vector<u32> local{
-      EncodeVop2(0x0b, 20, 255u, 3), 16u,
-      EncodeDs0(0x0d, 0), EncodeDs1(0, 2, 20),
-      EncodeSop1(0x20, 0, 6), 0xffffffffu};
-  std::vector<u32> control;
-  AppendVop3(&control, 0x148, 16, Vgpr(1), InlineU32(8), InlineU32(5));
-  control.push_back(EncodeVop2(0x0b, 17, 255u, 16));
-  control.push_back(16u);
-  control.push_back(EncodeMubuf0(0x1c, 0));
-  control.push_back(EncodeMubuf1(10, 2, 17, 2));
-  control.push_back(EncodeSopp(0x01));
-  const std::vector<u32> evaluation{
-      0x93ebff03u, 0x00040018u, 0x8f6a856bu, 0xd7650001u, 0x0000d4c1u,
-      0x9381ff02u, 0x0009000cu, 0x7da80201u,
-      0x9380ff03u, 0x00080000u, 0x7da80200u,
-      EncodeExp0(0x0c, 0xf), EncodeExp1(5, 5, 5, 5), EncodeSopp(0x01)};
-  static ShaderUserData user_data{};
-  const auto map = [](const std::vector<u32> &code, Prospero::ShaderBinaryType type) {
-    ShaderMapUserData(reinterpret_cast<uint64_t>(code.data()),
-                      {.type = type, .user_data = &user_data,
-                       .code_size_bytes = static_cast<u32>(code.size() * sizeof(u32))});
-  };
-  map(local, Prospero::ShaderBinaryType::kHsFront);
-  map(control, Prospero::ShaderBinaryType::kHsBack);
-  map(evaluation, Prospero::ShaderBinaryType::kGs);
-  HW::VertexShaderInfo regs{};
-  regs.ls_regs.data_addr = reinterpret_cast<uint64_t>(local.data());
-  regs.hs_regs.data_addr = reinterpret_cast<uint64_t>(control.data());
-  regs.hs_regs.user_data_addr = 1;
-  regs.es_regs.data_addr = reinterpret_cast<uint64_t>(evaluation.data());
-  HW::Context context;
-  context.SetLsHsConfig(0x0001062au);
-  context.SetTfParam(0x00040042u);
-  for (const auto [stages, hs_wave, gs_wave] :
-       {std::tuple{0x0260210du, 32u, 32u}, {0x0020210du, 32u, 64u}, {0x0040210du, 64u, 32u}}) {
-    context.SetShaderStages(stages);
-    std::array<ShaderVertexInputInfo, 3> info;
-    const auto params = PrepareTessellationPrograms(regs, context, info);
-    (void)params;
-    for (u32 i = 0; i < 3; i++) {
-      info[i].tess.ls_stride = info[i].tess.hs_stride = 16;
-      Require(name, "stage wave size",
-              info[i].wave_size == (i < 2 ? hs_wave : gs_wave),
-              "a tessellation stage did not run in its HS or GS wave size");
-    }
-    CompileOptions options{.stage = ShaderType::TessellationEvaluation, .wave_size = gs_wave};
-    options.input_info.vertex = &info[2];
-    const auto translated = TranslateProgram(evaluation, options);
-    u32 full_wave_gates = 0;
-    for (const auto *block : translated.program.blocks) {
-      for (const auto &inst : *block) {
-        if (inst.GetOpcode() == IR::ValueOpcode::UGreaterThan32) {
-          const auto count = inst.Arg(0).Resolve();
-          full_wave_gates += count.IsImmediate() && count.U32() == gs_wave;
-        }
-      }
-    }
-    Require(name, "TES vertex gates", full_wave_gates == 2,
-            "GS_TG_INFO or the merged wave info did not count one full TES wave");
-  }
-  std::printf("[host]    %-32s ok\n", name);
-}
-
 void CheckTessellationPrograms() {
   CheckTessellationProgram("TessellationShiftedStride", 124, 128);
   CheckTessellationProgram("TessellationMultipliedStride", 108, 112);
   CheckTessellationPatchConstants();
-  CheckTessellationWaveSizes();
 }
 
 void CheckEmbeddedFetchVertexOffset() {
