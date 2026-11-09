@@ -1119,7 +1119,9 @@ struct PipelineCache::ProgramCache {
 			options.wave_size      = input_info.wave_size;
 			if (stage == ShaderType::Mesh || stage == ShaderType::TessellationControl) {
 				options.user_data_base = 0;
-				options.wave_size = stage == ShaderType::Mesh ? input_info.mesh.wave_size : 64u;
+			}
+			if (stage == ShaderType::Mesh) {
+				options.wave_size = input_info.mesh.wave_size;
 			}
 		} else {
 			options.wave_size = input_info.wave_size;
@@ -1831,7 +1833,8 @@ struct PipelineCache::ProgramCache {
 	      // signed-zero results; GLSL.std.450 alone does not order -0 below +0.
 	      profile {.maintenance8 = graphics.maintenance8_enabled,
 		           .native_float_min_max =
-		               graphics.physical_device_properties.vendorID == 0x1002u} {
+		               graphics.physical_device_properties.vendorID == 0x1002u,
+		           .relaxed_float = Config::RelaxedShaderFloatEnabled()} {
 		lookup_key.static_state.reserve(MaxStaticKeyWords);
 		ahead_key.static_state.reserve(MaxStaticKeyWords);
 		const char* timing = std::getenv("KYTY_PERF_RESOURCE_TIMING");

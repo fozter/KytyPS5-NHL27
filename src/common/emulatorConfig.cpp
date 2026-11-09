@@ -213,6 +213,10 @@ bool TessellationEnabled() {
 	return g_config->tessellation_enabled;
 }
 
+bool RelaxedShaderFloatEnabled() {
+	return g_config->relaxed_shader_float;
+}
+
 bool TrophyEnabled() {
 	return g_config->trophy_enabled;
 }

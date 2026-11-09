@@ -13,6 +13,7 @@ namespace Libs::Graphics::ShaderRecompiler::Spirv {
 struct Profile {
 	bool maintenance8         = false; // Dynamic texel offsets on image samples.
 	bool native_float_min_max = false; // NMin/NMax give the guest's NaN and signed-zero results.
+	bool relaxed_float        = false; // FMA contraction, native sin/cos, NMin/NMax med3.
 };
 
 inline constexpr Profile DefaultProfile {};

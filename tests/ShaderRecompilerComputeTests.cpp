@@ -1393,6 +1393,7 @@ struct BdaMapping {
 
 using ShaderProfile = ShaderRecompiler::Spirv::Profile;
 constexpr ShaderProfile Maintenance8Profile{.maintenance8 = true};
+constexpr ShaderProfile RelaxedFloatProfile{.maintenance8 = true, .relaxed_float = true};
 
 struct TestCase {
   const char *name = "";
@@ -2620,10 +2621,16 @@ public:
     const auto fixed_handle = fixed_download->Handle();
     const auto [oversized_download, oversized_offset] =
         fixed_download->Map(fixed_download->Size() + 4, 64, false);
+    const auto oversized_fallback =
+        fixed_download->MapDownload(fixed_download->Size() + 4, 64);
     const auto [download_probe, download_probe_offset] =
         fixed_download->Map(64, 64, false);
     Require("StreamBufferRing", "fixed download utility",
             oversized_download == nullptr && oversized_offset == 0 &&
+                oversized_fallback.temporary != nullptr &&
+                oversized_fallback.buffer == oversized_fallback.temporary.get() &&
+                oversized_fallback.data != nullptr &&
+                oversized_fallback.offset == 0 &&
                 download_probe != nullptr && download_probe_offset == 0 &&
                 &cache.GetUtilityBuffer(MemoryUsage::Download) ==
                     fixed_download &&
@@ -44814,6 +44821,70 @@ TestCase DispatcherIrreducibleControlFlow() {
 
 #include "ShaderRayTracingGpuTests.inc"
 
+// Relaxed float emits native min/max/med3 and drops the input denormal flush and the sin(-0)
+// fixup. Every input gives the same bits in both modes.
+TestCase RelaxedFloatNativeOps() {
+  constexpr u32 nan = 0x7fc00000u, one = 0x3f800000u, two = 0x40000000u, three = 0x40400000u;
+  // a, b, c, then min(a, b), max(a, b), min3, max3 and med3.
+  constexpr u32 cases[][8] = {
+      {two, three, one, two, three, one, three, two},
+      {nan, one, 0u, one, one, 0u, one, 0u},
+      {one, nan, 0u, one, one, 0u, one, 0u},
+      {0xbf800000u, one, nan, 0xbf800000u, one, 0xbf800000u, one, 0xbf800000u},
+      {0xff800000u, 0x7f800000u, 0xc0000000u, 0xff800000u, 0x7f800000u, 0xff800000u,
+       0x7f800000u, 0xc0000000u},
+      {0x40a00000u, 0xc0e00000u, 0x3e800000u, 0xc0e00000u, 0x40a00000u, 0xc0e00000u,
+       0x40a00000u, 0x3e800000u}};
+  // lhs, rhs, min and max.
+  constexpr uint64_t f64_cases[][4] = {
+      {0x4000000000000000ull, 0x7ff8000000000000ull, 0x4000000000000000ull, 0x4000000000000000ull},
+      {0xbff8000000000000ull, 0x4008000000000000ull, 0xbff8000000000000ull, 0x4008000000000000ull}};
+  TestCase test;
+  test.name = "RelaxedFloatNativeOps";
+  test.profile = &RelaxedFloatProfile;
+  auto &code = test.code;
+  const auto load = [&](u32 vgpr, u32 bits) {
+    AppendVMovU32(&code, 30, static_cast<u32>(test.initial.size()) * 4u);
+    AppendBufferLoadDword(&code, vgpr, 30);
+    test.initial.push_back(bits);
+    test.expected.push_back(bits);
+  };
+  const auto store = [&](u32 vgpr, u32 bits) {
+    AppendStoreVgpr(&code, vgpr, static_cast<u32>(test.expected.size()));
+    test.initial.push_back(0u);
+    test.expected.push_back(bits);
+  };
+  for (const auto &item : cases) {
+    for (u32 operand = 0; operand < 3; ++operand)
+      load(operand, item[operand]);
+    code.push_back(EncodeVop2(0x0f, 10, Vgpr(0), 1));
+    code.push_back(EncodeVop2(0x10, 11, Vgpr(0), 1));
+    AppendVop3(&code, 0x151, 12, Vgpr(0), Vgpr(1), Vgpr(2));
+    AppendVop3(&code, 0x154, 13, Vgpr(0), Vgpr(1), Vgpr(2));
+    AppendVop3(&code, 0x157, 14, Vgpr(0), Vgpr(1), Vgpr(2));
+    for (u32 result = 0; result < 5; ++result)
+      store(10 + result, item[3 + result]);
+  }
+  load(0, 0u);
+  code.push_back(EncodeVop1(0x33, 1, Vgpr(0)));
+  code.push_back(EncodeVop1(0x35, 2, Vgpr(0)));
+  store(1, 0u);
+  store(2, 0u);
+  for (const auto &item : f64_cases) {
+    for (u32 word = 0; word < 4; ++word)
+      load(2 + word, u32(item[word / 2] >> (word % 2 * 32)));
+    AppendVop3(&code, 0x166, 6, Vgpr(2), Vgpr(4));
+    AppendVop3(&code, 0x167, 8, Vgpr(2), Vgpr(4));
+    for (u32 word = 0; word < 4; ++word)
+      store(6 + word, u32(item[2 + word / 2] >> (word % 2 * 32)));
+  }
+  AppendEnd(&code);
+  test.required_spirv = {" NMin ", " NMax "};
+  // Only the exact paths emit NaN tests, FAbs and the 0x7fffffff magnitude mask.
+  test.forbidden_spirv = {" OpIsNan ", " FAbs ", "%uint_2147483647"};
+  return test;
+}
+
 std::vector<TestCase> MakeCases() {
   std::vector<TestCase> cases;
   cases.reserve(128);
@@ -45744,13 +45815,16 @@ struct TessellationStage {
 
 TessellationStage CompileTessellationStage(const char *name, const std::vector<u32> &code,
                                            ShaderType stage,
-                                           const ShaderTessellationInputInfo &tess) {
+                                           const ShaderTessellationInputInfo &tess,
+                                           u32 wave_size = 64) {
   using namespace ShaderRecompiler;
   ShaderVertexInputInfo vertex;
   vertex.logical_stage = stage;
+  vertex.wave_size = wave_size;
   vertex.tess = tess;
   CompileOptions options;
   options.stage = stage;
+  options.wave_size = wave_size;
   options.input_info.vertex = &vertex;
   auto translated = TranslateProgram(code, options);
   TessellationStage result;
@@ -46094,10 +46168,77 @@ void CheckTessellationPatchConstants() {
 #endif
 }
 
+void CheckTessellationWaveSizes() {
+  using namespace ShaderRecompiler;
+  constexpr const char *name = "TessellationWaveSizes";
+  const std::vector<u32> local{
+      EncodeVop2(0x0b, 20, 255u, 3), 16u,
+      EncodeDs0(0x0d, 0), EncodeDs1(0, 2, 20),
+      EncodeSop1(0x20, 0, 6), 0xffffffffu};
+  std::vector<u32> control;
+  AppendVop3(&control, 0x148, 16, Vgpr(1), InlineU32(8), InlineU32(5));
+  control.push_back(EncodeVop2(0x0b, 17, 255u, 16));
+  control.push_back(16u);
+  control.push_back(EncodeMubuf0(0x1c, 0));
+  control.push_back(EncodeMubuf1(10, 2, 17, 2));
+  control.push_back(EncodeSopp(0x01));
+  const std::vector<u32> evaluation{
+      0x93ebff03u, 0x00040018u, 0x8f6a856bu, 0xd7650001u, 0x0000d4c1u,
+      0x9381ff02u, 0x0009000cu, 0x7da80201u,
+      0x9380ff03u, 0x00080000u, 0x7da80200u,
+      EncodeExp0(0x0c, 0xf), EncodeExp1(5, 5, 5, 5), EncodeSopp(0x01)};
+  static ShaderUserData user_data{};
+  const auto map = [](const std::vector<u32> &code, Prospero::ShaderBinaryType type) {
+    ShaderMapUserData(reinterpret_cast<uint64_t>(code.data()),
+                      {.type = type, .user_data = &user_data,
+                       .code_size_bytes = static_cast<u32>(code.size() * sizeof(u32))});
+  };
+  map(local, Prospero::ShaderBinaryType::kHsFront);
+  map(control, Prospero::ShaderBinaryType::kHsBack);
+  map(evaluation, Prospero::ShaderBinaryType::kGs);
+  HW::VertexShaderInfo regs{};
+  regs.ls_regs.data_addr = reinterpret_cast<uint64_t>(local.data());
+  regs.hs_regs.data_addr = reinterpret_cast<uint64_t>(control.data());
+  regs.hs_regs.user_data_addr = 1;
+  regs.es_regs.data_addr = reinterpret_cast<uint64_t>(evaluation.data());
+  HW::Context context;
+  context.SetLsHsConfig(0x0001062au);
+  context.SetTfParam(0x00040042u);
+  for (const auto [stages, hs_wave, gs_wave] :
+       {std::tuple{0x0260210du, 32u, 32u}, {0x0020210du, 32u, 64u}, {0x0040210du, 64u, 32u}}) {
+    context.SetShaderStages(stages);
+    std::array<ShaderVertexInputInfo, 3> info;
+    const auto params = PrepareTessellationPrograms(regs, context, info);
+    (void)params;
+    for (u32 i = 0; i < 3; i++) {
+      info[i].tess.ls_stride = info[i].tess.hs_stride = 16;
+      Require(name, "stage wave size",
+              info[i].wave_size == (i < 2 ? hs_wave : gs_wave),
+              "a tessellation stage did not run in its HS or GS wave size");
+    }
+    CompileOptions options{.stage = ShaderType::TessellationEvaluation, .wave_size = gs_wave};
+    options.input_info.vertex = &info[2];
+    const auto translated = TranslateProgram(evaluation, options);
+    u32 full_wave_gates = 0;
+    for (const auto *block : translated.program.blocks) {
+      for (const auto &inst : *block) {
+        if (inst.GetOpcode() == IR::ValueOpcode::UGreaterThan32) {
+          const auto count = inst.Arg(0).Resolve();
+          full_wave_gates += count.IsImmediate() && count.U32() == gs_wave;
+        }
+      }
+    }
+    Require(name, "TES vertex gates", full_wave_gates == 2,
+            "GS_TG_INFO or the merged wave info did not count one full TES wave");
+  }
+  std::printf("[host]    %-32s ok\n", name);
+}
+
 void CheckTessellationPrograms() {
   CheckTessellationProgram("TessellationShiftedStride", 124, 128);
   CheckTessellationProgram("TessellationMultipliedStride", 108, 112);
   CheckTessellationPatchConstants();
+  CheckTessellationWaveSizes();
 }
 
 void CheckEmbeddedFetchVertexOffset() {
@@ -52555,6 +52696,20 @@ int main(int argc, char **argv) {
   if (argc == 2 && std::strcmp(argv[1], "--reverse-rt-death") == 0) {
     RunReverseRenderTargetDeathCase();
   }
+  if (argc == 2 && std::strcmp(argv[1], "--relaxed-float-only") == 0) {
+    VulkanHarness vulkan;
+    RunCase(&vulkan, RelaxedFloatNativeOps());
+    return 0;
+  }
+  if (argc == 2 && std::strcmp(argv[1], "--tessellation-only") == 0) {
+    CheckTessellationPrograms();
+    return 0;
+  }
+  if (argc == 2 && std::strcmp(argv[1], "--stream-ring-only") == 0) {
+    VulkanHarness vulkan;
+    vulkan.CheckStreamBufferRing();
+    return 0;
+  }
   if (argc == 2 && std::strcmp(argv[1], "--reverse-rt-only") == 0) {
     CheckRenderTargetFormatContract();
     return 0;
@@ -52752,6 +52907,7 @@ int main(int argc, char **argv) {
   const auto tests = MakeCases();
   const auto graphics_tests = MakeGraphicsCases();
   CheckOpcodeCoverage(tests, graphics_tests);
+  RunCase(&vulkan, RelaxedFloatNativeOps());
   for (const auto &test : tests) {
     RunCase(&vulkan, test);
   }

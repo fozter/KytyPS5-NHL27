@@ -114,7 +114,7 @@ static uint32_t EmitMinMaxF32(EmitterState& state, uint32_t lhs, uint32_t rhs, u
 }
 
 uint32_t EmitMinMaxF32Value(EmitterState& state, uint32_t lhs, uint32_t rhs, bool max_value) {
-	if (ShaderNativeMinMax() || state.profile.native_float_min_max) {
+	if (ShaderNativeMinMax() || state.profile.native_float_min_max || state.profile.relaxed_float) {
 		const auto result = state.builder.AllocateId();
 		state.builder.AddFunction(spv::OpExtInst, TypeF32(state), result, GlslStd450(state),
 		                          max_value ? GLSLstd450NMax : GLSLstd450NMin, lhs, rhs);
@@ -125,17 +125,14 @@ uint32_t EmitMinMaxF32Value(EmitterState& state, uint32_t lhs, uint32_t rhs, boo
 }
 
 uint32_t EmitFPMedTri32(EmitterState& state, uint32_t a, uint32_t b, uint32_t c) {
-	if (ShaderFastMinMax()) {
-		// max(min(a, b), min(max(a, b), c)); the driver can fold this into v_med3_f32.
-		const auto emit_fast = [&](uint32_t x, uint32_t y, bool max_value) {
-			const auto ret = state.builder.AllocateId();
-			state.builder.AddFunction(spv::OpExtInst, TypeF32(state), ret, GlslStd450(state),
-			                          max_value ? GLSLstd450NMax : GLSLstd450NMin, x, y);
-			return ret;
-		};
-		const auto lo = emit_fast(a, b, false);
-		const auto hi = emit_fast(a, b, true);
-		return emit_fast(lo, emit_fast(hi, c, false), true);
+	// With native signed-zero order or under relaxed float, the median is the smallest pairwise
+	// maximum; one NaN drops out of two pairs, so NMin returns the minimum of the other two
+	// operands as RDNA2's MIN3 fallback does.
+	if (state.profile.native_float_min_max || state.profile.relaxed_float || ShaderFastMinMax()) {
+		const auto ab = EmitMinMaxF32Value(state, a, b, true);
+		const auto bc = EmitMinMaxF32Value(state, b, c, true);
+		const auto ac = EmitMinMaxF32Value(state, a, c, true);
+		return EmitMinMaxF32Value(state, EmitMinMaxF32Value(state, ab, bc, false), ac, false);
 	}
 	const auto a_bits = EmitBitcastF32ToU32(state, a);
 	const auto b_bits = EmitBitcastF32ToU32(state, b);
@@ -164,7 +161,7 @@ uint32_t EmitFPMedTri32(EmitterState& state, uint32_t a, uint32_t b, uint32_t c)
 }
 
 uint32_t EmitFlushF32DenormToSignedZero(EmitterState& state, uint32_t value) {
-	if (ShaderFtz32()) {
+	if (ShaderFtz32() || state.profile.relaxed_float) {
 		return value; // the shader's DenormFlushToZero mode flushes it
 	}
 	// x * 0 keeps the sign of a denormal; NaN and infinity fail the ordered compare.
