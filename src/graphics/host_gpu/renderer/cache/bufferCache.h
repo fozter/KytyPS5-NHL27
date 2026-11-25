@@ -232,6 +232,12 @@ public:
 	[[nodiscard]] std::pair<Buffer*, uint64_t> ObtainBufferCached(uint64_t vaddr, uint64_t size,
 	                                                              bool is_written, bool is_texel_buffer,
 	                                                              BufferId id = {});
+	[[nodiscard]] static bool                  FixImageGcRaceEnabled() noexcept;
+	[[nodiscard]] uint64_t                     AddPendingImageDownload(uint64_t vaddr, uint64_t size,
+	                                                                   uint64_t tick);
+	void                                       CompletePendingImageDownload(uint64_t seq, uint64_t vaddr,
+	                                                                        uint64_t size);
+	void                                       DrainCompletedImageDownloads();
 	[[nodiscard]] std::pair<Buffer*, uint64_t> ObtainBufferForImage(uint64_t vaddr, uint64_t size);
 	// A plain read ObtainBufferCached served from `buffer` when the registration generation was
 	// `registration` and the CPU modification generation `cpu_generation`: whether the same buffer
@@ -260,7 +266,7 @@ public:
 	}
 	// Copies guest memory into coherent mapped memory (the stream buffer, staging), possibly on the
 	// host copy thread (see CommandScheduler::HostCopies()).
-	void StreamGuestData(uint8_t* destination, uint64_t vaddr, uint64_t size);
+	void StreamGuestData(uint8_t* destination, uint64_t vaddr, uint64_t size, bool check_pending = true);
 	void FillBuffer(uint64_t vaddr, uint64_t size, uint32_t value, bool is_gds);
 	void CopyBuffer(uint64_t dst_vaddr, uint64_t src_vaddr, uint64_t size, bool dst_gds,
 	                bool src_gds);
@@ -501,6 +507,9 @@ private:
 		uint64_t                                     size;
 		uint64_t                                     tick;
 		std::vector<std::pair<uint64_t, uint64_t>> bytes;
+		std::vector<uint8_t>                         snapshot;
+		vk::Buffer                                   buffer_handle = nullptr;
+		bool                                         is_lazy       = false;
 	};
 	std::vector<PendingGuestRead>                     m_pending_guest_reads;
 	std::atomic<size_t>                               m_pending_guest_read_count {0};
@@ -572,6 +581,23 @@ private:
 	// CPU-dirty epoch of each tracking region as SynchronizeBuffersInRanges last visited it.
 	std::unordered_map<uint64_t, uint64_t>     m_synced_region_epochs;
 	std::vector<std::pair<uint64_t, uint64_t>> m_sync_regions;
+
+	struct PendingImageDownload {
+		uint64_t seq     = 0;
+		uint64_t address = 0;
+		uint64_t size    = 0;
+		uint64_t tick    = 0;
+	};
+	struct CompletedImageDownload {
+		uint64_t address = 0;
+		uint64_t size    = 0;
+	};
+	std::mutex                          m_image_downloads_mutex;
+	std::vector<PendingImageDownload>   m_pending_image_downloads;
+	std::vector<CompletedImageDownload> m_completed_image_downloads;
+	std::atomic<uint32_t>               m_pending_image_download_count {0};
+	std::atomic<uint32_t>               m_completed_image_download_count {0};
+	std::atomic<uint64_t>               m_next_image_download_seq {1};
 };
 
 } // namespace Libs::Graphics

@@ -53,6 +53,11 @@ bool EnvFlag(const char* name) {
 	return setting != nullptr && setting[0] == '1';
 }
 
+bool EnvFlagDefaultTrue(const char* name) {
+	const char* setting = std::getenv(name);
+	return setting == nullptr || setting[0] != '0';
+}
+
 // KYTY_PERF_STATS=1: count synchronous GPU->CPU readbacks (ReadMemory -> DownloadBufferMemory).
 constexpr size_t PerfBuckets = 4; // color clear, fault, invalidate (CPU write), other
 struct PerfStats {
@@ -93,6 +98,8 @@ std::unordered_map<uint64_t, FaultPageStat> g_fault_pages;
 // static costs a thread-safe-static guard check per call.
 const bool g_perf_stats_enabled = EnvFlag("KYTY_PERF_STATS");
 const bool g_perf_no_sync_readback = EnvFlag("KYTY_PERF_NO_SYNC_READBACK");
+const bool g_fix_image_gc_race = EnvFlagDefaultTrue("KYTY_FIX_IMAGE_GC_RACE");
+const bool g_fix_lazy_shared_writes = EnvFlagDefaultTrue("KYTY_FIX_LAZY_SHARED_WRITES");
 
 bool PerfStatsEnabled() {
 	return g_perf_stats_enabled;
@@ -126,6 +133,10 @@ bool BufferCache::GuestSyncOnly() {
 
 bool BufferCache::PerfNoSyncReadback() {
 	return g_perf_no_sync_readback;
+}
+
+bool BufferCache::FixImageGcRaceEnabled() noexcept {
+	return g_fix_image_gc_race;
 }
 
 void BufferCache::PerfSetPm4Op(uint32_t opcode) {
@@ -1523,7 +1534,13 @@ void BufferCache::RebuildPendingReadRanges() {
 	std::unique_lock ranges_lock(m_gpu_ranges_mutex);
 	m_pending_read_ranges.Clear();
 	for (const auto& read: m_pending_guest_reads) {
-		m_pending_read_ranges.Add(read.vaddr, read.size);
+		if (read.is_lazy) {
+			for (const auto& [begin, end]: read.bytes) {
+				m_pending_read_ranges.Add(begin, end - begin);
+			}
+		} else {
+			m_pending_read_ranges.Add(read.vaddr, read.size);
+		}
 	}
 	PublishGpuRangesVersion();
 }
@@ -1538,23 +1555,45 @@ void BufferCache::FinishPendingGuestReads(uint64_t vaddr, uint64_t size) {
 		}
 	} rebuild {this};
 	for (size_t i = 0; i < m_pending_guest_reads.size();) {
-		const auto read = m_pending_guest_reads[i];
-		if (!(read.vaddr < vaddr + size && vaddr < read.vaddr + read.size)) {
+		const auto& entry = m_pending_guest_reads[i];
+		bool overlaps = false;
+		if (entry.is_lazy) {
+			if (entry.vaddr < vaddr + size && vaddr < entry.vaddr + entry.size) {
+				for (const auto& [begin, end]: entry.bytes) {
+					if (begin < vaddr + size && vaddr < end) {
+						overlaps = true;
+						break;
+					}
+				}
+			}
+		} else {
+			overlaps = entry.vaddr < vaddr + size && vaddr < entry.vaddr + entry.size;
+		}
+		if (!overlaps) {
 			++i;
 			continue;
 		}
+		const auto read = std::move(m_pending_guest_reads[i]);
 		m_pending_guest_reads.erase(m_pending_guest_reads.begin() + static_cast<ptrdiff_t>(i));
+		// LazySharedWrites queues its merge download into the open command buffer without
+		// flushing on every fault; submit first if that tick is still open so WaitPriorityOperations
+		// cannot wait on an unsubmitted command buffer.
+		if (read.tick == m_scheduler.CurrentTick()) {
+			m_scheduler.Wait(read.tick);
+		}
 		// The publish wrote the downloaded bytes to guest memory. Pages the GPU wrote again since
 		// keep their protection, like ForgetGpuWrite.
 		m_scheduler.WaitPriorityOperations(read.tick);
 		m_pending_guest_read_count.fetch_sub(1, std::memory_order_release);
 		rebuild.finished = true;
-		const auto first = read.vaddr & ~(TRACKER_PAGE_SIZE - 1);
-		const auto last  = (read.vaddr + read.size + TRACKER_PAGE_SIZE - 1) & ~(TRACKER_PAGE_SIZE - 1);
-		for (auto page = first; page < last; page += TRACKER_PAGE_SIZE) {
-			if (!m_gpu_modified_ranges.Intersects(page, TRACKER_PAGE_SIZE) &&
-			    !OverlapsPendingGuestRead(page, TRACKER_PAGE_SIZE)) {
-				m_memory_tracker.UnmarkRegionAsGpuModified(page, TRACKER_PAGE_SIZE);
+		if (!read.is_lazy) {
+			const auto first = read.vaddr & ~(TRACKER_PAGE_SIZE - 1);
+			const auto last  = (read.vaddr + read.size + TRACKER_PAGE_SIZE - 1) & ~(TRACKER_PAGE_SIZE - 1);
+			for (auto page = first; page < last; page += TRACKER_PAGE_SIZE) {
+				if (!m_gpu_modified_ranges.Intersects(page, TRACKER_PAGE_SIZE) &&
+				    !OverlapsPendingGuestRead(page, TRACKER_PAGE_SIZE)) {
+					m_memory_tracker.UnmarkRegionAsGpuModified(page, TRACKER_PAGE_SIZE);
+				}
 			}
 		}
 	}
@@ -1888,8 +1927,53 @@ void BufferCache::ReadMemory(uint64_t vaddr, uint64_t size, bool is_write, ReadC
 			const auto gpu_write_start = gpu_write_debug ? std::chrono::steady_clock::now()
 			                                             : std::chrono::steady_clock::time_point {};
 			const auto gpu_write_tick  = buffer.last_write_tick;
+			const bool track_lazy_pending = lazy && g_fix_lazy_shared_writes;
+			uint64_t   lazy_first         = 0;
+			uint64_t   lazy_last          = 0;
+			std::vector<std::pair<uint64_t, uint64_t>> lazy_bytes;
+			std::vector<uint8_t>                       lazy_snapshot;
+			if (track_lazy_pending) {
+				lazy_first = vaddr & ~(TRACKER_PAGE_SIZE - 1);
+				lazy_last  = (vaddr + size + TRACKER_PAGE_SIZE - 1) & ~(TRACKER_PAGE_SIZE - 1);
+				uint64_t total_lazy_bytes = 0;
+				m_gpu_modified_ranges.ForEachInRange(
+				    lazy_first, lazy_last - lazy_first, [&](uint64_t begin, uint64_t end) {
+					    lazy_bytes.emplace_back(begin, end);
+					    total_lazy_bytes += end - begin;
+				    });
+				if (total_lazy_bytes != 0) {
+					lazy_snapshot.resize(total_lazy_bytes);
+					uint64_t at = 0;
+					for (const auto& [begin, end]: lazy_bytes) {
+						if (!Libs::LibKernel::Memory::TryReadBacking(begin, lazy_snapshot.data() + at,
+						                                             end - begin)) {
+							lazy_snapshot.clear();
+							break;
+						}
+						at += end - begin;
+					}
+				}
+				m_pending_guest_read_count.fetch_add(1, std::memory_order_release);
+				{
+					std::unique_lock ranges_lock(m_gpu_ranges_mutex);
+					for (const auto& [begin, end]: lazy_bytes) {
+						m_pending_read_ranges.Add(begin, end - begin);
+					}
+					PublishGpuRangesVersion();
+				}
+			}
 			const bool downloaded = lazy ? DownloadBufferMemory<true, true>(buffer, vaddr, size)
 			                             : DownloadBufferMemory<false>(buffer, download_vaddr, download_size);
+			if (track_lazy_pending) {
+				if (downloaded) {
+					m_pending_guest_reads.push_back(
+					    {lazy_first, lazy_last - lazy_first, m_scheduler.CurrentTick(),
+					     std::move(lazy_bytes), std::move(lazy_snapshot), buffer.Handle(), true});
+				} else {
+					m_pending_guest_read_count.fetch_sub(1, std::memory_order_release);
+					RebuildPendingReadRanges();
+				}
+			}
 			if (gpu_write_debug && downloaded) {
 				const auto ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() -
 				                                                           gpu_write_start).count();
@@ -2142,6 +2226,83 @@ BufferId BufferCache::CreateBuffer(uint64_t vaddr, uint64_t size) {
 
 bool BufferCache::SynchronizeBuffer(Buffer& buffer, uint64_t vaddr, uint64_t size, bool is_written,
                                     bool is_texel_buffer) {
+	// For non-lazy async guest reads or cross-buffer lazy overlaps, drain pending downloads first.
+	// For same-buffer lazy shared writes, avoid stalling the GPU pipeline: this VkBuffer already
+	// holds the live GPU-written bytes, so exclude any still-unchanged pending sub-ranges from the
+	// CPU->GPU upload while uploading any newer CPU-written bytes on the rest of the page.
+	std::vector<std::pair<uint64_t, uint64_t>> exclude_ranges;
+	if (!m_pending_guest_reads.empty()) {
+		const auto first = vaddr & ~(TRACKER_PAGE_SIZE - 1);
+		const auto last  = (vaddr + size + TRACKER_PAGE_SIZE - 1) & ~(TRACKER_PAGE_SIZE - 1);
+		bool       need_finish = false;
+		for (const auto& read: m_pending_guest_reads) {
+			if (!(read.vaddr < last && first < read.vaddr + read.size)) continue;
+			if (!read.is_lazy) {
+				need_finish = true;
+				break;
+			}
+			const bool same_buffer = read.buffer_handle == buffer.Handle() && !read.snapshot.empty();
+			if (!same_buffer) {
+				for (const auto& [begin, end]: read.bytes) {
+					if (begin < last && first < end) {
+						need_finish = true;
+						break;
+					}
+				}
+				if (need_finish) break;
+			}
+		}
+		if (need_finish) {
+			FinishPendingGuestReads(first, last - first);
+		}
+		for (const auto& read: m_pending_guest_reads) {
+			if (!read.is_lazy || read.buffer_handle != buffer.Handle() || read.snapshot.empty()) {
+				continue;
+			}
+			if (!(read.vaddr < last && first < read.vaddr + read.size)) continue;
+			uint64_t snap_at = 0;
+			for (const auto& [begin, end]: read.bytes) {
+				const uint64_t len = end - begin;
+				if (begin < last && first < end && snap_at + len <= read.snapshot.size()) {
+					uint8_t              stack_cur[256];
+					std::vector<uint8_t> heap_cur;
+					uint8_t*             cur = stack_cur;
+					if (len > sizeof(stack_cur)) {
+						heap_cur.resize(len);
+						cur = heap_cur.data();
+					}
+					if (Libs::LibKernel::Memory::TryReadBacking(begin, cur, len)) {
+						const uint8_t* snap = read.snapshot.data() + snap_at;
+						uint64_t       k    = 0;
+						while (k < len) {
+							while (k < len && cur[k] != snap[k]) ++k;
+							const uint64_t run_start = k;
+							while (k < len && cur[k] == snap[k]) ++k;
+							if (k > run_start) {
+								exclude_ranges.emplace_back(begin + run_start, begin + k);
+							}
+						}
+					} else {
+						exclude_ranges.emplace_back(begin, end);
+					}
+				}
+				snap_at += len;
+			}
+		}
+		if (exclude_ranges.size() > 1) {
+			std::sort(exclude_ranges.begin(), exclude_ranges.end());
+			size_t out = 0;
+			for (size_t i = 1; i < exclude_ranges.size(); ++i) {
+				if (exclude_ranges[i].first <= exclude_ranges[out].second) {
+					exclude_ranges[out].second =
+					    std::max(exclude_ranges[out].second, exclude_ranges[i].second);
+				} else {
+					exclude_ranges[++out] = exclude_ranges[i];
+				}
+			}
+			exclude_ranges.resize(out + 1);
+		}
+	}
 	// As for BDA (SynchronizeBuffersInRangesBefore()): the pages this upload watches again are
 	// protected by the host copy thread, before the upload's copies, which it makes as well. In play
 	// the protect calls of uploads went from 1.9% to 0.6% of the execution thread's samples
@@ -2166,9 +2327,32 @@ bool BufferCache::SynchronizeBuffer(Buffer& buffer, uint64_t vaddr, uint64_t siz
 	m_memory_tracker.ForEachUploadRange(
 	    vaddr, size, is_written,
 	    [&](uint64_t address, uint64_t bytes) noexcept {
-		    copies.emplace_back(total_size, buffer.Offset(address), bytes);
-		    total_size += bytes;
-		    FrameBreakdown::BdaBatchNoteUpload(address, bytes);
+		    if (exclude_ranges.empty()) {
+			    copies.emplace_back(total_size, buffer.Offset(address), bytes);
+			    total_size += bytes;
+			    FrameBreakdown::BdaBatchNoteUpload(address, bytes);
+			    return;
+		    }
+		    uint64_t       cur = address;
+		    const uint64_t end = address + bytes;
+		    for (const auto& [ex_b, ex_e]: exclude_ranges) {
+			    if (ex_e <= cur) continue;
+			    if (ex_b >= end) break;
+			    if (ex_b > cur) {
+				    const uint64_t len = ex_b - cur;
+				    copies.emplace_back(total_size, buffer.Offset(cur), len);
+				    total_size += len;
+				    FrameBreakdown::BdaBatchNoteUpload(cur, len);
+			    }
+			    cur = std::min(end, ex_e);
+			    if (cur >= end) break;
+		    }
+		    if (cur < end) {
+			    const uint64_t len = end - cur;
+			    copies.emplace_back(total_size, buffer.Offset(cur), len);
+			    total_size += len;
+			    FrameBreakdown::BdaBatchNoteUpload(cur, len);
+		    }
 	    },
 	    [&]() noexcept {
 		    FrameBreakdown::Timer stage_timer(bs.sb_stage_ns[bi], bon);
@@ -2234,7 +2418,7 @@ vk::Buffer BufferCache::UploadCopies(Buffer& buffer, std::span<vk::BufferCopy> c
 		for (auto& copy: copies) {
 			const auto address = buffer.CpuAddress() + copy.dstOffset;
 			if (async) {
-				StreamGuestData(mapped + copy.srcOffset, address, copy.size);
+				StreamGuestData(mapped + copy.srcOffset, address, copy.size, false);
 			} else {
 				std::memcpy(mapped + copy.srcOffset, reinterpret_cast<const void*>(address), copy.size);
 			}
@@ -2261,7 +2445,12 @@ vk::Buffer BufferCache::UploadCopies(Buffer& buffer, std::span<vk::BufferCopy> c
 	return handle;
 }
 
-void BufferCache::StreamGuestData(uint8_t* destination, uint64_t vaddr, uint64_t size) {
+void BufferCache::StreamGuestData(uint8_t* destination, uint64_t vaddr, uint64_t size,
+                                  bool check_pending) {
+	if (check_pending && GuestGpu::IsGpuThread() && !m_pending_guest_reads.empty() &&
+	    OverlapsPendingGuestBytes(vaddr, size)) {
+		FinishPendingGuestReads(vaddr, size);
+	}
 	// The execution thread hands larger copies to the host copy thread. It reads the backing
 	// store, which holds the same bytes as the guest range and is never protected, so a copy that
 	// runs after a later draw protected the range for GPU writes does not fault.
@@ -2593,21 +2782,108 @@ uint64_t BufferCache::TexelImageVersion(uint64_t vaddr) const {
 	return m_texture_cache.AddressBucketVersion(vaddr);
 }
 
+uint64_t BufferCache::AddPendingImageDownload(uint64_t vaddr, uint64_t size, uint64_t tick) {
+	const uint64_t seq = m_next_image_download_seq.fetch_add(1, std::memory_order_relaxed);
+	{
+		std::lock_guard lock(m_image_downloads_mutex);
+		m_pending_image_downloads.push_back({seq, vaddr, size, tick});
+		m_pending_image_download_count.store(static_cast<uint32_t>(m_pending_image_downloads.size()),
+		                                     std::memory_order_release);
+	}
+	return seq;
+}
+
+void BufferCache::CompletePendingImageDownload(uint64_t seq, uint64_t vaddr, uint64_t size) {
+	std::lock_guard lock(m_image_downloads_mutex);
+	std::erase_if(m_pending_image_downloads,
+	              [seq](const PendingImageDownload& entry) { return entry.seq == seq; });
+	m_pending_image_download_count.store(static_cast<uint32_t>(m_pending_image_downloads.size()),
+	                                     std::memory_order_release);
+	if (g_fix_image_gc_race && size != 0) {
+		m_completed_image_downloads.push_back({vaddr, size});
+		m_completed_image_download_count.store(
+		    static_cast<uint32_t>(m_completed_image_downloads.size()), std::memory_order_release);
+	}
+}
+
+void BufferCache::DrainCompletedImageDownloads() {
+	if (m_completed_image_download_count.load(std::memory_order_acquire) == 0) {
+		return;
+	}
+	std::vector<CompletedImageDownload> completed;
+	{
+		std::lock_guard lock(m_image_downloads_mutex);
+		completed.swap(m_completed_image_downloads);
+		m_completed_image_download_count.store(0, std::memory_order_release);
+	}
+	for (const auto& entry : completed) {
+		if (!GuestRange {entry.address, entry.size}.Valid()) {
+			continue;
+		}
+		DropGpuFills(entry.address, entry.size);
+		// MarkCpuDirtyAhead steps by TRACKER_PAGE_SIZE from the region-relative offset and
+		// asserts page + TRACKER_PAGE_SIZE <= TRACKER_REGION_SIZE; page-align the range so
+		// sub-page-aligned textures near a 4 MiB region boundary stay within bounds.
+		const uint64_t first = entry.address & ~(TRACKER_PAGE_SIZE - 1);
+		const uint64_t last  = (entry.address + entry.size + TRACKER_PAGE_SIZE - 1) & ~(TRACKER_PAGE_SIZE - 1);
+		(void)m_memory_tracker.MarkCpuDirtyAhead(first, last - first);
+	}
+}
+
 std::pair<Buffer*, uint64_t> BufferCache::ObtainBufferForImage(uint64_t vaddr, uint64_t size) {
 	if (!GuestRange {vaddr, size}.Valid()) {
 		EXIT("BufferCache: invalid image source\n");
 	}
-	const auto* owner = m_page_table.Find(vaddr >> PageTable::kPageBits);
-	if (owner != nullptr && *owner) {
-		auto& buffer = m_slot_buffers[*owner];
-		if (buffer.IsInBounds(vaddr, size)) {
-			TouchBuffer(buffer);
-			(void)SynchronizeBuffer(buffer, vaddr, size, false, false);
-			return {&buffer, buffer.Offset(vaddr)};
+	if (g_fix_image_gc_race) {
+		// Ensure any in-flight TextureCache::DownloadImageMemory writing back to this range
+		// finishes publishing to guest backing memory before re-uploading.
+		if (m_pending_image_download_count.load(std::memory_order_acquire) != 0) {
+			bool     has_pending_dl = false;
+			uint64_t pending_tick   = 0;
+			{
+				std::lock_guard lock(m_image_downloads_mutex);
+				const uint64_t  end = vaddr + size;
+				for (const auto& entry : m_pending_image_downloads) {
+					if (entry.address < end && vaddr < entry.address + entry.size) {
+						has_pending_dl = true;
+						pending_tick   = std::max(pending_tick, entry.tick);
+					}
+				}
+			}
+			if (has_pending_dl) {
+				if (pending_tick == m_scheduler.CurrentTick()) {
+					m_scheduler.Wait(pending_tick);
+				}
+				m_scheduler.WaitPriorityOperations(pending_tick);
+			}
 		}
+		// Mark completed image download ranges CPU-dirty so cached GPU buffers covering those
+		// pages synchronize the downloaded image bytes instead of returning stale buffer contents.
+		DrainCompletedImageDownloads();
 	}
-	if (IsRegionGpuModified(vaddr, size)) {
-		return ObtainBuffer(vaddr, size, false, false);
+	if (!m_pending_guest_reads.empty() && OverlapsPendingGuestBytes(vaddr, size)) {
+		FinishPendingGuestReads(vaddr, size);
+	}
+
+	const bool page_gpu_mod = IsRegionGpuModified(vaddr, size);
+	// If a 4 KiB page is false-shared with an unrelated GPU-dirty buffer (so MarkCpuDirtyAhead
+	// skipped the page) and no GPU buffer write covers [vaddr, vaddr + size), read guest backing
+	// memory directly rather than reusing stale cached buffer bytes on that page.
+	const bool bypass_stale_false_share =
+	    g_fix_image_gc_race && page_gpu_mod && !HasGpuDirtyBytes(vaddr, size);
+	if (!bypass_stale_false_share) {
+		const auto* owner = m_page_table.Find(vaddr >> PageTable::kPageBits);
+		if (owner != nullptr && *owner) {
+			auto& buffer = m_slot_buffers[*owner];
+			if (buffer.IsInBounds(vaddr, size)) {
+				TouchBuffer(buffer);
+				(void)SynchronizeBuffer(buffer, vaddr, size, false, false);
+				return {&buffer, buffer.Offset(vaddr)};
+			}
+		}
+		if (page_gpu_mod) {
+			return ObtainBuffer(vaddr, size, false, false);
+		}
 	}
 
 	return UploadMemory(m_graphics, m_scheduler, m_staging_buffer, size, 16,
@@ -2635,6 +2911,9 @@ void BufferCache::FillBuffer(uint64_t vaddr, uint64_t size, uint32_t value, bool
 		EXIT("BufferCache: invalid fill memory address\n");
 	}
 	(void)m_texture_cache.ClearMeta(vaddr);
+	if (!m_pending_guest_reads.empty() && OverlapsPendingGuestBytes(vaddr, size)) {
+		FinishPendingGuestReads(vaddr, size);
+	}
 	if (!IsRegionGpuModified(vaddr, size)) {
 		// Invalidate cached buffers and images for the whole range up front, as the write
 		// faults would page by page, so the fill below does not fault on every tracked page.
@@ -2671,6 +2950,14 @@ void BufferCache::CopyBuffer(uint64_t dst_vaddr, uint64_t src_vaddr, uint64_t si
 		EXIT("BufferCache: invalid copy range, src=0x%016" PRIx64 " dst=0x%016" PRIx64
 		     " size=0x%016" PRIx64 " src_gds=%d dst_gds=%d\n",
 		     src_vaddr, dst_vaddr, size, static_cast<int>(src_gds), static_cast<int>(dst_gds));
+	}
+	if (!m_pending_guest_reads.empty()) {
+		if (src_memory && OverlapsPendingGuestBytes(src_vaddr, size)) {
+			FinishPendingGuestReads(src_vaddr, size);
+		}
+		if (dst_memory && OverlapsPendingGuestBytes(dst_vaddr, size)) {
+			FinishPendingGuestReads(dst_vaddr, size);
+		}
 	}
 	if (src_memory && dst_memory && !IsRegionGpuModified(dst_vaddr, size) &&
 	    !IsRegionGpuModified(src_vaddr, size) && !m_texture_cache.FindImageFromRange(src_vaddr, size)) {
@@ -3032,6 +3319,36 @@ bool BufferCache::IsRegionCpuModified(uint64_t vaddr, uint64_t size) {
 
 void BufferCache::RunGarbageCollector() {
 	PerfMaybePrint();
+	// Retire already-finished lazy/async guest reads so m_pending_guest_reads stays bounded.
+	if (!m_pending_guest_reads.empty()) {
+		const uint64_t current = m_scheduler.CurrentTick();
+		bool           retired = false;
+		for (size_t i = 0; i < m_pending_guest_reads.size();) {
+			const auto& read = m_pending_guest_reads[i];
+			if (read.tick + 1 < current && m_scheduler.IsFree(read.tick)) {
+				const auto done = std::move(m_pending_guest_reads[i]);
+				m_pending_guest_reads.erase(m_pending_guest_reads.begin() + static_cast<ptrdiff_t>(i));
+				m_scheduler.WaitPriorityOperations(done.tick);
+				m_pending_guest_read_count.fetch_sub(1, std::memory_order_release);
+				retired = true;
+				if (!done.is_lazy) {
+					const auto first = done.vaddr & ~(TRACKER_PAGE_SIZE - 1);
+					const auto last  = (done.vaddr + done.size + TRACKER_PAGE_SIZE - 1) & ~(TRACKER_PAGE_SIZE - 1);
+					for (auto page = first; page < last; page += TRACKER_PAGE_SIZE) {
+						if (!m_gpu_modified_ranges.Intersects(page, TRACKER_PAGE_SIZE) &&
+						    !OverlapsPendingGuestRead(page, TRACKER_PAGE_SIZE)) {
+							m_memory_tracker.UnmarkRegionAsGpuModified(page, TRACKER_PAGE_SIZE);
+						}
+					}
+				}
+			} else {
+				++i;
+			}
+		}
+		if (retired) {
+			RebuildPendingReadRanges();
+		}
+	}
 	const auto tick = m_gc_tick++;
 	if (m_graphics.CanReportMemoryUsage()) {
 		m_total_used_memory = m_graphics.GetDeviceMemoryUsage();

@@ -2274,6 +2274,14 @@ void TextureCache::CommitGpuWrite(Image& image) {
 		image.RefreshComplete();
 	}
 	image.MarkGpuModified();
+	// TextureCache now owns the latest GPU contents for this range (any prior BufferCache GPU
+	// writes were uploaded in RefreshImage/InitializeImage). Drop stale BufferCache GPU ownership
+	// on the image bytes so BufferCache GC cannot overwrite the image with pre-image buffer data
+	// and later image GC downloads can mark backing pages CPU-dirty.
+	if (!image.depth_id && !image.info.data.Empty() && BufferCache::FixImageGcRaceEnabled() &&
+	    m_buffer_cache.HasGpuDirtyBytes(image.info.data.address, image.info.data.size)) {
+		m_buffer_cache.ForgetGpuWrite(image.info.data.address, image.info.data.size);
+	}
 }
 
 bool TextureCache::ClearImageFromBuffer(CommandBuffer& command, uint64_t address, uint64_t size,
@@ -2633,8 +2641,16 @@ bool TextureCache::DownloadImageMemory(ImageId id, bool tolerant_write) {
 	                                               vk::PipelineStageFlagBits::eHost, {}, 0, nullptr,
 	                                               1, &barrier, 0, nullptr);
 	// Only what is still mapped by then (unmaps no longer wait for the publish).
-	const auto unmap_sequence = m_scheduler.Context().UnmapSequence();
-	m_scheduler.DeferPriorityOperation([this, download_buffer, owner = std::move(download.temporary), range, mapped, offset, tolerant_write, unmap_sequence] {
+	const bool     fix_gc_race = BufferCache::FixImageGcRaceEnabled();
+	if (fix_gc_race && m_buffer_cache.HasGpuDirtyBytes(range.address, range.size)) {
+		m_buffer_cache.ForgetGpuWrite(range.address, range.size);
+	}
+	const auto     unmap_sequence = m_scheduler.Context().UnmapSequence();
+	const uint64_t download_seq =
+	    fix_gc_race ? m_buffer_cache.AddPendingImageDownload(range.address, range.size,
+	                                                         m_scheduler.CurrentTick())
+	                : 0;
+	m_scheduler.DeferPriorityOperation([this, download_buffer, owner = std::move(download.temporary), range, mapped, offset, tolerant_write, unmap_sequence, download_seq] {
 		(void)owner;
 		download_buffer->Invalidate(offset, range.size);
 		m_scheduler.Context().WriteUnlessUnmapped(
@@ -2646,6 +2662,9 @@ bool TextureCache::DownloadImageMemory(ImageId id, bool tolerant_write) {
 				    LibKernel::Memory::WriteBacking(address, data, bytes);
 			    }
 		    });
+		if (download_seq != 0) {
+			m_buffer_cache.CompletePendingImageDownload(download_seq, range.address, range.size);
+		}
 	}, range.address, range.size);
 	return true;
 }
@@ -2823,6 +2842,12 @@ void TextureCache::RunGarbageCollector() {
 				continue;
 			}
 			if (owner->IsGpuModified()) {
+				// Resolve false-share maybe-dirty state before deciding whether the image is safe
+				// to download; otherwise an unrelated CPU write on the same page causes GC to drop
+				// live GPU-modified image contents without downloading.
+				if (BufferCache::FixImageGcRaceEnabled() && owner->IsMaybeCpuDirty()) {
+					(void)owner->ResolveMaybeCpuHash(owner->HashGuestEdges());
+				}
 				const bool safe = owner->SafeToDownload();
 				// Tiled downloads are costly: only under critical pressure.
 				if (safe && owner->info.IsTiled() && !aggressive) {

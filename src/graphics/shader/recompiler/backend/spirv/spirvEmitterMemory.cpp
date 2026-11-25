@@ -629,6 +629,18 @@ bool RobustLoad(const EmitterState& state, IR::ResourceKind kind) {
 	       (!spills || (ShaderRobustSpillLoads() && state.program.stage != ShaderType::Pixel));
 }
 
+bool CanBypassBufferAccess(const EmitterState& state, const IR::MemoryInfo& mem) {
+	if (mem.kind != IR::ResourceKind::Buffer) return true;
+	const auto& buffer = state.program.info.buffers[mem.resource];
+	if (buffer.indirect_root == mem.resource) return false;
+	if (buffer.packed_stride == 0u &&
+	    buffer.source < state.program.descriptor_sources.size() &&
+	    state.program.descriptor_sources[buffer.source].indirect_descriptor) {
+		return false;
+	}
+	return true;
+}
+
 template <typename Fn>
 auto EmitBufferAccess(ValueEmitContext& ctx, const IR::Inst& inst, IR::MemoryInfo mem,
                       uint32_t components, Fn&& emit) {
@@ -731,9 +743,11 @@ uint32_t LoadWordPrepared(ValueEmitContext& ctx, const IR::Inst& inst, const IR:
 }
 
 uint32_t LoadWord(ValueEmitContext& ctx, const IR::Inst& inst, IR::MemoryInfo mem) {
-	if (RobustLoad(ctx.state, mem.kind) && !ShaderRobustLoadsKeepExec()) {
+	if (RobustLoad(ctx.state, mem.kind) && !ShaderRobustLoadsKeepExec() &&
+	    CanBypassBufferAccess(ctx.state, mem)) {
 		// Lanes outside EXEC load too; their result is discarded where the register is written.
 		const auto resource = PrepareMemoryResourceAccess(ctx.state, mem);
+		if (resource.object_pointer == 0u) return ConstantU32(ctx.state, 0u);
 		return LoadWordPrepared(ctx, inst, mem, resource);
 	}
 	return EmitValueOrZeroIfCondition(ctx.state, ctx.Arg(inst, inst.NumArgs() - 1), [&]() {
@@ -796,8 +810,10 @@ uint32_t LoadSubwordInBounds(ValueEmitContext& ctx, const MemoryResourceAccess& 
 
 uint32_t LoadSubword(ValueEmitContext& ctx, const IR::Inst& inst, IR::MemoryInfo mem, uint32_t bits,
                      bool sign_extend) {
-	if (RobustLoad(ctx.state, mem.kind) && !ShaderRobustLoadsKeepExec()) {
+	if (RobustLoad(ctx.state, mem.kind) && !ShaderRobustLoadsKeepExec() &&
+	    CanBypassBufferAccess(ctx.state, mem)) {
 		const auto resource = PrepareMemoryResourceAccess(ctx.state, mem);
+		if (resource.object_pointer == 0u) return ConstantU32(ctx.state, 0u);
 		return LoadSubwordPrepared(ctx, inst, mem, resource, bits, sign_extend);
 	}
 	return EmitValueOrZeroIfCondition(ctx.state, ctx.Arg(inst, inst.NumArgs() - 1), [&]() {
@@ -1138,7 +1154,8 @@ uint32_t FormattedOutOfBoundsValue(ValueEmitContext& ctx, const IR::MemoryInfo& 
 // loads (the crowd vertex shaders had ~400 such branches around 16-bit vertex loads). Lanes outside
 // EXEC load too; the register write discards their result.
 bool BranchlessFormattedLoad(const EmitterState& state, const IR::MemoryInfo& mem) {
-	return RobustLoad(state, mem.kind) && !ShaderRobustLoadsKeepExec() && ShaderBranchlessFormattedLoads();
+	return RobustLoad(state, mem.kind) && !ShaderRobustLoadsKeepExec() &&
+	       ShaderBranchlessFormattedLoads() && CanBypassBufferAccess(state, mem);
 }
 
 uint32_t FormattedLoadSelect(ValueEmitContext& ctx, const IR::MemoryInfo& mem, const PreparedFormattedMemory& plan,
@@ -1618,8 +1635,10 @@ uint32_t LoadRawBuffer(ValueEmitContext& ctx, const IR::Inst& inst, const IR::Me
 uint32_t LoadBuffer(ValueEmitContext& ctx, const IR::Inst& inst, uint32_t components) {
 	auto& state = ctx.state;
 	const auto mem = ctx.Memory(inst);
-	if (RobustLoad(state, mem.kind) && !mem.formatted && !ShaderRobustLoadsKeepExec()) {
+	if (RobustLoad(state, mem.kind) && !mem.formatted && !ShaderRobustLoadsKeepExec() &&
+	    CanBypassBufferAccess(state, mem)) {
 		const auto resource = PrepareMemoryResourceAccess(state, mem);
+		if (resource.object_pointer == 0u) return ConstantU32CompositeZero(state, components);
 		std::array<uint32_t, 4> values {};
 		for (uint32_t component = 0; component < components; component++) {
 			values[component] =
