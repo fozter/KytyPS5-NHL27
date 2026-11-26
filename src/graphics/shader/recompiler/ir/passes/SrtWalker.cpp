@@ -20,6 +20,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <filesystem>
 #include <functional>
 #include <map>
@@ -37,6 +38,8 @@ SrtRuntime SrtReadCapture::ObservedRuntime() {
 	runtime.read_specialization_memory = m_source.read_specialization_memory != nullptr
 	                                         ? ReadStrict : nullptr;
 	runtime.read_memory = ReadOrdinary;
+	runtime.try_read_memory_span = nullptr;
+	runtime.try_read_specialization_span = nullptr;
 	return runtime;
 }
 
@@ -59,6 +62,7 @@ bool SrtReadCapture::ReadOrdinary(void* userdata, uint64_t address, std::span<ui
 	capture.m_ranges.emplace_back(address, values.size_bytes());
 	return true;
 }
+
 SrtRuntime CleanRuntime(SrtRuntime runtime) {
 	runtime.try_read_memory_span = runtime.try_read_specialization_span;
 	runtime.read_memory = runtime.read_specialization_memory != nullptr
@@ -68,6 +72,17 @@ SrtRuntime CleanRuntime(SrtRuntime runtime) {
 }
 
 namespace {
+
+// Dense evaluation index stored in Inst::Definition(1) (1-based; 0 = unassigned).
+// SpirvEmitter resets definitions before emission and never runs on ResourcePlan::value_storage.
+[[nodiscard]] inline uint32_t InstEvaluationIndex(const Inst* inst, uint32_t& count) {
+	uint32_t stored = inst->Definition(1);
+	if (stored == 0u) {
+		stored = ++count;
+		inst->SetDefinition(1, stored);
+	}
+	return stored - 1u;
+}
 
 // ConvertU32F32 as the guest's V_CVT_U32_F32: NaN and values at or below zero give 0, values at
 // or above 2^32 give UINT32_MAX, the rest truncate.
@@ -79,6 +94,20 @@ namespace {
 		return UINT32_MAX;
 	}
 	return static_cast<uint32_t>(value);
+}
+
+// ConvertS32F32 as the guest's V_CVT_I32_F32: NaN gives 0, values saturate to [INT32_MIN, INT32_MAX].
+[[nodiscard]] uint32_t SaturateF32ToS32(float value) {
+	if (std::isnan(value)) {
+		return 0;
+	}
+	if (value >= 2147483648.0f) {
+		return static_cast<uint32_t>(INT32_MAX);
+	}
+	if (value <= -2147483648.0f) {
+		return static_cast<uint32_t>(INT32_MIN);
+	}
+	return static_cast<uint32_t>(static_cast<int32_t>(value));
 }
 
 
@@ -514,6 +543,7 @@ bool IsRuntimeUniformOp(ValueOpcode op) {
 		case ValueOpcode::BitCastU32F32:
 		case ValueOpcode::BitCastF32U32:
 		case ValueOpcode::ConvertU32F32:
+		case ValueOpcode::ConvertS32F32:
 		case ValueOpcode::ConvertF32U32:
 		case ValueOpcode::CompositeConstructU64:
 		case ValueOpcode::CompositeExtractU64:
@@ -529,6 +559,9 @@ bool IsRuntimeUniformOp(ValueOpcode op) {
 		case ValueOpcode::IMul32:
 		case ValueOpcode::UMulHi:
 		case ValueOpcode::UMin32:
+		case ValueOpcode::UMax32:
+		case ValueOpcode::SMin32:
+		case ValueOpcode::SMax32:
 		case ValueOpcode::ShiftLeftLogical32:
 		case ValueOpcode::ShiftLeftLogical64:
 		case ValueOpcode::ShiftRightLogical32:
@@ -546,9 +579,11 @@ bool IsRuntimeUniformOp(ValueOpcode op) {
 		case ValueOpcode::ULessThan32:
 		case ValueOpcode::ULessThanEqual32:
 		case ValueOpcode::IEqual32:
+		case ValueOpcode::IEqual64:
 		case ValueOpcode::UGreaterThan32:
 		case ValueOpcode::SGreaterThanEqual32:
 		case ValueOpcode::INotEqual32:
+		case ValueOpcode::INotEqual64:
 		case ValueOpcode::LogicalOr:
 		case ValueOpcode::LogicalAnd:
 		case ValueOpcode::LogicalXor:
@@ -563,10 +598,52 @@ bool IsRuntimeUniformOp(ValueOpcode op) {
 	}
 }
 
+bool ImmediateBits(Value value, uint64_t& bits) {
+	switch (value.GetType()) {
+		case Type::U1: bits = value.U1(); return true;
+		case Type::U8: bits = value.U8(); return true;
+		case Type::U16: bits = value.U16(); return true;
+		case Type::U32: bits = value.U32(); return true;
+		case Type::U64: bits = value.U64(); return true;
+		case Type::F32: bits = std::bit_cast<uint32_t>(value.F32Value()); return true;
+		default: return false;
+	}
+}
+
+// Scratch layout in bytes: per descriptor source its eight DWORDs and a known DWORD, one
+// activity byte per source, then per image, then one qword per walked value (all ones when
+// unknown). The walker's value slots, reachability, states, read bases and captured addresses
+// follow.
+constexpr uint32_t DescriptorStride = 9u * sizeof(uint32_t);
+
+uint32_t ActiveOffset(const ResourcePlan& plan) {
+	return static_cast<uint32_t>(plan.descriptor_sources.size()) * DescriptorStride;
+}
+
+uint32_t OutputOffset(const ResourcePlan& plan) {
+	const auto active = plan.descriptor_sources.size() + plan.info.images.size();
+	return (ActiveOffset(plan) + static_cast<uint32_t>(active) + 7u) & ~7u;
+}
+
+const uint8_t* Scratch(const ResourcePlan& plan) {
+	return reinterpret_cast<const uint8_t*>(plan.srt_scratch.data());
+}
+
+thread_local const Xbyak::CodeGenerator* t_running_walker = nullptr;
+
+bool SrtJitEnabled() {
+	static const bool enabled = [] {
+		const char* value = std::getenv("KYTY_SRT_JIT");
+		return value != nullptr && value[0] == '1';
+	}();
+	return enabled;
+}
+
 class RuntimeValidator {
 public:
-	explicit RuntimeValidator(const ResourcePlan& program, RuntimeValueType type)
-	    : m_program(program), m_type(type) {}
+	explicit RuntimeValidator(const ResourcePlan& program, RuntimeValueType type,
+	                          bool wave_uniform = false)
+	    : m_program(program), m_type(type), m_wave_uniform(wave_uniform) {}
 
 	bool Run(Value value) { return Validate(value); }
 
@@ -599,23 +676,19 @@ private:
 			}
 		}
 		if (require_uniform && !m_active_mask.IsEmpty() && value == m_active_mask) return true;
-		// Integer-only dependency checks do not depend on the active EXEC mask.
-		if (!require_uniform && m_validated_dependencies.contains(inst)) return true;
-		// Uniform checks depend on the active EXEC mask; reuse a success under the same mask.
-		// Without this, shared subexpressions are revalidated once per path (exponential).
-		if (require_uniform) {
-			if (const auto it = m_validated_uniform.find(inst); it != m_validated_uniform.end() &&
-			    std::find(it->second.begin(), it->second.end(), m_active_mask) != it->second.end()) {
-				return true;
-			}
-		}
+		auto& validated = require_uniform ? m_validated_uniform : m_validated_dependencies;
+		const bool cacheable = !require_uniform || m_active_mask.IsEmpty();
+		if (cacheable && validated.contains(inst)) return true;
 		if (!m_visiting.insert(inst).second) {
 			return !require_uniform;
 		}
+		const auto lane_reads = m_lane_reads;
 		const auto finish = [&](bool valid) {
 			m_visiting.erase(inst);
-			if (valid && !require_uniform) m_validated_dependencies.insert(inst);
-			if (valid && require_uniform) m_validated_uniform[inst].push_back(m_active_mask);
+			// A lane read can skip a cyclic operand under its own EXEC mask. Only
+			// reuse uniform proofs which traversed the whole unmasked expression.
+			if (valid && cacheable && (!require_uniform || lane_reads == m_lane_reads))
+				validated.insert(inst);
 			return valid;
 		};
 		const auto op = inst->GetOpcode();
@@ -672,6 +745,12 @@ private:
 			}
 			return finish(true);
 		}
+		if (m_wave_uniform && op == ValueOpcode::GetBuiltin) {
+			const auto axis = inst->NumArgs() == 2u ? inst->Arg(1).Resolve() : Value {};
+			return finish(m_program.stage == ShaderType::Compute && inst->NumArgs() == 2u &&
+			              inst->Arg(0) == Value(static_cast<uint32_t>(StageInputKind::WorkgroupId)) &&
+			              axis.IsImmediate() && axis.GetType() == Type::U32 && axis.U32() < 3u);
+		}
 		if (op == ValueOpcode::Phi) {
 			if (m_type != RuntimeValueType::Any && !ValidateArguments(*inst, false)) {
 				return finish(false);
@@ -683,6 +762,7 @@ private:
 			return finish(Validate(invariant));
 		}
 		if (op == ValueOpcode::ReadFirstLane) {
+			++m_lane_reads;
 			if (inst->NumArgs() != 2 || inst->Arg(0).GetType() != Type::U32 ||
 			    inst->Arg(1).GetType() != Type::U1) {
 				return finish(false);
@@ -750,139 +830,1174 @@ private:
 
 	const ResourcePlan&             m_program;
 	RuntimeValueType                m_type;
+	bool                            m_wave_uniform = false;
 	Value                           m_active_mask;
 	std::unordered_set<const Inst*> m_visiting;
 	std::unordered_set<const Inst*> m_validated_dependencies;
-	std::unordered_map<const Inst*, std::vector<Value>> m_validated_uniform;
+	std::unordered_set<const Inst*> m_validated_uniform;
+	size_t                          m_lane_reads = 0;
 };
 
+// Emits one x86 function per plan. Each value, per EXEC-mask context, is a memoized thunk with a
+// state byte (0 unevaluated, 1 unknown or in progress, 2 known, 3 a control Phi holding its first
+// value) and a qword slot; a reference is `call thunk; cmp state, 2`. A value the walk body already
+// referenced is tested first and its call runs out of line. Operands that are unknown, constant or
+// plain user data are folded at emission. Registers: rdi user data, rsi flat buffer, rdx scratch
+// plus m_bias, r8 capture cursor.
+class WalkerCompiler {
+public:
+	WalkerCompiler(ResourcePlan& plan, Xbyak::CodeGenerator& code): m_plan(plan), m_code(code) {}
+
+	void Compile(std::span<const Value> values);
+
+private:
+	enum class Kind : uint8_t { Unknown, Constant, UserData, ShaderBase, Node };
+	struct Operand {
+		Kind     kind  = Kind::Unknown;
+		uint64_t value = 0;
+
+		bool operator==(const Operand& other) const = default;
+	};
+	// masked: the operand depends on its context's EXEC mask, so it is not the root context's.
+	struct Ref {
+		Operand operand;
+		bool    masked = false;
+	};
+	struct Node {
+		const Inst*          inst    = nullptr;
+		uint32_t             context = 0;
+		Operand              result;
+		std::vector<Operand> args;
+		uint32_t             slot = 0, state = 0;
+		Xbyak::Label         label;
+		bool                 pending = true, referenced = false, masked = false, called = false;
+	};
+	// An out-of-line thunk call for a walk body reference to a value the body referenced before.
+	struct Stub {
+		Operand             operand;
+		const Xbyak::Label* unknown = nullptr;
+		Xbyak::Label        entry, back;
+	};
+
+	static constexpr auto Near = Xbyak::CodeGenerator::T_NEAR;
+
+	// The scratch address at offset; offsets m_reach to m_reach + 255 take 8-bit displacements.
+	Xbyak::RegExp At(size_t offset) const { return m_code.rdx - m_bias + offset; }
+
+	bool Thunk(uint32_t index) const {
+		const auto& node = m_nodes[index];
+		return node.referenced || node.result == Operand {Kind::Node, index};
+	}
+	static bool MayBeUnknown(const Operand& operand) {
+		return operand.kind == Kind::Unknown || operand.kind == Kind::Node;
+	}
+
+	uint32_t Context(Value mask) {
+		mask = mask.Resolve();
+		const auto found = std::ranges::find(m_masks, mask);
+		if (found != m_masks.end()) return static_cast<uint32_t>(found - m_masks.begin());
+		m_masks.push_back(mask);
+		return static_cast<uint32_t>(m_masks.size() - 1u);
+	}
+
+	void AddOutput(Value value, uint32_t gate);
+	void Consume(std::vector<std::vector<uint32_t>>& gates);
+	Ref Evaluate(Value value, uint32_t context);
+	Operand Analyze(uint32_t index);
+	Operand AnalyzeRead(Node& node, const auto& arg, Operand self);
+	void Layout();
+	void Gate(std::vector<uint32_t>& gates, const Xbyak::Label& skip);
+	void Zero(uint32_t offset, uint32_t size);
+	void Branch(const Operand& operand, const Xbyak::Label& unknown);
+	void Load(const Xbyak::Reg64& reg, const Operand& operand);
+	void Base(const Operand& low, const Operand& high);
+	void Fetch(const Operand& operand, const Xbyak::Label& unknown);
+	void Set(void (Xbyak::CodeGenerator::*condition)(const Xbyak::Operand&));
+	void Store(const Node& node);
+	void EmitNode(uint32_t index);
+	void EmitRead(const Node& node);
+	void EmitStrict(const Node& node);
+
+	ResourcePlan&                                     m_plan;
+	Xbyak::CodeGenerator&                             m_code;
+	std::vector<Value>                                m_masks {Value {}};
+	std::deque<Node>                                  m_nodes;
+	std::map<std::pair<const Inst*, uint32_t>, uint32_t> m_memo;
+	std::vector<Value>                                m_outputs;
+	std::vector<std::vector<uint32_t>>                m_output_gates;
+	// Per user-data base pair of a read, the scratch slot holding the base for the walk.
+	std::map<std::pair<uint64_t, uint64_t>, uint32_t> m_bases;
+	std::deque<Stub>                                  m_stubs;
+	Xbyak::Label                                      m_ret;
+	uint32_t m_shader_base = 0, m_reach = 0, m_states = 0, m_states_end = 0, m_bias = 0;
+	uint32_t m_user_data = 0, m_captures = 0;
+	bool     m_body = true;
+};
+
+void WalkerCompiler::AddOutput(Value value, uint32_t gate) {
+	const auto* inst = value.Resolve().TryInstruction();
+	if (inst == nullptr) return;
+	auto index = inst->WalkOutput();
+	if (index >= m_outputs.size() || m_outputs[index].TryInstruction() != inst) {
+		index = static_cast<uint32_t>(m_outputs.size());
+		inst->SetWalkOutput(index);
+		m_outputs.push_back(value.Resolve());
+		m_output_gates.emplace_back();
+	}
+	m_output_gates[index].push_back(gate);
+}
+
+// Mirrors MaterializeResources: each descriptor it reads back is gated by the activity of the
+// resource root that needs it, and so are an indirect root's selector values.
+void WalkerCompiler::Consume(std::vector<std::vector<uint32_t>>& gates) {
+	const auto& sources = m_plan.descriptor_sources;
+	const auto  consume = [&](uint32_t root) {
+		if (root >= sources.size()) return;
+		const auto& indirect = sources[root].indirect_descriptor;
+		if (!indirect) {
+			gates[root].push_back(root);
+			return;
+		}
+		const auto add = [&](uint32_t source) {
+			if (source < sources.size()) gates[source].push_back(root);
+		};
+		if (indirect->sources.empty()) {
+			add(indirect->table_source);
+			if (indirect->selector) {
+				add(indirect->selector->source);
+				if (indirect->selector->rows) add(indirect->selector->rows->source);
+			}
+		}
+		for (const auto source: indirect->sources) add(source);
+		AddOutput(indirect->key_count, root);
+		AddOutput(indirect->selector_first, root);
+		AddOutput(indirect->selector_mask, root);
+	};
+	for (const auto& buffer: m_plan.info.buffers) consume(buffer.source);
+	for (const auto& image: m_plan.info.images) consume(image.source);
+	for (const auto& sampler: m_plan.info.samplers) {
+		const auto* indirect = sampler.source < sources.size() && sources[sampler.source].indirect_descriptor
+		    ? &*sources[sampler.source].indirect_descriptor : nullptr;
+		if (indirect == nullptr || indirect->sources.empty()) {
+			consume(sampler.source);
+		} else if (indirect->sources[0] < sources.size()) {
+			gates[indirect->sources[0]].push_back(indirect->sources[0]);
+		}
+	}
+	const auto& fill = m_plan.uniform_fill;
+	if (fill.fill.words != 0) {
+		AddOutput(fill.pattern_size, UINT32_MAX);
+		AddOutput(fill.element_count, UINT32_MAX);
+		for (const auto value: fill.values) AddOutput(value, UINT32_MAX);
+	}
+}
+
+WalkerCompiler::Ref WalkerCompiler::Evaluate(Value value, uint32_t context) {
+	value = value.Resolve();
+	if (value.IsEmpty()) return {};
+	if (value.IsImmediate()) {
+		uint64_t bits = 0;
+		return ImmediateBits(value, bits) ? Ref {{Kind::Constant, bits}} : Ref {};
+	}
+	const auto mask = m_masks[context];
+	if (context != 0 && value == mask) return {{Kind::Constant, 1u}, true};
+	const auto* inst = value.TryInstruction();
+	if (inst == nullptr) return {};
+	const auto op = inst->GetOpcode();
+	if (context != 0 && IsRuntimeSelect(op) && inst->NumArgs() == 3 && inst->Arg(0).Resolve() == mask) {
+		return {Evaluate(inst->Arg(1), context).operand, true};
+	}
+	switch (op) {
+		case ValueOpcode::BitCastU32F32:
+		case ValueOpcode::BitCastF32U32:
+		case ValueOpcode::ConditionRef: return Evaluate(inst->Arg(0), context);
+		case ValueOpcode::CompositeExtractU32x2: {
+			const auto* source = inst->Arg(0).ResolveInstruction();
+			const auto  index  = inst->Arg(1).Resolve();
+			if (source == nullptr || source->GetOpcode() != ValueOpcode::CompositeConstructU32x2 ||
+			    !index.IsImmediate() || index.GetType() != Type::U32 || index.U32() >= 2u) return {};
+			return Evaluate(source->Arg(index.U32()), context);
+		}
+		case ValueOpcode::ReadConst: {
+			const auto slot = inst->Arg(1).Resolve();
+			if (!slot.IsImmediate() || slot.GetType() != Type::U32 ||
+			    slot.U32() >= m_plan.srt_reads.size()) return {};
+			return Evaluate(m_plan.srt_reads[slot.U32()].value, context);
+		}
+		case ValueOpcode::ReadFirstLane:
+			// The lane read does not depend on the EXEC mask it is read under.
+			return {Evaluate(inst->Arg(0), Context(inst->Arg(1))).operand};
+		case ValueOpcode::GetUserData: {
+			const auto reg = RegIndex(inst->Arg(0).ScalarRegister());
+			if (reg < m_plan.user_data_base || reg - m_plan.user_data_base >= m_plan.user_data_count) return {};
+			return {{Kind::UserData, reg - m_plan.user_data_base}};
+		}
+		case ValueOpcode::GetShaderBase: return {{Kind::ShaderBase}};
+		case ValueOpcode::Phi:
+			if (!m_plan.control_phi_predecessors.contains(inst)) {
+				const auto invariant = ResolveInvariantPhi(m_plan, value);
+				return invariant.IsEmpty() ? Ref {} : Evaluate(invariant, context);
+			}
+			break;
+		default: break;
+	}
+	const auto [found, inserted] = m_memo.try_emplace({inst, context}, static_cast<uint32_t>(m_nodes.size()));
+	const auto index = found->second;
+	if (!inserted) {
+		auto& node = m_nodes[index];
+		if (!node.pending) return {node.result, node.masked};
+		// A cycle: the thunk reads as unknown while it runs.
+		node.referenced = true;
+		return {{Kind::Node, index}, context != 0};
+	}
+	auto& node   = m_nodes.emplace_back();
+	node.inst    = inst;
+	node.context = context;
+	node.result  = Analyze(index);
+	node.pending = false;
+	if (context != 0 && !node.masked && !node.referenced) {
+		node.result = Evaluate(value, 0).operand;
+		return {node.result};
+	}
+	return {node.result, node.masked};
+}
+
+WalkerCompiler::Operand WalkerCompiler::Analyze(uint32_t index) {
+	auto&       node = m_nodes[index];
+	const auto& inst = *node.inst;
+	const auto  self = Operand {Kind::Node, index};
+	const auto  arg  = [&](Value value) {
+		const auto ref = Evaluate(value, node.context);
+		node.masked |= ref.masked;
+		return ref.operand;
+	};
+	const auto constant = [](uint64_t value) { return Operand {Kind::Constant, value}; };
+	switch (inst.GetOpcode()) {
+		case ValueOpcode::Phi: {
+			bool known = false;
+			for (size_t i = 0; i < inst.NumArgs(); ++i) {
+				node.args.push_back(arg(inst.Arg(i)));
+				known |= node.args.back().kind != Kind::Unknown;
+			}
+			return known ? self : Operand {};
+		}
+		case ValueOpcode::LoadAddressU32:
+		case ValueOpcode::ReadConstBuffer:
+		case ValueOpcode::LoadBufferU32: return AnalyzeRead(node, arg, self);
+		case ValueOpcode::SelectU1:
+		case ValueOpcode::SelectU32:
+		case ValueOpcode::SelectF32: {
+			const auto predicate = arg(inst.Arg(0));
+			if (predicate.kind == Kind::Unknown) return {};
+			if (predicate.kind == Kind::Constant) return arg(inst.Arg(predicate.value != 0u ? 1 : 2));
+			node.args = {predicate, arg(inst.Arg(1)), arg(inst.Arg(2))};
+			return node.args[1].kind == Kind::Unknown && node.args[2].kind == Kind::Unknown ? Operand {} : self;
+		}
+		case ValueOpcode::ULessThan32:
+		case ValueOpcode::ULessThanEqual32: {
+			// No U32 is below zero and every U32 is at least zero, including an unknown loop-carried
+			// or varying lane value. args[0] is that zero-tested bound.
+			const bool less  = inst.GetOpcode() == ValueOpcode::ULessThan32;
+			const auto bound = arg(inst.Arg(less ? 1 : 0));
+			if (bound.kind == Kind::Unknown) return {};
+			if (bound.kind == Kind::Constant && static_cast<uint32_t>(bound.value) == 0u) return constant(!less);
+			node.args = {bound, arg(inst.Arg(less ? 0 : 1))};
+			return node.args[1].kind == Kind::Unknown && bound.kind == Kind::Constant ? Operand {} : self;
+		}
+		case ValueOpcode::LogicalOr:
+		case ValueOpcode::LogicalAnd: {
+			// A deciding operand, nonzero for Or and zero for And, fixes the result.
+			const bool conjunction = inst.GetOpcode() == ValueOpcode::LogicalAnd;
+			const auto decides     = [&](const Operand& x) {
+				return x.kind == Kind::Constant && (x.value == 0u) == conjunction;
+			};
+			const auto a = arg(inst.Arg(0));
+			if (decides(a)) return constant(!conjunction);
+			const auto b = arg(inst.Arg(1));
+			if (decides(b)) return constant(!conjunction);
+			if (a.kind == Kind::Constant && b.kind == Kind::Constant) return constant(conjunction);
+			if (a.kind == Kind::Constant && b.kind == Kind::Unknown) return {};
+			// Only lanes satisfying the left EXEC factor can make a conjunction true, so an
+			// unknown left side retries the right one under that factor as its mask.
+			Operand refined;
+			if (conjunction && MayBeUnknown(a)) {
+				refined = Evaluate(inst.Arg(1), Context(inst.Arg(0))).operand;
+				if (refined == b || (refined.kind == Kind::Constant && refined.value != 0u)) refined = {};
+				if (a.kind == Kind::Unknown && refined.kind == Kind::Constant) return constant(0u);
+			}
+			if (a.kind == Kind::Unknown && refined.kind == Kind::Unknown &&
+			    (b.kind == Kind::Unknown || b.kind == Kind::Constant)) return {};
+			node.args = {a, b, refined};
+			return self;
+		}
+		case ValueOpcode::CompositeExtractU64: {
+			const auto component = inst.Arg(1).Resolve();
+			if (!component.IsImmediate() || component.GetType() != Type::U32 || component.U32() >= 2u) return {};
+			[[fallthrough]];
+		}
+		default:
+			// The other runtime-uniform ops are strict; a U32x2 pair is only read through its extracts.
+			if (!IsRuntimeUniformOp(inst.GetOpcode()) || inst.GetOpcode() == ValueOpcode::CompositeConstructU32x2)
+				return {};
+			for (size_t i = 0; i < inst.NumArgs(); ++i) {
+				node.args.push_back(arg(inst.Arg(i)));
+				if (node.args.back().kind == Kind::Unknown) return {};
+			}
+			return self;
+	}
+}
+
+WalkerCompiler::Operand WalkerCompiler::AnalyzeRead(Node& node, const auto& arg, Operand self) {
+	const auto& inst = *node.inst;
+	const auto* handle = inst.Arg(0).ResolveInstruction();
+	if (!IsRawRead(m_plan, inst) || handle == nullptr) return {};
+	const bool vector = inst.GetOpcode() == ValueOpcode::LoadBufferU32;
+	if (vector) {
+		const auto guard = arg(inst.Arg(4));
+		if (guard.kind == Kind::Unknown) return {};
+		if (guard.kind == Kind::Constant && guard.value == 0u) return {Kind::Constant, 0u};
+		node.args.push_back(guard);
+	}
+	const bool buffer = inst.GetOpcode() != ValueOpcode::LoadAddressU32;
+	const auto offset = static_cast<int32_t>(m_plan.memory_info[inst.Flags<MemoryFlags>().index].offset);
+	bool failed = buffer && (handle->NumArgs() != 4u || offset < 0);
+	for (const auto& word: {handle->Arg(0), handle->Arg(1), inst.Arg(1)}) {
+		node.args.push_back(arg(word));
+		failed |= node.args.back().kind == Kind::Unknown;
+	}
+	for (uint32_t word = 2; buffer && !failed && word < 4u; ++word) {
+		node.args.push_back(arg(handle->Arg(word)));
+		failed |= node.args.back().kind == Kind::Unknown;
+	}
+	if (!failed) return self;
+	// A disabled vector lane still reads zero.
+	if (!vector || node.args[0].kind == Kind::Constant) return {};
+	node.args.resize(1);
+	return self;
+}
+
+void WalkerCompiler::Layout() {
+	uint32_t offset = OutputOffset(m_plan) + static_cast<uint32_t>(m_outputs.size()) * 8u;
+	m_shader_base = offset;
+	offset += 8u;
+	for (uint32_t index = 0; index < m_nodes.size(); ++index) {
+		if (!Thunk(index)) continue;
+		auto& node = m_nodes[index];
+		node.slot  = offset;
+		offset += 8u;
+		// EmitRead forms a read's base from the two operands after LoadBufferU32's leading test.
+		const auto   op   = node.inst->GetOpcode();
+		const size_t skip = op == ValueOpcode::LoadBufferU32 ? 1u : 0u;
+		const bool read = op == ValueOpcode::LoadAddressU32 || op == ValueOpcode::ReadConstBuffer ||
+		                  op == ValueOpcode::LoadBufferU32;
+		if (read && node.result == Operand {Kind::Node, index} && node.args.size() > skip + 2u &&
+		    node.args[skip].kind == Kind::UserData && node.args[skip + 1].kind == Kind::UserData) {
+			m_bases.try_emplace({node.args[skip].value, node.args[skip + 1].value}, 0u);
+		}
+	}
+	m_reach = offset;
+	m_bias  = m_reach + 128u;
+	offset += static_cast<uint32_t>(m_plan.control_flow.size());
+	m_states = offset;
+	for (uint32_t index = 0; index < m_nodes.size(); ++index) {
+		if (Thunk(index)) m_nodes[index].state = offset++;
+	}
+	m_states_end = offset;
+	offset       = (offset + 7u) & ~7u;
+	for (auto& [pair, slot]: m_bases) {
+		slot = offset;
+		offset += 8u;
+	}
+	// Captured addresses come last; EmitRead counts them.
+	m_plan.srt_captures = offset;
+}
+
+// Falls through when any gating source is active. The list is not empty.
+void WalkerCompiler::Gate(std::vector<uint32_t>& gates, const Xbyak::Label& skip) {
+	auto& c = m_code;
+	std::ranges::sort(gates);
+	if (gates.back() == UINT32_MAX) return;
+	gates.erase(std::unique(gates.begin(), gates.end()), gates.end());
+	Xbyak::Label active;
+	for (size_t i = 0; i < gates.size(); ++i) {
+		c.cmp(c.byte[At(ActiveOffset(m_plan) + gates[i])], 0);
+		if (i + 1u < gates.size()) {
+			c.jne(active, Near);
+		} else {
+			c.je(skip, Near);
+		}
+	}
+	c.L(active);
+}
+
+void WalkerCompiler::Zero(uint32_t offset, uint32_t size) {
+	auto& c = m_code;
+	if (size == 0) return;
+	c.mov(c.r11, c.rdi);
+	c.lea(c.rdi, c.ptr[At(offset)]);
+	c.mov(c.ecx, size);
+	c.xor_(c.eax, c.eax);
+	c.rep();
+	c.stosb();
+	c.mov(c.rdi, c.r11);
+}
+
+// Jumps to unknown unless the operand has a value at run time.
+void WalkerCompiler::Branch(const Operand& operand, const Xbyak::Label& unknown) {
+	auto& c = m_code;
+	if (operand.kind == Kind::Unknown) {
+		c.jmp(unknown, Near);
+	} else if (operand.kind == Kind::Node) {
+		auto& node = m_nodes[operand.value];
+		if (m_body && node.called) {
+			auto& stub   = m_stubs.emplace_back();
+			stub.operand = operand;
+			stub.unknown = &unknown;
+			c.cmp(c.byte[At(node.state)], 2);
+			c.jne(stub.entry, Near);
+			c.L(stub.back);
+			return;
+		}
+		node.called |= m_body;
+		c.call(node.label);
+		c.cmp(c.byte[At(node.state)], 2);
+		c.jne(unknown, Near);
+	}
+}
+
+void WalkerCompiler::Load(const Xbyak::Reg64& reg, const Operand& operand) {
+	auto& c = m_code;
+	switch (operand.kind) {
+		case Kind::Constant: c.mov(reg, operand.value); break;
+		case Kind::UserData:
+			m_user_data = std::max(m_user_data, static_cast<uint32_t>(operand.value) + 1u);
+			c.mov(reg.cvt32(), c.dword[c.rdi + operand.value * sizeof(uint32_t)]);
+			break;
+		case Kind::ShaderBase: c.mov(reg, c.qword[At(m_shader_base)]); break;
+		case Kind::Node: c.mov(reg, c.qword[At(m_nodes[operand.value].slot)]); break;
+		case Kind::Unknown: break;
+	}
+}
+
+// rax = the 48-bit base (high << 32 | low) with its low two bits clear.
+void WalkerCompiler::Base(const Operand& low, const Operand& high) {
+	auto& c = m_code;
+	Load(c.rax, high);
+	c.shl(c.rax, 48);
+	c.shr(c.rax, 16);
+	Load(c.rcx, low);
+	c.and_(c.ecx, ~3u);
+	c.or_(c.rax, c.rcx);
+}
+
+// Loads the operand into rax, or jumps to unknown when it has no value at run time.
+void WalkerCompiler::Fetch(const Operand& operand, const Xbyak::Label& unknown) {
+	Branch(operand, unknown);
+	Load(m_code.rax, operand);
+}
+
+// Sets eax to 1 when the condition holds, else 0.
+void WalkerCompiler::Set(void (Xbyak::CodeGenerator::*condition)(const Xbyak::Operand&)) {
+	(m_code.*condition)(m_code.al);
+	m_code.movzx(m_code.eax, m_code.al);
+}
+
+void WalkerCompiler::Store(const Node& node) {
+	auto& c = m_code;
+	c.mov(c.qword[At(node.slot)], c.rax);
+	c.mov(c.byte[At(node.state)], 2);
+	c.ret();
+}
+
+void WalkerCompiler::EmitNode(uint32_t index) {
+	auto&       c     = m_code;
+	auto&       node  = m_nodes[index];
+	const auto& args  = node.args;
+	const auto  state = c.byte[At(node.state)];
+	c.L(node.label);
+	c.cmp(state, 0);
+	c.jne(m_ret, Near);
+	c.mov(state, 1);
+	if (node.result != Operand {Kind::Node, index}) {
+		// A cycle referenced this value before it folded to another operand.
+		Fetch(node.result, m_ret);
+		Store(node);
+		return;
+	}
+	switch (node.inst->GetOpcode()) {
+		case ValueOpcode::Phi: {
+			// Only predecessors reached by this walk contribute, and they must agree. The state is 3
+			// once one of them has stored the value; callers read it like 1, as unknown.
+			const auto& blocks = m_plan.control_phi_predecessors.at(node.inst);
+			for (size_t i = 0; i < args.size(); ++i) {
+				Xbyak::Label next, first;
+				c.cmp(c.byte[At(m_reach + blocks[i])], 0);
+				c.je(next, Near);
+				Fetch(args[i], m_ret);
+				c.cmp(state, 1);
+				c.je(first, Near);
+				c.cmp(c.rax, c.qword[At(node.slot)]);
+				c.jne(m_ret, Near);
+				c.jmp(next, Near);
+				c.L(first);
+				c.mov(c.qword[At(node.slot)], c.rax);
+				c.mov(state, 3);
+				c.L(next);
+			}
+			c.cmp(state, 3);
+			c.jne(m_ret, Near);
+			c.mov(state, 2);
+			c.ret();
+			return;
+		}
+		case ValueOpcode::LoadAddressU32:
+		case ValueOpcode::ReadConstBuffer:
+		case ValueOpcode::LoadBufferU32: EmitRead(node); return;
+		case ValueOpcode::SelectU1:
+		case ValueOpcode::SelectU32:
+		case ValueOpcode::SelectF32: {
+			Xbyak::Label other;
+			Fetch(args[0], m_ret);
+			c.test(c.rax, c.rax);
+			c.jz(other, Near);
+			Fetch(args[1], m_ret);
+			Store(node);
+			c.L(other);
+			Fetch(args[2], m_ret);
+			Store(node);
+			return;
+		}
+		case ValueOpcode::ULessThan32:
+		case ValueOpcode::ULessThanEqual32: {
+			const bool less = node.inst->GetOpcode() == ValueOpcode::ULessThan32;
+			Xbyak::Label bound_zero;
+			Fetch(args[0], m_ret);
+			c.test(c.eax, c.eax);
+			c.jz(bound_zero, Near);
+			Branch(args[1], m_ret);
+			Load(c.rax, args[0]);
+			Load(c.rcx, args[1]);
+			// ULT tests other < bound, ULE bound <= other.
+			c.cmp(c.ecx, c.eax);
+			Set(less ? &Xbyak::CodeGenerator::setb : &Xbyak::CodeGenerator::setae);
+			Store(node);
+			c.L(bound_zero);
+			c.mov(c.eax, uint32_t {!less});
+			Store(node);
+			return;
+		}
+		case ValueOpcode::LogicalOr:
+		case ValueOpcode::LogicalAnd: {
+			const bool conjunction = node.inst->GetOpcode() == ValueOpcode::LogicalAnd;
+			Xbyak::Label unknown_left, refine, decided;
+			const auto decide = [&] {
+				if (conjunction) {
+					c.jz(decided, Near);
+				} else {
+					c.jnz(decided, Near);
+				}
+			};
+			Branch(args[0], unknown_left);
+			if (args[0].kind != Kind::Unknown) {
+				Load(c.rax, args[0]);
+				c.test(c.rax, c.rax);
+				decide();
+				Fetch(args[1], m_ret);
+				c.test(c.rax, c.rax);
+				Set(&Xbyak::CodeGenerator::setne);
+				Store(node);
+			}
+			c.L(unknown_left);
+			if (MayBeUnknown(args[0])) {
+				// Without the left side only a deciding right side, or a conjunction's zero
+				// refined right side, is known.
+				if (args[1].kind != Kind::Unknown) {
+					Fetch(args[1], refine);
+					c.test(c.rax, c.rax);
+					decide();
+				}
+				c.L(refine);
+				Fetch(args[2], m_ret);
+				c.test(c.rax, c.rax);
+				c.jnz(m_ret, Near);
+			}
+			c.L(decided);
+			c.mov(c.eax, uint32_t {!conjunction});
+			Store(node);
+			return;
+		}
+		default: EmitStrict(node); return;
+	}
+}
+
+// Raw scalar and uniform DWORD buffer loads; out-of-bounds reads are zero.
+void WalkerCompiler::EmitRead(const Node& node) {
+	auto&      c    = m_code;
+	const auto& inst = *node.inst;
+	const auto op = inst.GetOpcode();
+	const bool vector = op == ValueOpcode::LoadBufferU32;
+	auto args = std::span(node.args);
+	Xbyak::Label zero;
+	if (vector) {
+		Fetch(args[0], m_ret);
+		c.test(c.rax, c.rax);
+		c.jz(zero, Near);
+		args = args.subspan(1);
+		if (args.empty()) c.jmp(m_ret, Near);
+	}
+	if (!args.empty()) {
+		for (const auto& arg: args) Branch(arg, m_ret);
+		const auto immediate =
+		    static_cast<int64_t>(static_cast<int32_t>(m_plan.memory_info[inst.Flags<MemoryFlags>().index].offset)) &
+		    ~int64_t {3};
+		// A constant offset folds into the displacement; r10 = the address.
+		const auto constant = int64_t {static_cast<uint32_t>(args[2].value) & ~3u} + immediate;
+		const bool folded   = args[2].kind == Kind::Constant && constant + 4 <= INT32_MAX;
+		const auto offset   = folded ? Xbyak::RegExp(static_cast<size_t>(constant))
+		                             : c.r9 + static_cast<size_t>(immediate);
+		if (args[0].kind == Kind::UserData && args[1].kind == Kind::UserData) {
+			c.mov(c.rax, c.qword[At(m_bases.at({args[0].value, args[1].value}))]);
+		} else {
+			Base(args[0], args[1]);
+		}
+		if (!folded) {
+			Load(c.r9, args[2]);
+			c.and_(c.r9d, ~3u);
+		}
+		c.lea(c.r10, c.ptr[c.rax + offset]);
+		if (op == ValueOpcode::LoadAddressU32) {
+			c.mov(c.rcx, c.r10);
+			c.shr(c.rcx, 48);
+			c.jnz(m_ret, Near);
+		} else {
+			Load(c.r11, args[1]);
+			c.shr(c.r11d, 16);
+			if (vector) {
+				// Only the uniform, unswizzled structured DWORD address is evaluated on the host.
+				c.test(c.r11d, 1u << 15u);
+				c.jnz(m_ret, Near);
+				Load(c.rcx, args[4]);
+				c.test(c.ecx, (1u << 23u) | 0xf0000000u);
+				c.jnz(m_ret, Near);
+				c.test(c.r11d, 0x3fffu);
+				c.jz(zero, Near);
+				c.test(c.ecx, 0x7fu << 12u);
+				c.jz(zero, Near);
+			}
+			c.and_(c.r11d, 0x3fffu);
+			Load(c.rcx, args[3]);
+			if (vector) {
+				c.test(c.ecx, c.ecx);
+				c.jz(zero, Near);
+			}
+			Xbyak::Label sized;
+			c.test(c.r11d, c.r11d);
+			c.jz(sized, Near);
+			c.imul(c.rcx, c.r11);
+			c.L(sized);
+			c.lea(c.r11, c.ptr[offset + 4u]);
+			c.cmp(c.r11, c.rcx);
+			c.ja(zero, Near);
+		}
+		// Every guest load is mov eax, [r10] (41 8b 02), which the fault handler completes.
+		c.mov(c.eax, c.dword[c.r10]);
+		++m_captures;
+		c.mov(c.qword[c.r8], c.r10);
+		c.add(c.r8, 8);
+		Store(node);
+	}
+	// Only buffer reads have a zero path.
+	if (op == ValueOpcode::LoadAddressU32) return;
+	c.L(zero);
+	c.xor_(c.eax, c.eax);
+	Store(node);
+}
+
+void WalkerCompiler::EmitStrict(const Node& node) {
+	auto&       c    = m_code;
+	const auto& inst = *node.inst;
+	for (const auto& arg: node.args) Branch(arg, m_ret);
+	const std::array regs {c.rax, c.rcx, c.r9, c.r11};
+	for (size_t i = 0; i < node.args.size() && i < regs.size(); ++i) Load(regs[i], node.args[i]);
+	// Field ops require offset + width <= 32. Leaves (1 << width) - 1 in r11, the offset in
+	// cl and the former rcx (the offset or the inserted value) in r10.
+	const auto field = [&](const Xbyak::Reg32& offset, const Xbyak::Reg32& width) {
+		c.lea(c.r10, c.ptr[offset.cvt64() + width.cvt64()]);
+		c.cmp(c.r10, 32);
+		c.ja(m_ret, Near);
+		c.mov(c.r10, c.rcx);
+		c.mov(c.ecx, width);
+		c.mov(c.r11d, 1);
+		c.shl(c.r11, c.cl);
+		c.dec(c.r11);
+		c.mov(c.ecx, offset.getIdx() == Xbyak::Operand::RCX ? c.r10d : offset);
+	};
+	switch (inst.GetOpcode()) {
+		case ValueOpcode::CompositeConstructU64:
+			c.shl(c.rcx, 32);
+			c.or_(c.rax, c.rcx);
+			break;
+		case ValueOpcode::CompositeExtractU64:
+			if (inst.Arg(1).Resolve().U32() != 0u) c.shr(c.rax, 32);
+			c.mov(c.eax, c.eax);
+			break;
+		case ValueOpcode::IAdd32: c.add(c.eax, c.ecx); break;
+		case ValueOpcode::IAdd64: c.add(c.rax, c.rcx); break;
+		case ValueOpcode::ISub32: c.sub(c.eax, c.ecx); break;
+		case ValueOpcode::ISub64: c.sub(c.rax, c.rcx); break;
+		case ValueOpcode::IMul32: c.imul(c.eax, c.ecx); break;
+		case ValueOpcode::UMulHi:
+			c.imul(c.rax, c.rcx);
+			c.shr(c.rax, 32);
+			break;
+		case ValueOpcode::UMin32:
+			c.cmp(c.eax, c.ecx);
+			c.cmova(c.eax, c.ecx);
+			break;
+		case ValueOpcode::UMax32:
+			c.cmp(c.eax, c.ecx);
+			c.cmovb(c.eax, c.ecx);
+			break;
+		case ValueOpcode::SMin32:
+			c.cmp(c.eax, c.ecx);
+			c.cmovg(c.eax, c.ecx);
+			break;
+		case ValueOpcode::SMax32:
+			c.cmp(c.eax, c.ecx);
+			c.cmovl(c.eax, c.ecx);
+			break;
+		case ValueOpcode::ConvertF32U32:
+			c.cvtsi2ss(c.xmm0, c.rax);
+			c.movd(c.eax, c.xmm0);
+			break;
+		case ValueOpcode::ConvertU32F32: {
+			// The conversion saturates and maps NaN to zero.
+			Xbyak::Label done;
+			c.movd(c.xmm0, c.eax);
+			c.xorps(c.xmm1, c.xmm1);
+			c.xor_(c.eax, c.eax);
+			c.ucomiss(c.xmm0, c.xmm1);
+			c.jbe(done, Near);
+			c.mov(c.ecx, 0x4f800000u);
+			c.movd(c.xmm1, c.ecx);
+			c.mov(c.eax, UINT32_MAX);
+			c.ucomiss(c.xmm0, c.xmm1);
+			c.jae(done, Near);
+			c.cvttss2si(c.rax, c.xmm0);
+			c.L(done);
+			break;
+		}
+		case ValueOpcode::ConvertS32F32: {
+			// The conversion saturates and maps NaN to zero. cvttss2si's out-of-range result,
+			// INT32_MIN, is already right for negative overflow.
+			Xbyak::Label done;
+			c.movd(c.xmm0, c.eax);
+			c.xor_(c.eax, c.eax);
+			c.ucomiss(c.xmm0, c.xmm0);
+			c.jp(done, Near);
+			c.mov(c.ecx, 0x4f000000u);
+			c.movd(c.xmm1, c.ecx);
+			c.mov(c.eax, INT32_MAX);
+			c.ucomiss(c.xmm0, c.xmm1);
+			c.jae(done, Near);
+			c.cvttss2si(c.eax, c.xmm0);
+			c.L(done);
+			break;
+		}
+		case ValueOpcode::FPMul32:
+			c.movd(c.xmm0, c.eax);
+			c.movd(c.xmm1, c.ecx);
+			c.mulss(c.xmm0, c.xmm1);
+			c.movd(c.eax, c.xmm0);
+			break;
+		case ValueOpcode::FPTrunc32:
+			c.movd(c.xmm0, c.eax);
+			c.roundss(c.xmm0, c.xmm0, 3);
+			c.movd(c.eax, c.xmm0);
+			break;
+		case ValueOpcode::FPRecipIFlag32:
+			// Normal positive powers of two have exact normal reciprocals in every FP mode.
+			c.test(c.eax, 0x807fffffu);
+			c.jnz(m_ret, Near);
+			c.shr(c.eax, 23);
+			c.jz(m_ret, Near);
+			c.cmp(c.eax, 254);
+			c.jae(m_ret, Near);
+			c.neg(c.eax);
+			c.add(c.eax, 254);
+			c.shl(c.eax, 23);
+			break;
+		case ValueOpcode::FPIsNan32:
+			c.and_(c.eax, 0x7fffffffu);
+			c.cmp(c.eax, 0x7f800000u);
+			Set(&Xbyak::CodeGenerator::seta);
+			break;
+		case ValueOpcode::FPOrdLessThanEqual32:
+		case ValueOpcode::FPOrdGreaterThanEqual32:
+			if (inst.Flags<FPCompareFlags>().flush_input_denorms) {
+				for (const auto& reg: {c.eax, c.ecx}) {
+					Xbyak::Label normal;
+					c.mov(c.r11d, reg);
+					c.and_(c.r11d, 0x7fffffffu);
+					c.cmp(c.r11d, 0x00800000u);
+					c.jae(normal, Near);
+					c.and_(reg, 0x80000000u);
+					c.L(normal);
+				}
+			}
+			c.movd(c.xmm0, c.eax);
+			c.movd(c.xmm1, c.ecx);
+			// Unordered operands set CF, so AE is false for NaN.
+			if (inst.GetOpcode() == ValueOpcode::FPOrdLessThanEqual32) {
+				c.ucomiss(c.xmm1, c.xmm0);
+			} else {
+				c.ucomiss(c.xmm0, c.xmm1);
+			}
+			Set(&Xbyak::CodeGenerator::setae);
+			break;
+		case ValueOpcode::BitwiseAnd32: c.and_(c.eax, c.ecx); break;
+		case ValueOpcode::BitwiseAnd64: c.and_(c.rax, c.rcx); break;
+		case ValueOpcode::BitwiseOr32: c.or_(c.eax, c.ecx); break;
+		case ValueOpcode::BitwiseXor32: c.xor_(c.eax, c.ecx); break;
+		case ValueOpcode::BitwiseNot32: c.not_(c.eax); break;
+		case ValueOpcode::ShiftLeftLogical32: c.shl(c.eax, c.cl); break;
+		case ValueOpcode::ShiftLeftLogical64: c.shl(c.rax, c.cl); break;
+		case ValueOpcode::ShiftRightLogical32: c.shr(c.eax, c.cl); break;
+		case ValueOpcode::ShiftRightLogical64: c.shr(c.rax, c.cl); break;
+		case ValueOpcode::ShiftRightArithmetic32: c.sar(c.eax, c.cl); break;
+		case ValueOpcode::ShiftRightArithmetic64: c.sar(c.rax, c.cl); break;
+		case ValueOpcode::BitFieldUExtract:
+			field(c.ecx, c.r9d);
+			c.shr(c.rax, c.cl);
+			c.and_(c.rax, c.r11);
+			break;
+		case ValueOpcode::BitFieldSExtract: {
+			Xbyak::Label done;
+			field(c.ecx, c.r9d);
+			c.shr(c.rax, c.cl);
+			c.and_(c.rax, c.r11);
+			// Width zero tests bit 63, which is clear.
+			c.lea(c.ecx, c.ptr[c.r9 - 1]);
+			c.bt(c.rax, c.rcx);
+			c.jnc(done, Near);
+			c.not_(c.r11);
+			c.or_(c.rax, c.r11);
+			c.mov(c.eax, c.eax);
+			c.L(done);
+			break;
+		}
+		case ValueOpcode::BitFieldInsert:
+			field(c.r9d, c.r11d);
+			c.shl(c.r11, c.cl);
+			c.shl(c.r10, c.cl);
+			c.and_(c.r10, c.r11);
+			c.not_(c.r11);
+			c.and_(c.rax, c.r11);
+			c.or_(c.rax, c.r10);
+			c.mov(c.eax, c.eax);
+			break;
+		case ValueOpcode::IEqual32:
+			c.cmp(c.eax, c.ecx);
+			Set(&Xbyak::CodeGenerator::sete);
+			break;
+		case ValueOpcode::INotEqual32:
+			c.cmp(c.eax, c.ecx);
+			Set(&Xbyak::CodeGenerator::setne);
+			break;
+		case ValueOpcode::IEqual64:
+			c.cmp(c.rax, c.rcx);
+			Set(&Xbyak::CodeGenerator::sete);
+			break;
+		case ValueOpcode::INotEqual64:
+			c.cmp(c.rax, c.rcx);
+			Set(&Xbyak::CodeGenerator::setne);
+			break;
+		case ValueOpcode::UGreaterThan32:
+			c.cmp(c.eax, c.ecx);
+			Set(&Xbyak::CodeGenerator::seta);
+			break;
+		case ValueOpcode::SGreaterThanEqual32:
+			c.cmp(c.eax, c.ecx);
+			Set(&Xbyak::CodeGenerator::setge);
+			break;
+		case ValueOpcode::LogicalXor:
+			c.test(c.rax, c.rax);
+			c.setne(c.al);
+			c.test(c.rcx, c.rcx);
+			c.setne(c.cl);
+			c.xor_(c.al, c.cl);
+			c.movzx(c.eax, c.al);
+			break;
+		case ValueOpcode::LogicalNot:
+			c.test(c.rax, c.rax);
+			Set(&Xbyak::CodeGenerator::sete);
+			break;
+		default: EXIT("unexpected SRT walker opcode\n");
+	}
+	Store(node);
+}
+
+void WalkerCompiler::Compile(std::span<const Value> values) {
+	auto&       c         = m_code;
+	const auto& sources   = m_plan.descriptor_sources;
+	const auto& blocks    = m_plan.control_flow;
+	const bool  resources = values.empty();
+	std::vector<std::vector<uint32_t>> gates(sources.size());
+	if (resources) Consume(gates);
+	for (const auto value: values) AddOutput(value, UINT32_MAX);
+	// Analyze every root first, so thunk bodies only reuse finished operands.
+	std::vector<Operand>              conditions, reads, outputs;
+	std::vector<std::vector<Operand>> descriptors(sources.size());
+	if (resources) {
+		for (const auto& block: blocks) conditions.push_back(Evaluate(block.condition, 0).operand);
+		for (const auto& read: m_plan.srt_reads) reads.push_back(Evaluate(read.value, 0).operand);
+		for (uint32_t source = 0; source < sources.size(); ++source) {
+			if (gates[source].empty()) continue;
+			for (uint32_t word = 0; word < sources[source].dword_count; ++word)
+				descriptors[source].push_back(Evaluate(sources[source].dwords[word], 0).operand);
+		}
+	}
+	for (const auto value: m_outputs) outputs.push_back(Evaluate(value, 0).operand);
+	Layout();
+
+	Xbyak::Label pass, fail, reset;
+	// Unknown targets of walk body references; stubs jump to them after the body.
+	std::deque<Xbyak::Label> exits;
+	c.add(c.rdx, m_bias);
+	c.mov(c.qword[At(m_shader_base)], c.rcx);
+	for (const auto& [pair, slot]: m_bases) {
+		Base({Kind::UserData, pair.first}, {Kind::UserData, pair.second});
+		c.mov(c.qword[At(slot)], c.rax);
+	}
+	Zero(m_reach, m_states_end - m_reach);
+	c.lea(c.r8, c.ptr[At(m_plan.srt_captures)]);
+	if (!resources) {
+		for (uint32_t block = 0; block < blocks.size(); ++block)
+			c.mov(c.byte[At(m_reach + block)], 1);
+	} else if (!blocks.empty()) {
+		// Reachability grows monotonically. A newly reached predecessor of an evaluated
+		// control Phi restarts the walk with fresh values; a retreating edge resumes at its target.
+		std::vector<std::vector<uint32_t>> rechecks(blocks.size());
+		for (uint32_t index = 0; index < m_nodes.size(); ++index) {
+			const auto& node = m_nodes[index];
+			if (node.inst->GetOpcode() != ValueOpcode::Phi || node.result != Operand {Kind::Node, index}) continue;
+			for (const auto block: m_plan.control_phi_predecessors.at(node.inst)) rechecks[block].push_back(node.state);
+		}
+		std::vector<Xbyak::Label> starts(blocks.size());
+		c.mov(c.byte[At(m_reach)], 1);
+		c.L(pass);
+		for (uint32_t block = 0; block < blocks.size(); ++block) {
+			Xbyak::Label next;
+			const auto mark = [&](uint32_t target) {
+				const auto reach = c.byte[At(m_reach + target)];
+				// Reaching a later block without control Phis to recheck only sets its byte.
+				if (target > block && rechecks[target].empty()) {
+					c.mov(reach, 1);
+					return;
+				}
+				Xbyak::Label reached;
+				c.cmp(reach, 0);
+				c.jne(reached, Near);
+				c.mov(reach, 1);
+				for (const auto state: rechecks[target]) {
+					c.cmp(c.byte[At(state)], 0);
+					c.jne(reset, Near);
+				}
+				if (target <= block) c.jmp(starts[target], Near);
+				c.L(reached);
+			};
+			const auto& successors = blocks[block].successors;
+			const auto  condition  = conditions[block];
+			c.L(starts[block]);
+			c.cmp(c.byte[At(m_reach + block)], 0);
+			c.je(next, Near);
+			if (condition.kind == Kind::Constant) {
+				mark(successors[condition.value != 0u ? 0 : 1]);
+			} else {
+				if (condition.kind != Kind::Unknown) {
+					auto&        both = exits.emplace_back();
+					Xbyak::Label other;
+					Fetch(condition, both);
+					c.test(c.rax, c.rax);
+					c.jz(other, Near);
+					mark(successors[0]);
+					c.jmp(next, Near);
+					c.L(other);
+					mark(successors[1]);
+					c.jmp(next, Near);
+					c.L(both);
+				}
+				for (const auto successor: successors) mark(successor);
+			}
+			c.L(next);
+		}
+	}
+	if (resources) {
+		const auto flat = [&](uint32_t slot) {
+			const auto offset = slot < reads.size() ? m_plan.srt_reads[slot].flat_offset : UINT32_MAX;
+			if (offset >= reads.size()) {
+				c.jmp(fail, Near);
+				return;
+			}
+			Fetch(reads[slot], fail);
+			c.mov(c.dword[c.rsi + offset * sizeof(uint32_t)], c.eax);
+		};
+		if (blocks.empty()) {
+			for (uint32_t slot = 0; slot < reads.size(); ++slot) flat(slot);
+		}
+		for (uint32_t block = 0; block < blocks.size(); ++block) {
+			if (blocks[block].srt_reads.empty()) continue;
+			Xbyak::Label skip;
+			c.cmp(c.byte[At(m_reach + block)], 0);
+			c.je(skip, Near);
+			for (const auto slot: blocks[block].srt_reads) flat(slot);
+			c.L(skip);
+		}
+		// A source or image no block lists is always active.
+		for (uint32_t index = 0; index < sources.size() + m_plan.info.images.size(); ++index) {
+			const bool     image = index >= sources.size();
+			const uint32_t id    = image ? index - static_cast<uint32_t>(sources.size()) : index;
+			bool listed = false;
+			for (uint32_t block = 0; block < blocks.size(); ++block) {
+				const auto& list = image ? blocks[block].images : blocks[block].sources;
+				if (std::ranges::find(list, id) == list.end()) continue;
+				if (listed) {
+					c.or_(c.al, c.byte[At(m_reach + block)]);
+				} else {
+					c.mov(c.al, c.byte[At(m_reach + block)]);
+				}
+				listed = true;
+			}
+			const auto active = c.byte[At(ActiveOffset(m_plan) + index)];
+			if (listed) {
+				c.mov(active, c.al);
+			} else {
+				c.mov(active, 1);
+			}
+		}
+		for (uint32_t source = 0; source < sources.size(); ++source) {
+			if (gates[source].empty()) continue;
+			auto&      skip  = exits.emplace_back();
+			const auto known = c.dword[At(source * DescriptorStride + 8u * sizeof(uint32_t))];
+			c.mov(known, 0);
+			Gate(gates[source], skip);
+			for (uint32_t word = 0; word < descriptors[source].size(); ++word) {
+				Fetch(descriptors[source][word], skip);
+				c.mov(c.dword[At(source * DescriptorStride + word * sizeof(uint32_t))], c.eax);
+			}
+			c.mov(known, 1);
+			c.L(skip);
+		}
+	}
+	for (uint32_t index = 0; index < outputs.size(); ++index) {
+		auto&      skip   = exits.emplace_back();
+		const auto output = c.qword[At(OutputOffset(m_plan) + index * 8u)];
+		c.mov(output, -1);
+		Gate(m_output_gates[index], skip);
+		Fetch(outputs[index], skip);
+		c.mov(c.eax, c.eax);
+		c.mov(output, c.rax);
+		c.L(skip);
+	}
+	c.mov(c.rax, c.r8);
+	c.L(m_ret);
+	c.ret();
+	c.L(fail);
+	c.xor_(c.eax, c.eax);
+	c.ret();
+	if (resources && !blocks.empty()) {
+		c.L(reset);
+		Zero(m_states, m_states_end - m_states);
+		c.lea(c.r8, c.ptr[At(m_plan.srt_captures)]);
+		c.jmp(pass, Near);
+	}
+	m_body = false;
+	for (uint32_t index = 0; index < m_nodes.size(); ++index) {
+		if (Thunk(index)) EmitNode(index);
+	}
+	for (auto& stub: m_stubs) {
+		c.L(stub.entry);
+		Branch(stub.operand, *stub.unknown);
+		c.jmp(stub.back, Near);
+	}
+	m_plan.srt_scratch.assign(m_plan.srt_captures / 8u + m_captures, 0u);
+	m_plan.srt_user_data = m_user_data;
+	c.readyRE();
+	EXIT_IF(Xbyak::GetError() != 0);
+}
 
 } // namespace
 
-void CompileSrtWalker(ResourcePlan& program) {
-	if (!program.resource_tracking_complete || !program.srt_plan_complete ||
-	    program.capture_specialization_reads || !program.control_flow.empty() ||
-	    program.srt_reads.empty()) return;
-
-	using Reads = std::map<int32_t, const SrtRead*>;
-	std::map<uint32_t, Reads> roots;
-	std::unordered_map<const Inst*, Reads> pointer_uses;
-	std::unordered_map<const Inst*, int32_t> offsets;
-	for (const auto& read: program.srt_reads) {
-		const auto* inst = read.value.Resolve().TryInstruction();
-		if (inst == nullptr || inst->GetOpcode() != ValueOpcode::LoadAddressU32 ||
-		    inst->NumArgs() < 2 || !IsRawRead(program, *inst) ||
-		    read.flat_offset >= program.srt_reads.size()) return;
-		const auto offset = inst->Arg(1).Resolve();
-		if (!offset.IsImmediate() || offset.GetType() != Type::U32) return;
-		const auto& memory = program.memory_info[inst->Flags<MemoryFlags>().index];
-		const auto relative =
-		    (static_cast<int64_t>(static_cast<int32_t>(memory.offset)) & ~int64_t {3}) +
-		    static_cast<int64_t>(offset.U32() & ~3u);
-		if (relative < INT32_MIN || relative > INT32_MAX ||
-		    !offsets.emplace(inst, static_cast<int32_t>(relative)).second) return;
-	}
-	uint32_t user_data_count = 0;
-	for (const auto& read: program.srt_reads) {
-		const auto* inst = read.value.ResolveInstruction();
-		const auto* handle = inst->Arg(0).Resolve().TryInstruction();
-		if (handle == nullptr || handle->GetOpcode() != ValueOpcode::GetAddressResource ||
-		    handle->NumArgs() != 2) return;
-		const auto* low = handle->Arg(0).Resolve().TryInstruction();
-		const auto* high = handle->Arg(1).Resolve().TryInstruction();
-		if (low == nullptr || high == nullptr) return;
-		Reads* uses = nullptr;
-		if (low->GetOpcode() == ValueOpcode::GetUserData &&
-		    high->GetOpcode() == ValueOpcode::GetUserData && low->NumArgs() == 1 &&
-		    high->NumArgs() == 1 && low->Arg(0).GetType() == Type::ScalarReg &&
-		    high->Arg(0).GetType() == Type::ScalarReg) {
-			const auto reg = RegIndex(low->Arg(0).ScalarRegister());
-			if (reg < program.user_data_base ||
-			    RegIndex(high->Arg(0).ScalarRegister()) != reg + 1u) return;
-			const auto base = reg - program.user_data_base;
-			user_data_count = std::max(user_data_count, base + 2u);
-			uses = &roots[base];
-		} else {
-			const auto lo = offsets.find(low);
-			const auto hi = offsets.find(high);
-			if (lo == offsets.end() || hi == offsets.end() ||
-			    static_cast<int64_t>(lo->second) + 4 != hi->second ||
-			    !EquivalentValue(program, low->Arg(0), high->Arg(0))) return;
-			uses = &pointer_uses[low];
-		}
-		if (!uses->emplace(offsets.at(inst), &read).second) return;
-	}
-	std::unordered_set<const Inst*> visited;
-	const auto reachable = [&](auto&& self, const Reads& reads) -> bool {
-		for (const auto& [offset, read]: reads) {
-			const auto* inst = read->value.ResolveInstruction();
-			const auto child = pointer_uses.find(inst);
-			if (child != pointer_uses.end() &&
-			    (!visited.insert(inst).second || !self(self, child->second))) return false;
-		}
-		return true;
-	};
-	for (const auto& [reg, reads]: roots) {
-		if (!reachable(reachable, reads)) return;
-	}
-	if (visited.size() != pointer_uses.size()) return;
-
-	program.srt_code = std::make_unique<Xbyak::CodeGenerator>(4096, Xbyak::AutoGrow);
-	auto& code = *program.srt_code;
-	Xbyak::Label failed, finished;
-	code.push(code.rbp);
-	code.mov(code.rbp, code.rsp);
-	code.cmp(code.r8, user_data_count);
-	code.jb(failed, Xbyak::CodeGenerator::T_NEAR);
-	code.mov(code.r9, AddressMask & ~uint64_t {3});
-	// Follow shadPS4's VisitPointer: copy one table level in offset order, then
-	// descend through its child pointers. Seed the descriptor evaluator's memo.
-	const auto visit = [&](auto&& self, int32_t pointer_offset, const Reads& reads) -> void {
-		code.push(code.rdi);
-		code.mov(code.rdi, code.qword[code.rdi + pointer_offset]);
-		code.and_(code.rdi, code.r9);
-		const auto first = reads.begin()->first;
-		const auto last = reads.rbegin()->first;
-		if (first < 0) {
-			code.mov(code.r10, -static_cast<int64_t>(first));
-			code.cmp(code.rdi, code.r10);
-			code.jb(failed, Xbyak::CodeGenerator::T_NEAR);
-		}
-		if (last > 0) {
-			code.mov(code.r10, AddressMask - last);
-			code.cmp(code.rdi, code.r10);
-			code.ja(failed, Xbyak::CodeGenerator::T_NEAR);
-		}
-		for (const auto& [offset, read]: reads) {
-			const auto index = read->value.ResolveInstruction()->EvaluationIndex(program.evaluation_value_count);
-			using Entry = ResourcePlan::EvaluationContext::Entry;
-			const auto slot = code.rdx + index * sizeof(Entry);
-			code.mov(code.r10d, code.dword[code.rdi + offset]);
-			code.mov(code.dword[code.rsi + read->flat_offset * sizeof(uint32_t)], code.r10d);
-			code.mov(code.qword[slot + offsetof(Entry, value)], code.r10);
-			code.mov(code.qword[slot + offsetof(Entry, generation)], code.rcx);
-		}
-		for (const auto& [offset, read]: reads) {
-			const auto child = pointer_uses.find(read->value.ResolveInstruction());
-			if (child == pointer_uses.end()) continue;
-			self(self, offset, child->second);
-		}
-		code.pop(code.rdi);
-	};
-	for (const auto& [reg, reads]: roots) {
-		visit(visit, reg * sizeof(uint32_t), reads);
-	}
-	code.mov(code.eax, 1);
-	code.jmp(finished, Xbyak::CodeGenerator::T_NEAR);
-	code.L(failed);
-	code.xor_(code.eax, code.eax);
-	code.L(finished);
-	code.mov(code.rsp, code.rbp);
-	code.pop(code.rbp);
-	code.ret();
-	code.readyRE();
-	EXIT_IF(Xbyak::GetError() != 0);
+void CompileSrtWalker(ResourcePlan& plan, std::span<const Value> values) {
+	plan.srt_code = std::make_unique<Xbyak::CodeGenerator>(4096, Xbyak::AutoGrow);
+	WalkerCompiler(plan, *plan.srt_code).Compile(values);
 }
+
+void CompileResourceSrtWalker(ResourcePlan& plan) {
+	if (SrtJitEnabled() && plan.resource_tracking_complete && plan.srt_plan_complete &&
+	    !plan.capture_specialization_reads && !plan.requires_specialization_memory &&
+	    plan.control_flow.empty() && !plan.srt_reads.empty()) {
+		CompileSrtWalker(plan);
+	}
+}
+
+bool WalkSrt(const ResourcePlan& plan, const SrtRuntime& runtime, std::vector<uint32_t>& flat,
+             std::vector<std::pair<uint64_t, uint64_t>>* reads) {
+	if (plan.srt_code == nullptr || runtime.user_data.size() < plan.srt_user_data) return false;
+	flat.assign(plan.srt_reads.size(), 0u);
+	using Walker = const uint64_t* KYTY_SYSV_ABI (*)(const uint32_t*, uint32_t*, uint64_t*, uint64_t);
+	t_running_walker = plan.srt_code.get();
+	const auto* end = plan.srt_code->getCode<Walker>()(runtime.user_data.data(), flat.data(),
+	                                                     plan.srt_scratch.data(), runtime.shader_base);
+	t_running_walker = nullptr;
+	if (end == nullptr) return false;
+	if (reads != nullptr) {
+		// Resizing first lets the copy vectorize; emplace_back reloads the vector's end per read.
+		const std::span captured {plan.srt_scratch.data() + plan.srt_captures / 8u, end};
+		const auto      first = reads->size();
+		reads->resize(first + captured.size());
+		std::ranges::transform(captured, reads->data() + first, [](uint64_t address) {
+			return std::pair {address, uint64_t {sizeof(uint32_t)}};
+		});
+	}
+	return true;
+}
+
+bool WalkedValue(const ResourcePlan& plan, Value value, uint32_t& result) {
+	value = value.Resolve();
+	uint64_t bits = 0;
+	if (value.IsImmediate()) {
+		if (!ImmediateBits(value, bits)) return false;
+		result = static_cast<uint32_t>(bits);
+		return true;
+	}
+	const auto* inst = value.TryInstruction();
+	if (inst == nullptr) return false;
+	EXIT_IF(inst->WalkOutput() == UINT32_MAX);
+	std::memcpy(&bits, Scratch(plan) + OutputOffset(plan) + inst->WalkOutput() * 8u, sizeof(bits));
+	result = static_cast<uint32_t>(bits);
+	return bits <= UINT32_MAX;
+}
+
+bool WalkedDescriptor(const ResourcePlan& plan, uint32_t source, DescriptorValue& result) {
+	if (source >= plan.descriptor_sources.size()) return false;
+	std::array<uint32_t, 9> words {};
+	std::memcpy(words.data(), Scratch(plan) + source * DescriptorStride, DescriptorStride);
+	if (words[8] == 0u) return false;
+	result = {};
+	result.dword_count = plan.descriptor_sources[source].dword_count;
+	std::copy_n(words.begin(), result.dword_count, result.dwords.begin());
+	return true;
+}
+
+bool WalkedActive(const ResourcePlan& plan, uint32_t source) {
+	return Scratch(plan)[ActiveOffset(plan) + source] != 0u;
+}
+
+bool WalkedImageActive(const ResourcePlan& plan, uint32_t image) {
+	return Scratch(plan)[ActiveOffset(plan) + plan.descriptor_sources.size() + image] != 0u;
+}
+
 SrtWalker::SrtWalker(const ResourcePlan& program, const SrtRuntime& runtime,
                      std::span<const uint8_t> clean_flat_slots, SrtWalker* clean_evaluator,
                      Value active_mask, bool skip_tape)
@@ -923,6 +2038,37 @@ bool SrtWalker::Evaluate(Value value, uint32_t& result) {
 	return true;
 }
 
+bool SrtWalker::IsSourceActive(uint32_t source) const {
+	return m_program.active_sources.empty() ||
+	       (source < m_program.active_sources.size() && m_program.active_sources[source] != 0u);
+}
+
+bool SrtWalker::IsImageActive(uint32_t image) const {
+	return m_active_images.empty() ||
+	       (image < m_active_images.size() && m_active_images[image] != 0u);
+}
+
+void SrtWalker::InitActiveImages() {
+	if (std::ranges::none_of(m_program.control_flow, [](const ResourceBlock& block) {
+		    return !block.images.empty();
+		})) {
+		m_active_images.clear();
+		return;
+	}
+	m_active_images.assign(m_program.info.images.size(), 1u);
+	for (const auto& block: m_program.control_flow) {
+		for (const auto image: block.images) {
+			if (image < m_active_images.size()) m_active_images[image] = 0u;
+		}
+	}
+}
+
+void SrtWalker::ActivateImages(const ResourceBlock& block) {
+	for (const auto image: block.images) {
+		if (image < m_active_images.size()) m_active_images[image] = 1u;
+	}
+}
+
 ResourcePlan::EvaluationContext& SrtWalker::AcquireContext(const ResourcePlan& program) {
 	if (program.evaluation_depth == program.evaluation_contexts.size()) {
 		program.evaluation_contexts.emplace_back();
@@ -940,15 +2086,7 @@ float SrtWalker::Float32(uint64_t bits) {
 bool SrtWalker::EvaluateWide(Value value, uint64_t& result) {
 	value = value.Resolve();
 	if (value.IsImmediate()) {
-		switch (value.GetType()) {
-			case Type::U1: result = value.U1(); return true;
-			case Type::U8: result = value.U8(); return true;
-			case Type::U16: result = value.U16(); return true;
-			case Type::U32: result = value.U32(); return true;
-			case Type::U64: result = value.U64(); return true;
-			case Type::F32: result = std::bit_cast<uint32_t>(value.F32Value()); return true;
-			default: return false;
-		}
+		return ImmediateBits(value, result);
 	}
 	if (!m_active_mask.IsEmpty() && value == m_active_mask) {
 		result = 1u;
@@ -962,7 +2100,7 @@ bool SrtWalker::EvaluateWide(Value value, uint64_t& result) {
 	    inst->NumArgs() == 3 && inst->Arg(0).Resolve() == m_active_mask) {
 		return EvaluateWide(inst->Arg(1), result);
 	}
-	const auto index = inst->EvaluationIndex(m_program.evaluation_value_count);
+	const auto index = InstEvaluationIndex(inst, m_program.evaluation_value_count);
 	if (index >= m_context.values.size()) {
 		m_context.values.resize(m_program.evaluation_value_count);
 	}
@@ -1001,6 +2139,26 @@ bool SrtWalker::Arg(const Inst& inst, size_t index, uint64_t& result) {
 }
 
 bool SrtWalker::EvaluatePhi(const Inst& inst, uint64_t& result) {
+	if (const auto found = m_program.control_phi_predecessors.find(&inst);
+	    found != m_program.control_phi_predecessors.end() && !m_program.visited_blocks.empty()) {
+		const auto& preds = found->second;
+		bool        has_value = false;
+		uint64_t    agreed = 0;
+		for (size_t i = 0; i < inst.NumArgs() && i < preds.size(); ++i) {
+			if (preds[i] >= m_program.visited_blocks.size() ||
+			    m_program.visited_blocks[preds[i]] == 0u) {
+				continue;
+			}
+			uint64_t candidate = 0;
+			if (!EvaluateWide(inst.Arg(i), candidate)) return false;
+			if (has_value && candidate != agreed) return false;
+			agreed    = candidate;
+			has_value = true;
+		}
+		if (!has_value) return false;
+		result = agreed;
+		return true;
+	}
 	const auto value = ResolveInvariantPhi(m_program, Value(const_cast<Inst*>(&inst)));
 	return !value.IsEmpty() && EvaluateWide(value, result);
 }
@@ -1067,7 +2225,7 @@ size_t SrtWalker::TryScalarReadBatch(std::span<const Value> values, bool strict,
 		} else if (candidate_handle != handle || inst->Arg(1).Resolve() != offset || flags.pc != pc ||
 		           uint64_t(memory.offset) != uint64_t(first_offset) + count * sizeof(uint32_t) ||
 		           uint64_t(memory.component_index) != uint64_t(first_component) + count) break;
-		const auto index = inst->EvaluationIndex(m_program.evaluation_value_count);
+		const auto index = InstEvaluationIndex(inst, m_program.evaluation_value_count);
 		if (index < evaluator.m_context.values.size()) {
 			const auto generation = evaluator.m_context.values[index].generation;
 			if ((generation & ~uint64_t{3}) == evaluator.m_context.generation) break;
@@ -1330,6 +2488,28 @@ bool SrtWalker::EvaluateInst(const Inst& inst, uint64_t& result) {
 				return true;
 			}
 			return false;
+		case ValueOpcode::UMax32:
+			if (binary()) {
+				result = std::max(static_cast<uint32_t>(a), static_cast<uint32_t>(b));
+				return true;
+			}
+			return false;
+		case ValueOpcode::SMin32:
+			if (binary()) {
+				result = static_cast<uint32_t>(
+				    std::min(std::bit_cast<int32_t>(static_cast<uint32_t>(a)),
+				             std::bit_cast<int32_t>(static_cast<uint32_t>(b))));
+				return true;
+			}
+			return false;
+		case ValueOpcode::SMax32:
+			if (binary()) {
+				result = static_cast<uint32_t>(
+				    std::max(std::bit_cast<int32_t>(static_cast<uint32_t>(a)),
+				             std::bit_cast<int32_t>(static_cast<uint32_t>(b))));
+				return true;
+			}
+			return false;
 		case ValueOpcode::ConvertF32U32:
 			if (Arg(inst, 0, a)) {
 				result = std::bit_cast<uint32_t>(static_cast<float>(static_cast<uint32_t>(a)));
@@ -1340,6 +2520,12 @@ bool SrtWalker::EvaluateInst(const Inst& inst, uint64_t& result) {
 			if (Arg(inst, 0, a)) {
 				// Saturating, as V_CVT_U32_F32 (NaN and negatives give 0).
 				result = SaturateF32ToU32(Float32(a));
+				return true;
+			}
+			return false;
+		case ValueOpcode::ConvertS32F32:
+			if (Arg(inst, 0, a)) {
+				result = SaturateF32ToS32(Float32(a));
 				return true;
 			}
 			return false;
@@ -1528,18 +2714,40 @@ bool SrtWalker::EvaluateInst(const Inst& inst, uint64_t& result) {
 				return true;
 			}
 			return false;
-		case ValueOpcode::ULessThan32:
+		case ValueOpcode::IEqual64:
 			if (binary()) {
-				result = static_cast<uint32_t>(a) < static_cast<uint32_t>(b);
+				result = a == b;
 				return true;
 			}
 			return false;
-		case ValueOpcode::ULessThanEqual32:
+		case ValueOpcode::INotEqual64:
 			if (binary()) {
-				result = static_cast<uint32_t>(a) <= static_cast<uint32_t>(b);
+				result = a != b;
 				return true;
 			}
 			return false;
+		case ValueOpcode::ULessThan32: {
+			const bool left = Arg(inst, 0, a);
+			if (!Arg(inst, 1, b)) return false;
+			if (static_cast<uint32_t>(b) == 0u) {
+				result = 0u;
+				return true;
+			}
+			if (!left) return false;
+			result = static_cast<uint32_t>(a) < static_cast<uint32_t>(b);
+			return true;
+		}
+		case ValueOpcode::ULessThanEqual32: {
+			if (!Arg(inst, 0, a)) return false;
+			const bool right = Arg(inst, 1, b);
+			if (static_cast<uint32_t>(a) == 0u) {
+				result = 1u;
+				return true;
+			}
+			if (!right) return false;
+			result = static_cast<uint32_t>(a) <= static_cast<uint32_t>(b);
+			return true;
+		}
 		case ValueOpcode::UGreaterThan32:
 			if (binary()) {
 				result = static_cast<uint32_t>(a) > static_cast<uint32_t>(b);
@@ -1617,6 +2825,7 @@ bool IsPureReuseOpcode(ValueOpcode opcode) {
 		case ValueOpcode::BitCastF32U32:
 		case ValueOpcode::ConvertF32U32:
 		case ValueOpcode::ConvertU32F32:
+		case ValueOpcode::ConvertS32F32:
 		case ValueOpcode::FPTrunc32:
 		case ValueOpcode::FPRecipIFlag32:
 		case ValueOpcode::FPIsNan32:
@@ -1633,6 +2842,9 @@ bool IsPureReuseOpcode(ValueOpcode opcode) {
 		case ValueOpcode::IMul32:
 		case ValueOpcode::UMulHi:
 		case ValueOpcode::UMin32:
+		case ValueOpcode::UMax32:
+		case ValueOpcode::SMin32:
+		case ValueOpcode::SMax32:
 		case ValueOpcode::FPMul32:
 		case ValueOpcode::FPOrdLessThanEqual32:
 		case ValueOpcode::FPOrdGreaterThanEqual32:
@@ -1648,6 +2860,8 @@ bool IsPureReuseOpcode(ValueOpcode opcode) {
 		case ValueOpcode::ShiftRightArithmetic64:
 		case ValueOpcode::IEqual32:
 		case ValueOpcode::INotEqual32:
+		case ValueOpcode::IEqual64:
+		case ValueOpcode::INotEqual64:
 		case ValueOpcode::ULessThan32:
 		case ValueOpcode::ULessThanEqual32:
 		case ValueOpcode::UGreaterThan32:
@@ -1805,7 +3019,7 @@ bool SrtWalker::EvaluateDescriptor(uint32_t source, DescriptorValue& result) {
 					auto value = read.value.Resolve();
 					auto* inst = value.TryInstruction();
 					if (inst == nullptr) { cfg_gather = false; break; }
-					const auto memo_index = inst->EvaluationIndex(m_program.evaluation_value_count);
+					const auto memo_index = InstEvaluationIndex(inst, m_program.evaluation_value_count);
 					if (memo_index >= evaluator->m_context.values.size() ||
 					    evaluator->m_context.values[memo_index].generation != evaluator->m_context.generation ||
 					    word.value >= flat->size() ||
@@ -1963,6 +3177,7 @@ bool SrtWalker::VerifyCfgRefresh(std::vector<uint32_t>& flat) {
 	}
 	const auto original_flat = flat;
 	const auto original_active = m_program.active_sources;
+	const auto original_active_images = m_active_images;
 	const auto original_cycles = m_cycle_count;
 	const auto original_clean_cycles = m_clean_evaluator != nullptr ? m_clean_evaluator->m_cycle_count : 0;
 	const auto restore_inputs = [&] {
@@ -2008,6 +3223,7 @@ bool SrtWalker::VerifyCfgRefresh(std::vector<uint32_t>& flat) {
 		restore_inputs();
 		flat = original_flat;
 		m_program.active_sources = original_active;
+		m_active_images = original_active_images;
 		disable("missing_capture_reader", false);
 		return false;
 	}
@@ -2015,6 +3231,7 @@ bool SrtWalker::VerifyCfgRefresh(std::vector<uint32_t>& flat) {
 		restore_inputs();
 		flat = original_flat;
 		m_program.active_sources = original_active;
+		m_active_images = original_active_images;
 		disable("unstable_capture", false);
 		return false;
 	}
@@ -2049,7 +3266,8 @@ bool SrtWalker::VerifyCfgRefresh(std::vector<uint32_t>& flat) {
 	std::vector<uint32_t> recursive_flat;
 	const bool recursive_ok = replay_walker.RefreshFlatBuffer(recursive_flat);
 	const auto recursive_active = m_program.active_sources;
-	bool mismatch = tape_ok != recursive_ok || flat != recursive_flat || tape_active != recursive_active;
+	bool mismatch = tape_ok != recursive_ok || flat != recursive_flat || tape_active != recursive_active ||
+	                m_active_images != replay_walker.m_active_images;
 	const auto& tape = m_program.cfg_srt_tapes[m_clean_evaluator != nullptr ? 1 : 0];
 	if (!replay.inconclusive && tape_ok && recursive_ok) {
 		for (size_t index = 0; index < tape.ops.size(); ++index) {
@@ -2077,6 +3295,7 @@ bool SrtWalker::VerifyCfgRefresh(std::vector<uint32_t>& flat) {
 		restore_inputs();
 		flat = original_flat;
 		m_program.active_sources = original_active;
+		m_active_images = original_active_images;
 		disable("unmatched_replay", false);
 		return false;
 	}
@@ -2088,6 +3307,7 @@ bool SrtWalker::VerifyCfgRefresh(std::vector<uint32_t>& flat) {
 		m_context.refreshed_flat = nullptr;
 		if (m_clean_evaluator != nullptr) m_clean_evaluator->m_context.refreshed_flat = nullptr;
 		m_program.active_sources = recursive_active;
+		m_active_images = std::move(replay_walker.m_active_images);
 		disable("value_or_activation_mismatch", true);
 		return recursive_ok;
 	}
@@ -2218,9 +3438,18 @@ bool BuildDirectSrtReads(const ResourcePlan& program, std::span<const uint8_t> c
 		const auto& mem       = program.memory_info[inst->Flags<MemoryFlags>().index];
 		const auto  immediate = static_cast<int64_t>(static_cast<int32_t>(mem.offset));
 		entry.relative = (immediate & ~int64_t {3}) + static_cast<int64_t>(offset.U32() & ~3u);
-		entry.evaluation_index = inst->EvaluationIndex(program.evaluation_value_count);
+		entry.evaluation_index = InstEvaluationIndex(inst, program.evaluation_value_count);
 		entry.clean = read.flat_offset < clean_flat_slots.size() && clean_flat_slots[read.flat_offset] != 0u;
 		direct.push_back(entry);
+	}
+	std::unordered_map<const Inst*, uint32_t> srt_read_slots;
+	srt_read_slots.reserve(program.srt_reads.size());
+	for (uint32_t slot = 0; slot < program.srt_reads.size(); ++slot) {
+		if (const auto* read_inst = program.srt_reads[slot].value.Resolve().TryInstruction();
+		    read_inst != nullptr) {
+			const auto [it, inserted] = srt_read_slots.emplace(read_inst, slot);
+			if (!inserted) it->second = UINT32_MAX;
+		}
 	}
 	auto& offsets = program.direct_descriptor_offsets;
 	offsets.assign(program.descriptor_sources.size() * 8u, -1);
@@ -2228,12 +3457,19 @@ bool BuildDirectSrtReads(const ResourcePlan& program, std::span<const uint8_t> c
 		const auto& descriptor = program.descriptor_sources[source];
 		for (uint32_t i = 0; i < descriptor.dword_count && i < 8u; ++i) {
 			const auto* inst = descriptor.dwords[i].Resolve().TryInstruction();
-			if (inst == nullptr || inst->GetOpcode() != ValueOpcode::ReadConst) continue;
-			const auto slot = inst->Arg(1).Resolve();
-			if (!slot.IsImmediate() || slot.GetType() != Type::U32 ||
-			    slot.U32() >= program.srt_reads.size())
-				continue;
-			offsets[source * 8u + i] = static_cast<int32_t>(program.srt_reads[slot.U32()].flat_offset);
+			if (inst == nullptr) continue;
+			uint32_t read_slot = UINT32_MAX;
+			if (inst->GetOpcode() == ValueOpcode::ReadConst) {
+				const auto slot = inst->Arg(1).Resolve();
+				if (slot.IsImmediate() && slot.GetType() == Type::U32 &&
+				    slot.U32() < program.srt_reads.size()) {
+					read_slot = slot.U32();
+				}
+			} else if (const auto found = srt_read_slots.find(inst); found != srt_read_slots.end()) {
+				read_slot = found->second;
+			}
+			if (read_slot >= program.srt_reads.size()) continue;
+			offsets[source * 8u + i] = static_cast<int32_t>(program.srt_reads[read_slot].flat_offset);
 		}
 	}
 	// Group contiguous dwords read through the same pointer into runs (one reader call each).
@@ -2506,6 +3742,7 @@ bool SrtWalker::RefreshDirectControlFlow(std::vector<uint32_t>& flat) {
 		visited[index] = 1u;
 		const auto& block = blocks[index];
 		for (const auto source: block.sources) active[source] = 1u;
+		ActivateImages(block);
 		for (uint32_t r = run_begin[index]; r < run_begin[index + 1]; ++r) {
 			const auto run = runs[r];
 			if (!DirectReadRun(run.slot, run.count, flat)) return false;
@@ -2584,23 +3821,27 @@ bool SrtWalker::RefreshFlatBuffer(std::vector<uint32_t>& flat) {
 			(kind == 1 ? fc.mat_flat_hit_ns : fc.mat_flat_nocfg_ns).fetch_add(ns, std::memory_order_relaxed);
 		}
 	} call_timer;
-	// Upstream's x64 walker (CompileSrtWalker): plans without control flow or captured reads,
-	// read straight from guest memory. It fills the flat words and seeds the evaluation memo.
-	// KYTY_SRT_JIT=1 (env only; was experiment bit 4).
-	static const bool srt_jit = [] {
-		const char* value = std::getenv("KYTY_SRT_JIT");
-		return value != nullptr && value[0] == '1';
-	}();
-	if (m_program.srt_code && m_runtime.read_memory == nullptr && srt_jit) {
-		flat.resize(m_program.srt_reads.size());
+	// An explicit direct-memory experiment for straight-line plans. Callers with snapshot
+	// readers, strict dependencies, or observations use the callback-aware evaluator.
+	if (SrtJitEnabled() && m_program.srt_code && m_program.control_flow.empty() &&
+	    !m_program.capture_specialization_reads && !m_program.requires_specialization_memory &&
+	    m_runtime.read_memory == nullptr && m_runtime.read_specialization_memory == nullptr &&
+	    m_runtime.observe_user_data == nullptr && m_runtime.evaluation_counts == nullptr &&
+	    m_clean_evaluator == nullptr && m_active_mask.IsEmpty() && !m_skip_tape &&
+	    WalkSrt(m_program, m_runtime, flat, nullptr)) {
 		m_program.active_sources.clear();
-		m_context.values.resize(m_program.evaluation_value_count);
-		using Walker = bool KYTY_SYSV_ABI (*)(const uint32_t*, uint32_t*,
-		    ResourcePlan::EvaluationContext::Entry*, uint64_t, size_t);
-		const bool ok = m_program.srt_code->getCode<Walker>()(m_runtime.user_data.data(), flat.data(),
-		    m_context.values.data(), m_context.generation, m_runtime.user_data.size());
-		m_context.refreshed_flat = ok ? &flat : nullptr;
-		return ok;
+		for (const auto& read: m_program.srt_reads) {
+			const auto* inst = read.value.ResolveInstruction();
+			if (inst == nullptr) continue;
+			const auto index = InstEvaluationIndex(inst, m_program.evaluation_value_count);
+			if (index >= m_context.values.size()) {
+				m_context.values.resize(m_program.evaluation_value_count);
+			}
+			m_context.values[index] = {.value = flat[read.flat_offset],
+			                           .generation = m_context.generation};
+		}
+		m_context.refreshed_flat = &flat;
+		return true;
 	}
 	// Direct plans never mark gathered sources; every reader bounds-checks this vector, so an
 	// empty one means "none ready" without allocating it for each fresh walker.
@@ -2617,6 +3858,7 @@ bool SrtWalker::RefreshFlatBuffer(std::vector<uint32_t>& flat) {
 	        ResourcePlan::SrtTape::State::Unsupported) {
 		return VerifyCfgRefresh(flat);
 	}
+	InitActiveImages();
 	m_context.refreshed_flat = nullptr;
 	m_served_mode = -1;
 	m_served_tape = nullptr;
@@ -2998,7 +4240,10 @@ bool SrtWalker::RefreshFlatBuffer(std::vector<uint32_t>& flat) {
 			epochs[slot] = block_epoch;
 		};
 		for (const auto source: block.sources) active[source] = 1u;
-		if (!block.sources.empty()) record({.kind = TraceKind::Activate, .a = index});
+		ActivateImages(block);
+		if (!block.sources.empty() || !block.images.empty()) {
+			record({.kind = TraceKind::Activate, .a = index});
+		}
 		for (size_t read_index = 0; read_index < block.srt_reads.size();) {
 			const auto batched = TryFlatScalarBatch(std::span(block.srt_reads).subspan(read_index), 0u, flat);
 			if (batched != 0) {
@@ -3042,7 +4287,7 @@ bool SrtWalker::RefreshFlatBuffer(std::vector<uint32_t>& flat) {
 					    evaluator->m_context.cfg_gather_slot_epochs[slot] != block_epoch) {
 						eligible = false; break;
 					}
-					const auto memo_index = inst->EvaluationIndex(m_program.evaluation_value_count);
+					const auto memo_index = InstEvaluationIndex(inst, m_program.evaluation_value_count);
 					if (memo_index >= evaluator->m_context.values.size() ||
 					    evaluator->m_context.values[memo_index].generation != evaluator->m_context.generation ||
 					    word.value >= flat.size() ||
@@ -3224,7 +4469,7 @@ bool BuildTapeForPlan(const ResourcePlan& plan, bool with_clean,
 		op.opcode = opcode;
 		op.source = inst;
 		op.clean = is_clean ? 1 : 0;
-		op.memo_index = inst->EvaluationIndex(const_cast<ResourcePlan&>(plan).evaluation_value_count);
+		op.memo_index = InstEvaluationIndex(inst, plan.evaluation_value_count);
 
 		if (opcode == ValueOpcode::GetUserData) {
 			op.kind = ResourcePlan::SrtTape::Kind::UserData;
@@ -3381,6 +4626,7 @@ bool BuildTapeForPlan(const ResourcePlan& plan, bool with_clean,
 			case ValueOpcode::BitCastF32U32:
 			case ValueOpcode::ConvertF32U32:
 			case ValueOpcode::ConvertU32F32:
+			case ValueOpcode::ConvertS32F32:
 			case ValueOpcode::FPTrunc32:
 			case ValueOpcode::FPRecipIFlag32:
 			case ValueOpcode::FPIsNan32:
@@ -3401,6 +4647,9 @@ bool BuildTapeForPlan(const ResourcePlan& plan, bool with_clean,
 			case ValueOpcode::IMul32:
 			case ValueOpcode::UMulHi:
 			case ValueOpcode::UMin32:
+			case ValueOpcode::UMax32:
+			case ValueOpcode::SMin32:
+			case ValueOpcode::SMax32:
 			case ValueOpcode::FPMul32:
 			case ValueOpcode::FPOrdLessThanEqual32:
 			case ValueOpcode::FPOrdGreaterThanEqual32:
@@ -3705,6 +4954,7 @@ int SrtWalker::RunCfgSchedule(uint32_t root, uint32_t& result) {
 			}
 			return 0;
 		}
+		if (m_runtime.evaluation_counts) ++m_runtime.evaluation_counts->tape_ops;
 		marks[step.op] = 1u;
 		++pc;
 	}
@@ -3794,6 +5044,7 @@ int SrtWalker::RunCfgRoot(uint32_t root, uint32_t& result) {
 			m_cfg_trace_recording = false;
 			return 0;
 		}
+		if (m_runtime.evaluation_counts) ++m_runtime.evaluation_counts->tape_ops;
 		if (trace != nullptr) trace->push_back({.kind = TraceKind::Exec, .a = index});
 		marks[index] = 1u;
 		pending.pop_back();
@@ -3844,6 +5095,7 @@ int SrtWalker::ReplayCfgTrace(std::vector<uint32_t>& flat) {
 			context_for(op).values[op.memo_index].generation = 0;
 		}
 		published.clear();
+		InitActiveImages();
 		if (m_cfg_gather_enabled) {
 			std::fill(m_cfg_gather_ready_sources.begin(), m_cfg_gather_ready_sources.end(), 0u);
 			if (m_clean_evaluator != nullptr)
@@ -3859,7 +5111,7 @@ int SrtWalker::ReplayCfgTrace(std::vector<uint32_t>& flat) {
 	const bool     stats      = FrameBreakdown::Enabled();
 	const auto*    steps_ptr  = trace.steps.data();
 	const auto*    ops_ptr    = tape.ops.data();
-	uint64_t       n_steps = 0, n_reads = 0, n_memo = 0;
+	uint64_t       n_steps = 0, n_reads = 0, n_memo = 0, exec_ops = 0;
 	if (reuse) published.reserve(tape.ops.size());
 	for (uint32_t pc = 0;;) {
 		const auto& step = reuse ? steps_ptr[pc] : trace.steps[pc];
@@ -3900,6 +5152,7 @@ int SrtWalker::ReplayCfgTrace(std::vector<uint32_t>& flat) {
 					}
 				}
 				if (!ExecuteTapeOp(op, values, step.a)) { miss_why = 8; return miss(); }
+				++exec_ops;
 				if (op.memo_index != UINT32_MAX) { published.emplace_back(step.a, 0u); ++n_memo; }
 				++pc;
 				break;
@@ -3923,6 +5176,7 @@ int SrtWalker::ReplayCfgTrace(std::vector<uint32_t>& flat) {
 				break;
 			case TraceKind::Activate:
 				for (const auto source: m_program.control_flow[step.a].sources) active[source] = 1u;
+				ActivateImages(m_program.control_flow[step.a]);
 				++pc;
 				break;
 			case TraceKind::Cond: {
@@ -3969,6 +5223,7 @@ int SrtWalker::ReplayCfgTrace(std::vector<uint32_t>& flat) {
 			case TraceKind::End:
 				SRT_PROF_FINISH(prof);
 				++trace.hits;
+				if (m_runtime.evaluation_counts) m_runtime.evaluation_counts->tape_ops += exec_ops;
 				if (stats) {
 					auto& fc = FrameBreakdown::g_counters;
 					fc.mat_hit_steps.fetch_add(n_steps, std::memory_order_relaxed);
@@ -4148,6 +5403,9 @@ inline bool TapeAlu(ValueOpcode opcode, const std::array<uint32_t, 5>& args, uin
 			result = SaturateF32ToU32(TapeFloat32(a));
 			break;
 		}
+		case ValueOpcode::ConvertS32F32:
+			result = SaturateF32ToS32(TapeFloat32(a));
+			break;
 		case ValueOpcode::FPTrunc32:
 			result = std::bit_cast<uint32_t>(std::trunc(TapeFloat32(a)));
 			break;
@@ -4180,6 +5438,19 @@ inline bool TapeAlu(ValueOpcode opcode, const std::array<uint32_t, 5>& args, uin
 			break;
 		case ValueOpcode::UMin32:
 			result = std::min(static_cast<uint32_t>(a), static_cast<uint32_t>(b));
+			break;
+		case ValueOpcode::UMax32:
+			result = std::max(static_cast<uint32_t>(a), static_cast<uint32_t>(b));
+			break;
+		case ValueOpcode::SMin32:
+			result = static_cast<uint32_t>(
+			    std::min(std::bit_cast<int32_t>(static_cast<uint32_t>(a)),
+			             std::bit_cast<int32_t>(static_cast<uint32_t>(b))));
+			break;
+		case ValueOpcode::SMax32:
+			result = static_cast<uint32_t>(
+			    std::max(std::bit_cast<int32_t>(static_cast<uint32_t>(a)),
+			             std::bit_cast<int32_t>(static_cast<uint32_t>(b))));
 			break;
 		case ValueOpcode::FPMul32:
 			result = std::bit_cast<uint32_t>(TapeFloat32(a) * TapeFloat32(b));
@@ -5046,6 +6317,7 @@ int SrtWalker::TryCompiled(std::vector<uint32_t>& flat, bool cfg) {
 			    .values[op.memo_index].generation = 0;
 		}
 		published.clear();
+		InitActiveImages();
 		if (m_cfg_gather_enabled) {
 			std::fill(m_cfg_gather_ready_sources.begin(), m_cfg_gather_ready_sources.end(), 0u);
 			if (m_clean_evaluator != nullptr)
@@ -5180,6 +6452,7 @@ int SrtWalker::TryCompiled(std::vector<uint32_t>& flat, bool cfg) {
 				break;
 			case Code::Activate:
 				for (const auto source: m_program.control_flow[step.aux].sources) active[source] = 1u;
+				ActivateImages(m_program.control_flow[step.aux]);
 				++pc;
 				break;
 			case Code::Cond: {
@@ -5242,5 +6515,16 @@ bool ValidateRuntimeValue(const ResourcePlan& program, Value value, RuntimeValue
 	return RuntimeValidator(program, type).Run(value);
 }
 
+bool ValidateWaveUniformValue(const ResourcePlan& program, Value value) {
+	return RuntimeValidator(program, RuntimeValueType::Any, true).Run(value);
+}
+
+uint32_t SrtWalkerLoadLength(uint64_t rip) {
+	if (t_running_walker == nullptr ||
+	    rip - reinterpret_cast<uint64_t>(t_running_walker->getCode()) >= t_running_walker->getSize())
+		return 0;
+	const auto* code = reinterpret_cast<const uint8_t*>(rip);
+	return code[0] == 0x41u && code[1] == 0x8bu && code[2] == 0x02u ? 3 : 0;
+}
 
 } // namespace Libs::Graphics::ShaderRecompiler::IR

@@ -39,7 +39,6 @@
 #include "libs/errno.h"
 
 #include <algorithm>
-#include <tuple>
 #include <array>
 #include <atomic>
 #include <cmath>
@@ -48,9 +47,9 @@
 #include <cstring>
 #include <limits>
 #include <mutex>
-#include <tuple>
 #include <span>
 #include <string>
+#include <tuple>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -72,7 +71,7 @@ static bool FillSourcesDisjoint(std::span<const ShaderRecompiler::IR::Descriptor
 // Cache every target of the tables so the BDA page table covers them. Returns whether any table
 // names a target.
 static bool PrepareIndirectWriteTargets(RenderContext& context, const PreparedBindings& bindings) {
-	const auto& program = *bindings.runtime->program;
+	const auto& program = bindings.runtime->module->info;
 	bool        prepared = false;
 	for (const auto& resource: program.info.buffers) {
 		// Buffer sources follow the bound resources, which leave out buffers the shader never
@@ -94,7 +93,7 @@ static bool PrepareIndirectWriteTargets(RenderContext& context, const PreparedBi
 
 bool RenderExecutor::TryConsumeComputeMetaClear(const ShaderComputeInputInfo& input,
                                                 const CommandBuffer&          buffer) {
-	const auto& program   = *input.stage.program;
+	const auto& program   = input.stage.module->info;
 	const auto& resources = *input.stage.resources;
 	if (resources.buffers.size() != program.info.buffers.size()) {
 		EXIT("compute runtime buffer count does not match shader metadata\n");
@@ -251,7 +250,7 @@ static bool FillDiagEnabled() {
 
 static void FillDiag(const ShaderComputeInputInfo& input, const char* path, uint32_t group_x,
                      uint32_t group_y, uint32_t group_z, uint32_t mode, const char* verdict) {
-	const auto& program   = *input.stage.program;
+	const auto& program   = input.stage.module->info;
 	const auto& resources = *input.stage.resources;
 	uint32_t    written_buffers = 0;
 	uint32_t    written_images  = 0;
@@ -338,7 +337,7 @@ static bool ResolveComputeBufferCopy(const ShaderComputeInputInfo& input, uint32
 bool RenderExecutor::TryConsumeComputeFill(const ShaderComputeInputInfo& input,
                                           CommandBuffer& command, uint32_t group_x,
                                           uint32_t group_y, uint32_t group_z, uint32_t mode) {
-	const auto& program   = *input.stage.program;
+	const auto& program   = input.stage.module->info;
 	const auto& resources = *input.stage.resources;
 	const auto& fill      = resources.uniform_fill;
 	auto&       cache     = command.GetContext().GetTextureCache();
@@ -413,15 +412,59 @@ bool RenderExecutor::TryConsumeComputeFill(const ShaderComputeInputInfo& input,
 	if (logged_clears.fetch_add(1, std::memory_order_relaxed) < 32) {
 		LOGF("GraphicsRenderDispatchDirect: compute %s shader=0x%016" PRIx64
 		     " addr=0x%016" PRIx64 " size=0x%016" PRIx64 " value=0x%08" PRIx32 "\n",
-		     image_clear ? "image clear" : "buffer fill", input.stage.program->shader_hash,
+		     image_clear ? "image clear" : "buffer fill", input.stage.module->info.shader_hash,
 		     descriptor.Base48(), size, packed_clear);
 	}
 	return true;
 }
 
+// Global loads read pages without a buffer as zero. Back the base and the next two cache pages
+// for pointers the shader takes from user data or scalar loads.
+static void BackGlobalLoadBases(RenderContext& context, const ShaderStageRuntime& stage) {
+	const auto back = [&context](uint32_t low, uint32_t high) {
+		const auto base = low | (uint64_t {high} << 32u);
+		if (base > UINT64_MAX - 2 * BufferCache::CACHING_PAGESIZE) {
+			return;
+		}
+		for (uint64_t index = 0; index <= 2; ++index) {
+			const auto page = base + index * BufferCache::CACHING_PAGESIZE;
+			if (context.IsMapped(page, 1)) {
+				(void)context.GetBufferCache().FindBuffer(page, 1);
+			}
+		}
+	};
+	const auto& info = stage.module->info.info;
+	const auto& flat = stage.resources->flattened_srt;
+	const auto& user = stage.resources->user_data;
+	for (const auto [low, high]: info.address_bases) {
+		if (std::max(low, high) < flat.size()) {
+			back(flat[low], flat[high]);
+		}
+	}
+	for (const auto [low, high]: info.user_address_bases) {
+		if (std::max(low, high) < user.size()) {
+			back(user[low], user[high]);
+		}
+	}
+}
+
+// Recognized traversals trace the mirror of the TLAS whose header address the shader loads from
+// scalar data.
+static void PrepareRayQuery(RenderContext& context, const ShaderStageRuntime& stage,
+                            PreparedBindings& bindings) {
+	const auto& program = stage.module->info;
+	const auto  dword   = program.bindings.ray_query_dword;
+	if (dword == ShaderRecompiler::IR::PushData::NoStart) return;
+	const auto& flat       = stage.resources->flattened_srt;
+	const auto [low, high] = program.info.ray_query_tlas;
+	const auto address = context.GetRayTracing()->Prepare(flat[low] | uint64_t {flat[high]} << 32u);
+	bindings.shader_data[dword]     = static_cast<uint32_t>(address);
+	bindings.shader_data[dword + 1] = static_cast<uint32_t>(address >> 32u);
+}
+
 static void BindSharedMemory(RenderContext& context, ShaderComputeInputInfo& input,
                              PreparedBindings& bindings, uint64_t indirect_args = 0) {
-	if (input.stage.program->bindings.descriptor_counts[
+	if (input.stage.module->info.bindings.descriptor_counts[
 	        static_cast<size_t>(ShaderRecompiler::IR::DescriptorBindingKind::SharedMemory)] == 0) {
 		return;
 	}
@@ -512,8 +555,8 @@ static bool ShouldBindComputePipeline(RenderContext& context, const CommandRecor
 struct RenderExecutor::ResolvedDispatch {
 	ProgramResolution      programs;
 	ShaderComputeInputInfo input_info;
-	ShaderProgram          program;
-	uint64_t               flags = 0;
+	const ShaderModule*    module = nullptr;
+	uint64_t               flags  = 0;
 	std::atomic_bool       busy {false};
 };
 
@@ -942,10 +985,11 @@ RenderExecutor::ResolvedDispatch* RenderExecutor::ResolveDispatchAhead(const HW:
 		PrepareComputeInputInfo(shaders, thread_group_x, thread_group_y, thread_group_z, mode, async_compute,
 		                        dispatch.input_info);
 	}
+	(void)context;
 	dispatch.flags = Common::RuntimeFlags::g_evaluation_bits;
-	dispatch.program = m_context.GetPipelineCache().GetComputeProgramAhead(
-	    shaders.GetCs(), context.GetShaderRegisters(), dispatch.input_info, dispatch.programs);
-	if (!dispatch.program || dispatch.programs.reads.Failed()) {
+	dispatch.module = m_context.GetPipelineCache().GetComputeProgramAhead(
+	    shaders.GetCs(), dispatch.input_info, dispatch.programs);
+	if (dispatch.module == nullptr || dispatch.programs.reads.Failed()) {
 		// KYTY_DBG_CP_READS: why (printed with NHL27AHEAD by the execution thread).
 		g_dispatch_ahead_misses[dispatch.programs.reads.Failed() ? 1 : 0].fetch_add(1, std::memory_order_relaxed);
 		return nullptr;
@@ -970,6 +1014,16 @@ static bool ValidateResolvedDispatch(RenderExecutor::ResolvedDispatch* resolved)
 	return valid;
 }
 
+static bool HasStorageWrites(const ShaderComputeInputInfo& input_info,
+                             const PreparedBindings&       bindings) {
+	const auto& images = input_info.stage.module->info.info.images;
+	return bindings.shared_memory.buffer != nullptr || HasShaderBufferWrites(input_info.stage) ||
+	       std::ranges::any_of(images, [](const auto& image) {
+		       return image.written &&
+		              image.resource_class == ShaderRecompiler::IR::ImageResourceClass::Storage;
+	       });
+}
+
 void RenderExecutor::DispatchDirect(uint64_t submit_id, CommandBuffer& buffer,
                                     uint32_t thread_group_x, uint32_t thread_group_y,
                                     uint32_t thread_group_z, uint32_t mode, bool async_compute,
@@ -978,7 +1032,6 @@ void RenderExecutor::DispatchDirect(uint64_t submit_id, CommandBuffer& buffer,
 	BufferCache::PerfTimerScope phase_timer(BufferCache::PerfTimer::Dispatch);
 	EXIT_IF(buffer.IsInvalid());
 	m_context.GetCommandScheduler().PopPendingOperations(false);
-	auto& ctx    = buffer.GetRegisters();
 	auto& sh_ctx = buffer.GetShaders();
 
 	buffer.SetDebugInfo(static_cast<uint32_t>(CommandBufferDebugOp::DispatchDirect), submit_id,
@@ -1005,8 +1058,8 @@ void RenderExecutor::DispatchDirect(uint64_t submit_id, CommandBuffer& buffer,
 		return;
 	}
 
-	constexpr uint32_t DISPATCH_INITIATOR_BASE_BITS             = 0x41u;
-	constexpr uint32_t DISPATCH_INITIATOR_MODIFIER_BITS         = 0xa038u;
+	constexpr uint32_t DISPATCH_INITIATOR_BASE_BITS     = 0x41u;
+	constexpr uint32_t DISPATCH_INITIATOR_MODIFIER_BITS = 0xa038u;
 	constexpr uint32_t DISPATCH_INITIATOR_KNOWN_MASK =
 	    DISPATCH_INITIATOR_BASE_BITS | DISPATCH_INITIATOR_MODIFIER_BITS;
 
@@ -1023,19 +1076,20 @@ void RenderExecutor::DispatchDirect(uint64_t submit_id, CommandBuffer& buffer,
 	}
 
 	const auto& cs_regs = sh_ctx.GetCs();
-	const auto& sh_regs = ctx.GetShaderRegisters();
 
 	ShaderComputeInputInfo input_info {};
-	PrepareComputeInputInfo(sh_ctx, thread_group_x, thread_group_y, thread_group_z, mode, async_compute, input_info);
+	PrepareComputeInputInfo(sh_ctx, thread_group_x, thread_group_y, thread_group_z, mode,
+	                        async_compute, input_info);
 	const bool use_thread_dimensions = input_info.dispatch_thread_dimensions;
 	BufferCache::PerfTimerScope program_timer(BufferCache::PerfTimer::DispatchProgram);
 	m_context.GetImageHeap().BeginDraw();
 	// Experiment DispatchAhead: the resolve thread may have resolved the program already; it
 	// holds when the guest memory it read still has the same bytes.
-	const auto compute_program = [&] {
+	const ShaderModule* compute_module = [&]() -> const ShaderModule* {
 		const bool ahead = ValidateResolvedDispatch(resolved);
 		// KYTY_DBG_CP_READS=1: how many dispatches use the resolve thread's read-ahead (2 s).
-		if (Libs::Graphics::CpReadDebugEnabled() && Common::Experiments::Enabled(Common::Experiments::DispatchAhead)) {
+		if (Libs::Graphics::CpReadDebugEnabled() &&
+		    Common::Experiments::Enabled(Common::Experiments::DispatchAhead)) {
 			static uint64_t counts[3] {};
 			static auto     last = std::chrono::steady_clock::now();
 			counts[resolved == nullptr ? 0 : ahead ? 1 : 2]++;
@@ -1044,7 +1098,8 @@ void RenderExecutor::DispatchDirect(uint64_t submit_id, CommandBuffer& buffer,
 				last = std::chrono::steady_clock::now();
 				std::printf("NHL27AHEAD: dispatches resolved ahead=%llu stale=%llu not resolved=%llu "
 				            "(no program %llu, failed read %llu)\n",
-				            static_cast<unsigned long long>(counts[1]), static_cast<unsigned long long>(counts[2]),
+				            static_cast<unsigned long long>(counts[1]),
+				            static_cast<unsigned long long>(counts[2]),
 				            static_cast<unsigned long long>(counts[0]),
 				            static_cast<unsigned long long>(g_dispatch_ahead_misses[0].exchange(0)),
 				            static_cast<unsigned long long>(g_dispatch_ahead_misses[1].exchange(0)));
@@ -1054,15 +1109,15 @@ void RenderExecutor::DispatchDirect(uint64_t submit_id, CommandBuffer& buffer,
 		}
 		if (ahead) {
 			input_info = resolved->input_info;
-			return resolved->program;
+			return resolved->module;
 		}
 		FrameBreakdown::Timer materialize_timer(FrameBreakdown::g_counters.dc_materialize_ns);
-		return m_context.GetPipelineCache().GetComputeProgram(cs_regs, sh_regs, input_info);
+		return m_context.GetPipelineCache().GetComputeProgram(cs_regs, input_info);
 	}();
 	program_timer.Stop();
 	ExecRegions::To(ExecRegions::DispProgram);
-	if (!compute_program) {
-		// NHL debugging: the shader failed to build (KYTY_DBG_SKIP_BAD_SHADERS=1); skip the dispatch.
+	if (compute_module == nullptr) {
+		// NHL debugging: the shader failed to build (KYTY_DBG_SKIP_BAD_SHADERS=1) or was skipped.
 		ResetBindings();
 		return;
 	}
@@ -1072,7 +1127,7 @@ void RenderExecutor::DispatchDirect(uint64_t submit_id, CommandBuffer& buffer,
 		input_info.dispatch_threads_num[2]    = thread_group_z;
 	}
 
-	const auto& program   = *input_info.stage.program;
+	const auto& program   = input_info.stage.module->info;
 	const auto& resources = *input_info.stage.resources;
 	if (FillDiagEnabled()) {
 		const char*          why = "fill";
@@ -1159,22 +1214,9 @@ void RenderExecutor::DispatchDirect(uint64_t submit_id, CommandBuffer& buffer,
 	}
 
 	if (use_thread_dimensions) {
-		const uint32_t old_x = thread_group_x;
-		const uint32_t old_y = thread_group_y;
-		const uint32_t old_z = thread_group_z;
-		thread_group_x       = input_info.workgroup_counts[0];
-		thread_group_y       = input_info.workgroup_counts[1];
-		thread_group_z       = input_info.workgroup_counts[2];
-
-		static std::atomic<uint32_t> log_count {0};
-		if (log_count.fetch_add(1, std::memory_order_relaxed) < 32) {
-			LOGF("GraphicsRenderDispatchDirect: use-thread-dimensions %ux%ux%u / %ux%ux%u -> "
-			     "groups %ux%ux%u\n",
-			     old_x, old_y, old_z, std::max(cs_regs.cs_regs.num_thread_x, 1u),
-			     std::max(cs_regs.cs_regs.num_thread_y, 1u),
-			     std::max(cs_regs.cs_regs.num_thread_z, 1u), thread_group_x, thread_group_y,
-			     thread_group_z);
-		}
+		thread_group_x = input_info.workgroup_counts[0];
+		thread_group_y = input_info.workgroup_counts[1];
+		thread_group_z = input_info.workgroup_counts[2];
 	}
 
 	// KYTY_DBG_GDS_TRACE=1: log GDS[0..3] around dispatches that bind GDS. Debug-only: waits for
@@ -1205,8 +1247,7 @@ void RenderExecutor::DispatchDirect(uint64_t submit_id, CommandBuffer& buffer,
 	buffer.EndRendering();
 	FrameBreakdown::Timer pipeline_timer(FrameBreakdown::g_counters.dc_pipeline_ns);
 	FrameBreakdown::Timer cs_get_timer(FrameBreakdown::g_pl.cs_get_ns, FrameBreakdown::Verbose());
-	auto& pipeline =
-	    m_context.GetPipelineCache().GetComputePipeline(input_info, compute_program);
+	auto& pipeline = m_context.GetPipelineCache().GetComputePipeline(input_info);
 	cs_get_timer.Stop();
 	ExecRegions::To(ExecRegions::DispPipeline);
 	auto& bindings = m_compute_bindings;
@@ -1223,6 +1264,7 @@ void RenderExecutor::DispatchDirect(uint64_t submit_id, CommandBuffer& buffer,
 	bool indirect_writes = false;
 	{
 		FrameBreakdown::Timer buffers_timer(FrameBreakdown::g_counters.dc_buffers_ns);
+		BackGlobalLoadBases(m_context, input_info.stage);
 		FindBuffers(std::span {&descriptor_stage, 1u});
 		// New target buffers must exist before PrepareBda uploads the CPU writes of cached buffers.
 		indirect_writes = PrepareIndirectWriteTargets(m_context, bindings);
@@ -1232,6 +1274,7 @@ void RenderExecutor::DispatchDirect(uint64_t submit_id, CommandBuffer& buffer,
 			m_context.PrepareBda();
 		}
 	}
+	PrepareRayQuery(m_context, input_info.stage, bindings);
 	if (program.info.uses_image_heap) {
 		m_context.GetImageHeap().Rebind(*this);
 	}
@@ -1248,23 +1291,14 @@ void RenderExecutor::DispatchDirect(uint64_t submit_id, CommandBuffer& buffer,
 	}
 	ExecRegions::To(ExecRegions::DispBuffers);
 
-	auto              vk_buffer        = buffer.Handle();
+	const auto vk_buffer = buffer.Handle();
 	{
 		FrameBreakdown::Timer descriptors_timer(FrameBreakdown::g_counters.dc_descriptors_ns);
 		CommitBindings(buffer, vk::PipelineBindPoint::eCompute, pipeline,
 		               std::span {&descriptor_stage, 1u});
 	}
 	ExecRegions::To(ExecRegions::DispCommit);
-	bool has_storage_writes = bindings.shared_memory.buffer != nullptr ||
-	    HasShaderBufferWrites(input_info.stage) || indirect_writes;
-	has_storage_writes =
-	    std::any_of(program.info.images.begin(), program.info.images.end(),
-	                [](const auto& image) {
-		                return image.written &&
-		                       image.resource_class ==
-		                           ShaderRecompiler::IR::ImageResourceClass::Storage;
-	                }) ||
-	    has_storage_writes;
+	const bool has_storage_writes = HasStorageWrites(input_info, bindings) || indirect_writes;
 	BufferCache::PerfCount(BufferCache::PerfEvent::Dispatch);
 	NoteShaderWork();
 	if (has_storage_writes && !BufferCache::GuestSyncOnly()) {
@@ -1305,6 +1339,7 @@ void RenderExecutor::DispatchDirect(uint64_t submit_id, CommandBuffer& buffer,
 		for (uint32_t i = 0; i < program.info.images.size(); i++) {
 			const auto& image = program.info.images[i];
 			const auto  r     = DecodeNativeDescriptor<ShaderTextureResource>(resources.images[i]);
+			const auto  max_mip = image.r128 ? r.LastLevel() : r.MaxMip();
 			LOGF("  CS texture[%u]: source=%u usage=%s sampled=%s addr=0x%010" PRIx64
 			     " type=%u fmt=%u extent=%ux%u depth=%u levels=%u tile=%u\n",
 			     i, image.source, image.written ? "read-write" : "read-only",
@@ -1317,7 +1352,7 @@ void RenderExecutor::DispatchDirect(uint64_t submit_id, CommandBuffer& buffer,
 			     r.Type() == Prospero::ImageType::kColor2DMsaa ||
 			             r.Type() == Prospero::ImageType::kColor2DMsaaArray
 			         ? 1u
-			         : static_cast<uint32_t>(image.r128 ? r.LastLevel() : r.MaxMip()) + 1u,
+			         : static_cast<uint32_t>(max_mip) + 1u,
 			     static_cast<uint32_t>(r.TileMode()));
 		}
 		for (uint32_t i = 0; i < program.info.samplers.size(); i++) {
@@ -1598,23 +1633,24 @@ void RenderExecutor::DispatchIndirect(uint64_t submit_id, CommandBuffer& buffer,
 	}
 	ShaderComputeInputInfo input_info {};
 	BufferCache::PerfTimerScope program_timer(BufferCache::PerfTimer::DispatchProgram);
-	input_info.async_compute = async_compute;
+	input_info.async_compute         = async_compute;
 	input_info.indirect_args_address = args_addr;
 	m_context.GetImageHeap().BeginDraw();
 	// As for direct dispatches: the resolve thread may have resolved the program already (it
 	// holds while the guest memory it read has the same bytes).
-	const auto compute_program = [&] {
+	const ShaderModule* compute_module = [&]() -> const ShaderModule* {
 		if (ValidateResolvedDispatch(resolved)) {
-			input_info = resolved->input_info;
-			return resolved->program;
+			input_info                       = resolved->input_info;
+			input_info.indirect_args_address = args_addr;
+			return resolved->module;
 		}
 		FrameBreakdown::Timer materialize_timer(FrameBreakdown::g_counters.dc_materialize_ns);
-		return m_context.GetPipelineCache().GetComputeProgram(cs_regs, buffer.GetRegisters().GetShaderRegisters(), input_info);
+		return m_context.GetPipelineCache().GetComputeProgram(cs_regs, input_info);
 	}();
 	program_timer.Stop();
 	ExecRegions::To(ExecRegions::DispProgram);
-	if (!compute_program) {
-		// NHL debugging: the shader failed to build (KYTY_DBG_SKIP_BAD_SHADERS=1); skip the dispatch.
+	if (compute_module == nullptr) {
+		// NHL debugging: the shader failed to build (KYTY_DBG_SKIP_BAD_SHADERS=1) or was skipped.
 		ResetBindings();
 		return;
 	}
@@ -1628,7 +1664,7 @@ void RenderExecutor::DispatchIndirect(uint64_t submit_id, CommandBuffer& buffer,
 	buffer.EndRendering();
 	FrameBreakdown::Timer pipeline_timer(FrameBreakdown::g_counters.dc_pipeline_ns);
 	FrameBreakdown::Timer cs_get_timer(FrameBreakdown::g_pl.cs_get_ns, FrameBreakdown::Verbose());
-	auto& pipeline = m_context.GetPipelineCache().GetComputePipeline(input_info, compute_program);
+	auto& pipeline = m_context.GetPipelineCache().GetComputePipeline(input_info);
 	cs_get_timer.Stop();
 	auto& bindings = m_compute_bindings;
 	FrameBreakdown::Timer cs_prep_timer(FrameBreakdown::g_pl.cs_prep_ns, FrameBreakdown::Verbose());
@@ -1636,10 +1672,11 @@ void RenderExecutor::DispatchIndirect(uint64_t submit_id, CommandBuffer& buffer,
 	cs_prep_timer.Stop();
 	pipeline_timer.Stop();
 	PreparedBindings* descriptor_stage = &bindings;
-	const auto& program = *input_info.stage.program;
-	bool indirect_writes = false;
+	const auto& program                = input_info.stage.module->info;
+	bool indirect_writes               = false;
 	{
 		FrameBreakdown::Timer buffers_timer(FrameBreakdown::g_counters.dc_buffers_ns);
+		BackGlobalLoadBases(m_context, input_info.stage);
 		FindBuffers(std::span {&descriptor_stage, 1u});
 		// New target buffers must exist before PrepareBda uploads the CPU writes of cached buffers.
 		indirect_writes = PrepareIndirectWriteTargets(m_context, bindings);
@@ -1648,6 +1685,7 @@ void RenderExecutor::DispatchIndirect(uint64_t submit_id, CommandBuffer& buffer,
 			CacheDmaBases(bindings);
 			m_context.PrepareBda();
 		}
+		PrepareRayQuery(m_context, input_info.stage, bindings);
 		BindSharedMemory(m_context, input_info, bindings, args_addr);
 	}
 	if (program.info.uses_image_heap) {
@@ -1685,12 +1723,7 @@ void RenderExecutor::DispatchIndirect(uint64_t submit_id, CommandBuffer& buffer,
 		               std::span {&descriptor_stage, 1u});
 	}
 	const auto vk_buffer = buffer.Handle();
-	const bool has_storage_writes = bindings.shared_memory.buffer != nullptr ||
-	    HasShaderBufferWrites(input_info.stage) || indirect_writes ||
-	    std::any_of(program.info.images.begin(), program.info.images.end(), [](const auto& image) {
-		    return image.written && image.resource_class ==
-		                                ShaderRecompiler::IR::ImageResourceClass::Storage;
-	    });
+	const bool has_storage_writes = HasStorageWrites(input_info, bindings) || indirect_writes;
 	FrameBreakdown::Timer barrier_timer(FrameBreakdown::g_counters.dc_barrier_ns);
 	BufferCache::PerfCount(BufferCache::PerfEvent::Dispatch);
 	NoteShaderWork();
@@ -1698,16 +1731,20 @@ void RenderExecutor::DispatchIndirect(uint64_t submit_id, CommandBuffer& buffer,
 		ShaderWriteHazardBarrier(vk_buffer, vk::PipelineStageFlagBits::eComputeShader);
 		BufferCache::PerfCount(BufferCache::PerfEvent::AutoDispatchBarrier);
 	}
-	// Kept under KYTY_GUEST_SYNC: it makes earlier writes of the argument record visible to the
-	// indirect read, and the guest cannot be relied on to order the host-side argument staging.
-	vk::MemoryBarrier barrier {};
-	barrier.srcAccessMask = vk::AccessFlagBits::eShaderWrite | vk::AccessFlagBits::eTransferWrite;
-	barrier.dstAccessMask = vk::AccessFlagBits::eIndirectCommandRead;
-	vk_buffer.pipelineBarrier(vk::PipelineStageFlagBits::eAllGraphics |
-	                              vk::PipelineStageFlagBits::eComputeShader |
-	                              vk::PipelineStageFlagBits::eTransfer,
-	                          vk::PipelineStageFlagBits::eDrawIndirect, {},
-	                          1, &barrier, 0, nullptr, 0, nullptr);
+	// Upstream f4411bd1 relies on writers' barriers (MakeShaderWriteDependency includes
+	// eIndirectCommandRead), and DispatchArgsGuard emits its own barrier before/after guarding.
+	// Under KYTY_GUEST_SYNC without the guard, trailing compute barriers are skipped, so keep the
+	// indirect-read barrier so GPU-written argument records remain visible to eDrawIndirect.
+	if (!guard_args && BufferCache::GuestSyncOnly()) {
+		vk::MemoryBarrier barrier {};
+		barrier.srcAccessMask = vk::AccessFlagBits::eShaderWrite | vk::AccessFlagBits::eTransferWrite;
+		barrier.dstAccessMask = vk::AccessFlagBits::eIndirectCommandRead;
+		vk_buffer.pipelineBarrier(vk::PipelineStageFlagBits::eAllGraphics |
+		                              vk::PipelineStageFlagBits::eComputeShader |
+		                              vk::PipelineStageFlagBits::eTransfer,
+		                          vk::PipelineStageFlagBits::eDrawIndirect, {},
+		                          1, &barrier, 0, nullptr, 0, nullptr);
+	}
 	barrier_timer.Stop();
 	FrameBreakdown::Timer record_timer(FrameBreakdown::g_counters.dc_record_ns);
 	{

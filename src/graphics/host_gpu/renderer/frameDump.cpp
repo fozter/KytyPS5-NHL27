@@ -230,9 +230,9 @@ void CaptureBindings(const PreparedBindings& b, uint32_t seq, uint64_t ps_hash,
 		}
 	}
 	// Explicit dword dumps for pixel-shader draws (lighting investigation). Dword index = [i].
-	if (b.runtime != nullptr && b.runtime->resources != nullptr && b.runtime->program &&
-	    b.runtime->program->stage == ShaderType::Pixel) {
-		const auto& prog = *b.runtime->program;
+	if (b.runtime != nullptr && b.runtime->resources != nullptr && b.runtime->module != nullptr &&
+	    b.runtime->module->info.stage == ShaderType::Pixel) {
+		const auto& prog = b.runtime->module->info;
 		const auto& r    = *b.runtime->resources;
 		// USERDATA: [i] is user-data register user_data_base + i.
 		std::snprintf(line, sizeof(line), "USERDATA %05u ps=0x%016" PRIx64 " first_reg=%u count=%zu\n", seq, ps_hash,
@@ -1098,7 +1098,7 @@ void BeginCapture(CommandBuffer& buffer) {
 }
 
 void FinishCapture(CommandBuffer& buffer) {
-	buffer.GetContext().GetCommandScheduler().FlushAndWait();
+	buffer.GetContext().GetCommandScheduler().Finish();
 	g_active.store(false, std::memory_order_relaxed);
 	g_capturing = false;
 	std::string draws = g_log;

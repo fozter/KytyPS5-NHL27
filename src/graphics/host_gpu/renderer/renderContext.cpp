@@ -23,15 +23,16 @@
 
 namespace Libs::Graphics {
 
-RenderContext::RenderContext(GraphicContext& graphics)
+RenderContext::RenderContext(GraphicContext& graphics, const std::filesystem::path& shader_store)
     : m_graphics(graphics), m_render_executor(*this),
       m_command_scheduler(*this, graphics,
                           (Config::GpuPipelineStages() & Config::GPU_PIPELINE_RECORDING) != 0),
       m_descriptor_heap(graphics, m_command_scheduler.GetMasterSemaphore()),
-      m_pipeline_cache(graphics, &m_image_heap), m_sampler_cache(graphics),
+      m_pipeline_cache(graphics, &m_image_heap, shader_store), m_sampler_cache(graphics),
       m_buffer_cache(graphics, m_command_scheduler, m_page_manager, m_texture_cache),
-      m_texture_cache(graphics, m_command_scheduler, m_page_manager, m_buffer_cache),
-      m_image_heap(*this, m_page_manager) {
+      m_resolve_cache(*this), m_texture_cache(graphics, m_command_scheduler, m_page_manager,
+	                                          m_buffer_cache, m_resolve_cache),
+      m_image_heap(*this, m_page_manager), m_occlusion_queries(graphics, m_command_scheduler) {
 	EXIT_NOT_IMPLEMENTED(!Common::Thread::IsMainThread());
 	// Experiment FaultPageReads: resource-table reads of a page the GPU thread took a read fault on
 	// (the GPU wrote other bytes of it) read clean bytes through the backing instead of faulting
@@ -41,6 +42,9 @@ RenderContext::RenderContext(GraphicContext& graphics)
 		       LibKernel::Memory::IsReadFaultPage(address, size) &&
 		       LibKernel::Memory::TryReadCleanBufferBacking(address, data, size);
 	});
+	if (graphics.ray_query_enabled) {
+		m_ray_tracing = std::make_unique<RayTracing>(*this);
+	}
 }
 
 RenderContext::~RenderContext() {
@@ -131,6 +135,10 @@ bool RenderContext::HandleFault(PageFaultAccess access, uint64_t fault_vaddr) no
 		FrameBreakdown::NoteFaultPage(fault_vaddr);
 		FrameBreakdown::g_in_fault = true;
 	}
+	// The access retries once the image write-backs over its page land.
+	if (WaitWriteBacks(fault_vaddr, fault_size)) {
+		return true;
+	}
 	if (access == PageFaultAccess::Write) {
 		// A guest thread's releases are protected when this ends, not under the tracking locks
 		// (in-boot A/B: execution 3.76 vs 3.95 us per draw, the guest threads' faults contend
@@ -213,7 +221,25 @@ void RenderContext::PrepareGpuWrite(const void* destination, uint64_t size) noex
 	}
 }
 
+bool RenderContext::WaitWriteBacks(uint64_t vaddr, uint64_t size) {
+	const auto tick = m_texture_cache.WriteBackTick(vaddr, size);
+	if (tick == 0) {
+		return false;
+	}
+	// The GPU thread can fault inside a draw, so it submits without running deferred operations.
+	if (GuestGpu::IsGpuThread()) {
+		m_command_scheduler.Wait(tick);
+	} else if (tick == m_command_scheduler.CurrentTick()) {
+		GetGpu().SendCommandSync([this, tick] { m_command_scheduler.Wait(tick); });
+	}
+	m_command_scheduler.WaitPriorityOperations(tick);
+	return true;
+}
+
 bool RenderContext::InvalidateMemory(uint64_t vaddr, uint64_t size) {
+	// Host I/O into the range, even one running past its mapping, would fail on its inaccessible
+	// pages, and a later write-back would overwrite it.
+	(void)WaitWriteBacks(vaddr, size);
 	if (!IsMapped(vaddr, size)) {
 		return false;
 	}
@@ -395,7 +421,7 @@ void RenderContext::UnmapMemory(uint64_t vaddr, uint64_t size) {
 }
 
 void RenderContext::CacheDmaBases(const ShaderStageRuntime& runtime) {
-	const auto&      program   = *runtime.program;
+	const auto&      program   = runtime.module->info;
 	const auto&      user_data = runtime.resources->user_data;
 	std::shared_lock lock(m_mapped_ranges_mutex);
 	for (const auto reg: program.info.dma_base_registers) {
@@ -420,10 +446,11 @@ void RenderContext::CacheDmaBases(const ShaderStageRuntime& runtime) {
 }
 
 void RenderContext::PrepareBda() {
-	if (!m_bda_logged) {
+	[[maybe_unused]] static const bool logged = [] {
 		Log::WriteToConsoleAndLog("GPU: using buffer device address (BDA) shader memory access.\n");
-		m_bda_logged = true;
-	}
+		return true;
+	}();
+	m_bda_logged = true;
 	m_buffer_cache.PrepareFaultBuffer();
 	static const bool cache_enabled = [] {
 		const char* value = std::getenv("KYTY_BDA_DIRTY_CACHE");
@@ -666,9 +693,13 @@ void RenderContext::RunGarbageCollector() {
 			m_indirect_write_tables.NoteWrites(pages, sequence);
 		});
 	}
+	m_image_heap.RunGarbageCollector();
 	m_texture_cache.ProcessDownloadImages();
 	m_texture_cache.RunGarbageCollector();
 	m_buffer_cache.RunGarbageCollector();
+	if (m_ray_tracing) {
+		m_ray_tracing->RunGarbageCollector();
+	}
 }
 
 void RenderContext::AddInterruptEq(LibKernel::EventQueue::KernelEqueue eq, int event_id) {
@@ -708,11 +739,11 @@ void RenderContext::TriggerInterrupt(int event_id, uint32_t context_id) {
 		}
 	}
 
+	const auto ident = static_cast<uintptr_t>(event_id);
+	auto*      data  = reinterpret_cast<void*>((static_cast<uintptr_t>(context_id) << 16u) | ident);
 	for (const auto& registration: registrations) {
 		const auto result = LibKernel::EventQueue::KernelTriggerEvent(
-		    registration.eq, static_cast<uintptr_t>(registration.event_id),
-		    LibKernel::EventQueue::KERNEL_EVFILT_GRAPHICS,
-		    reinterpret_cast<void*>(static_cast<uintptr_t>(context_id)));
+		    registration.eq, ident, LibKernel::EventQueue::KERNEL_EVFILT_GRAPHICS, data);
 		if (result == LibKernel::KERNEL_ERROR_EBADF || result == LibKernel::KERNEL_ERROR_ENOENT) {
 			DeleteInterruptEq(registration.eq, registration.event_id);
 			continue;

@@ -62,7 +62,6 @@ public:
 	void           EndRendering();
 	void           Flush();
 	void           Flush(SubmitInfo& submit);
-	void           FlushAndWait();
 	void           Finish();
 	CommandBuffer& BeginCommand();
 	uint64_t       Submit(SubmitInfo submit = {});
@@ -78,6 +77,7 @@ public:
 	// Whether a deferred or priority operation that may write guest memory in
 	// [address, address + size) is queued or running.
 	[[nodiscard]] bool HasPendingGuestOperations(uint64_t address, uint64_t size);
+	[[nodiscard]] bool HasPendingPriorityOperations();
 	void               WaitPriorityOperations(uint64_t tick);
 	// Completions that may act on guest memory: an unmap of memory one may write drains the GPU
 	// while it is pending. They write at most [address, address + size), by default anywhere.
@@ -192,8 +192,7 @@ private:
 	std::mutex                   m_operation_mutex;
 	std::condition_variable      m_operation_available;
 	std::jthread                 m_priority_thread;
-	bool                         m_priority_active      = false;
-	uint64_t                     m_priority_active_tick = 0;
+	uint64_t                     m_priority_active_tick = 0; // 0 while none runs
 	// Guest memory that queued or running guest operations may write, [begin, end) by id.
 	struct GuestWrite {
 		uint64_t id    = 0;

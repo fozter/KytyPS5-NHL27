@@ -363,6 +363,7 @@ private:
 			// Wave operations give every lane the same value.
 			case IR::ValueOpcode::Ballot:
 			case IR::ValueOpcode::ReadFirstLane:
+			case IR::ValueOpcode::SubgroupReduceU32:
 			case IR::ValueOpcode::WaveReduceU32: break;
 			case IR::ValueOpcode::ReadLane: result = UniformRec(inst->Arg(1)); break;
 			case IR::ValueOpcode::ConditionRef:
@@ -496,6 +497,7 @@ const char* CheckLaneSkip(
 				case IR::ValueOpcode::DppUpdateU32:
 				case IR::ValueOpcode::ReadLane:
 				case IR::ValueOpcode::WriteLane:
+				case IR::ValueOpcode::SubgroupReduceU32:
 				case IR::ValueOpcode::WaveReduceU32:
 				case IR::ValueOpcode::Permlane16U32:
 				case IR::ValueOpcode::PermuteU32:
@@ -687,7 +689,7 @@ void EmitReturn(ValueEmitContext& ctx) {
 		auto& state = ctx.state;
 		const auto primitive = EmitGetBuiltin(
 		    ctx, IR::Value {static_cast<uint32_t>(IR::StageInputKind::PrimitiveId)}, IR::Value {0u});
-		const auto object = EmitPushDataLoad(state, ConstantU32(state, 0));
+		const auto object = EmitPushDataLoad(state, ConstantU32(state, IR::PushData::ObjectIdDword));
 		state.builder.AddFunction(spv::OpStore, state.object_primitive_id_variable,
 		                          EmitAddU32(state, object, primitive));
 	}
@@ -946,10 +948,10 @@ void EmitDirectInstruction(ValueEmitContext& ctx, const IR::Inst& inst) {
 	using Op = IR::ValueOpcode;
 	const auto op = inst.GetOpcode();
 	if (ctx.half != 0 &&
-	    (op == Op::Ballot || op == Op::ReadFirstLane || op == Op::SubgroupUMinU32 ||
-	     op == Op::ReadConstBuffer ||
+	    (op == Op::Ballot || op == Op::ReadFirstLane || op == Op::SubgroupReduceU32 ||
+	     op == Op::ReadConstBuffer || op == Op::ReadRealtimeClock ||
 	     (op == Op::LoadAddressU32 && ctx.Memory(inst).kind == IR::ResourceKind::ScalarAddress))) {
-		// Whole-wave results and SMEM loads (SGPR operands, no EXEC) are identical in both halves.
+		// Whole-wave results, clocks and SMEM loads (SGPR operands, no EXEC) match in both halves.
 		ctx.Define(inst, ctx.other_half->Result(inst));
 		return;
 	}
@@ -1629,6 +1631,7 @@ uint32_t TypeId(EmitterState& state, IR::Type type) {
 		case IR::Type::U32:
 		case IR::Type::F16: return TypeU32(state);
 		case IR::Type::U64: return TypeU64(state);
+		case IR::Type::Bvh8Result: return TypeBvh8Result(state);
 		case IR::Type::U32x2: return TypeU32Pair(state);
 		case IR::Type::F32: return TypeF32(state);
 		case IR::Type::F64: return TypeF64(state);
@@ -1890,8 +1893,8 @@ void EmitProgram(EmitterState& state) {
 	}
 	DefineGetBdaPointer(state);
 	DefineIndirectBufferLoads(ctx);
-	DefineIndirectBufferFormats(ctx);
 	DefineBvhIntersect(state);
+	DefineTrinityFunctions(state);
 	if (program.info.uses_swizzle) {
 		ctx.scratch_u32_variable = state.builder.AllocateId();
 		if (state.lane_count == 2) {
@@ -1978,7 +1981,7 @@ void EmitProgram(EmitterState& state) {
 		state.lds_base_dwords = EmitBinaryU32(state, spv::OpIMul, index,
 		                                     ConstantU32(state, LdsDwordCount(state)));
 	}
-	EmitMemoryOffsets(state);
+	EmitMemoryBindings(state);
 	if (program.blocks.empty()) {
 		EmitReturn(ctx);
 	} else if (state.program.dispatcher_fallback) {

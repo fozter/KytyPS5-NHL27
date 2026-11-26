@@ -20,7 +20,7 @@ enum class ValueOpcode : uint16_t {
 enum class F16UnaryOp : uint32_t { Recip, Sqrt, RecipSqrt, Log2, Exp2, Floor, Ceil, Trunc, RoundEven, Fract };
 
 enum class BufferAccess { None, Read, Write, Atomic };
-enum class SharedAccess { None, Read, Write, Atomic, Append, Consume };
+enum class SharedAccess { None, Read, Write, ReadWrite, Atomic, Append, Consume };
 enum class AddressAccess { None, Read, Write };
 enum class ImageAccess { None, Read, Write, Atomic };
 enum class ImageResourceClass { None, Sampled, Storage };

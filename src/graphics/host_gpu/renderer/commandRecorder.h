@@ -398,6 +398,23 @@ public:
 		}
 		m_stream->Record([=](vk::CommandBuffer c) { c.writeTimestamp(stage, pool, query); });
 	}
+	void beginQuery(vk::QueryPool pool, uint32_t query, vk::QueryControlFlags flags) const {
+		if (m_stream == nullptr) {
+			m_direct.beginQuery(pool, query, flags);
+			return;
+		}
+		m_stream->Record([=](vk::CommandBuffer c) { c.beginQuery(pool, query, flags); });
+	}
+	void endQuery(vk::QueryPool pool, uint32_t query) const {
+		if (m_stream == nullptr) {
+			m_direct.endQuery(pool, query);
+			return;
+		}
+		m_stream->Record([=](vk::CommandBuffer c) { c.endQuery(pool, query); });
+	}
+	void buildAccelerationStructuresKHR(
+	    uint32_t count, const vk::AccelerationStructureBuildGeometryInfoKHR* infos,
+	    const vk::AccelerationStructureBuildRangeInfoKHR* const* ranges) const;
 	void writeBufferMarkerAMD(vk::PipelineStageFlagBits stage, vk::Buffer buffer,
 	                          vk::DeviceSize offset, uint32_t marker) const {
 		if (m_stream == nullptr) {
@@ -596,6 +613,20 @@ public:
 			return;
 		}
 		m_stream->Record([=](vk::CommandBuffer c) { c.setStencilReference(faces, reference); });
+	}
+	void setCullMode(vk::CullModeFlags mode) const {
+		if (m_stream == nullptr) {
+			m_direct.setCullMode(mode);
+			return;
+		}
+		m_stream->Record([=](vk::CommandBuffer c) { c.setCullMode(mode); });
+	}
+	void setFrontFace(vk::FrontFace face) const {
+		if (m_stream == nullptr) {
+			m_direct.setFrontFace(face);
+			return;
+		}
+		m_stream->Record([=](vk::CommandBuffer c) { c.setFrontFace(face); });
 	}
 	void setColorWriteEnableEXT(uint32_t count, const vk::Bool32* enables) const;
 	void setAttachmentFeedbackLoopEnableEXT(vk::ImageAspectFlags aspects) const {

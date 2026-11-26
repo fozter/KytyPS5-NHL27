@@ -12,9 +12,12 @@
 #include "graphics/host_gpu/renderer/cache/textureCache.h"
 #include "graphics/host_gpu/renderer/commandScheduler.h"
 #include "graphics/host_gpu/renderer/indirectWriteTables.h"
+#include "graphics/host_gpu/renderer/occlusionQueries.h"
 #include "graphics/host_gpu/renderer/pipeline/descriptorHeap.h"
 #include "graphics/host_gpu/renderer/pipeline/imageHeap.h"
 #include "graphics/host_gpu/renderer/pipeline/pipelineCache.h"
+#include "graphics/host_gpu/renderer/rayTracing.h"
+#include "graphics/host_gpu/renderer/resolveCache.h"
 #include "kernel/eventQueue.h"
 
 #include <algorithm>
@@ -34,7 +37,8 @@ class GuestGpu;
 
 class RenderContext {
 public:
-	explicit RenderContext(GraphicContext& graphics);
+	explicit RenderContext(GraphicContext&              graphics,
+	                       const std::filesystem::path& shader_store = ShaderStorePath());
 	~RenderContext();
 	KYTY_CLASS_NO_COPY(RenderContext);
 
@@ -53,7 +57,10 @@ public:
 	BufferCache&        GetBufferCache() { return m_buffer_cache; }
 	TextureCache&       GetTextureCache() { return m_texture_cache; }
 	IndirectWriteTables& GetIndirectWriteTables() { return m_indirect_write_tables; }
+	ResolveCache&        GetResolveCache() { return m_resolve_cache; }
 	RenderExecutor&     GetRenderExecutor() { return m_render_executor; }
+	OcclusionQueries&   GetOcclusionQueries() { return m_occlusion_queries; }
+	RayTracing*         GetRayTracing() { return m_ray_tracing.get(); } // With ray queries only.
 
 	[[nodiscard]] bool HandleFault(PageFaultAccess access, uint64_t fault_vaddr) noexcept;
 	// Before the emulated GPU writes guest memory (labels, WRITE_DATA): resolves a tracked page
@@ -136,6 +143,9 @@ private:
 		int                                 event_id = 0;
 	};
 
+	// Waits for the image write-backs over the range's pages; returns whether any overlapped.
+	bool WaitWriteBacks(uint64_t vaddr, uint64_t size);
+
 	GraphicContext&           m_graphics;
 	Common::Mutex             m_mutex;
 	RenderExecutor            m_render_executor;
@@ -145,9 +155,11 @@ private:
 	SamplerCache              m_sampler_cache;
 	PageManager               m_page_manager;
 	BufferCache               m_buffer_cache;
+	ResolveCache              m_resolve_cache;
 	TextureCache              m_texture_cache;
 	IndirectWriteTables       m_indirect_write_tables {*this};
 	ImageHeap                 m_image_heap;
+	OcclusionQueries          m_occlusion_queries;
 	mutable std::shared_mutex m_mapped_ranges_mutex;
 	RangeSet                  m_mapped_ranges;
 	// The parts of m_mapped_ranges mapped since the last BDA synchronization (it clears them under
@@ -188,6 +200,8 @@ private:
 	bool                      m_bda_pages_left        = false;
 	uint32_t                  m_bda_first_left        = 0;
 	BdaPreparationStats       m_bda_stats;
+
+	std::unique_ptr<RayTracing> m_ray_tracing;
 
 	Common::Mutex                        m_interrupt_mutex;
 	std::vector<InterruptEqRegistration> m_interrupt_eqs;

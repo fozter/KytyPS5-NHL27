@@ -33,16 +33,16 @@ int main() {
 	                  ("kyty-experiments-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
 	SetEnvironment("KYTY_EXPERIMENT_FILE", file.string().c_str());
 	SetEnvironment("KYTY_NATIVE_FP16", "1");
-	SetEnvironment("KYTY_PROTECT_SHARED_LOCK", "1");
+	SetEnvironment("KYTY_SCC_BRANCHES", "1");
 	SetEnvironment("KYTY_FAULT_PAGE_READS", "0");
 	SetEnvironment("KYTY_CLOCK_WAIT_PREDICT", "0");
 	const auto defaults = Mask();
-	if (!Enabled(NativeFp16) || !Enabled(ProtectSharedLock) || Enabled(FaultPageReads) || Enabled(ClockWaitPredict)) {
+	if (!Enabled(NativeFp16) || !Enabled(SccBranches) || Enabled(FaultPageReads) || Enabled(ClockWaitPredict)) {
 		std::fprintf(stderr, "Independent environment switches collided\n");
 		return 1;
 	}
 	// Exercise decimal file parsing above bit 31, while retaining the legacy A/B bit and a shader bit.
-	const uint64_t masks[] = {uint64_t(AbLegacy) | NativeFp16 | ProtectSharedLock | ClockWaitPredict,
+	const uint64_t masks[] = {uint64_t(AbLegacy) | NativeFp16 | SccBranches | ClockWaitPredict,
 	                          uint64_t(GpuColorClear) | FalseShareAnyThread | CpCleanRegReads | CpSkipIdleSpin | SpeculateDirtyReads,
 	                          0};
 	for (const auto expected: masks) {

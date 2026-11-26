@@ -105,7 +105,11 @@ int ResourceReplayBenchmark(const char* path, bool gpu_scalar_data = false,
     const auto batches = std::ranges::count_if(plan.srt_batch_counts, [](uint32_t count) { return count > 1; });
     const bool changed = gpu_scalar_data ? plan.srt_reads.size() != gpu_plan.srt_reads.size() : batches != 0;
     if (compile_spirv) {
-      auto compiled = CompileProgram(std::move(gpu_translated), options, batch_spec, record.push_data_cursor);
+      const uint32_t end = record.push_data_cursor >> 16u;
+      const IR::PushData::Window push_data{
+          .begin = record.push_data_cursor & 0xffffu,
+          .end = end == 0 ? IR::PushData::DwordCount : end};
+      auto compiled = CompileProgram(std::move(gpu_translated), options, batch_spec, push_data);
       ValidateSpirv("ResourceReplayGPUScalar", compiled.spirv);
       eligible += changed;
       continue;

@@ -20,6 +20,7 @@
 #include "graphics/host_gpu/renderer/frameBreakdown.h"
 #include "graphics/host_gpu/renderer/depthRenderTarget.h"
 #include "graphics/host_gpu/renderer/image/imageView.h"
+#include "graphics/host_gpu/renderer/image/textureCommon.h"
 #include "graphics/host_gpu/renderer/pipeline/blendMapping.h"
 #include "graphics/host_gpu/renderer/pipeline/resourceMemo.h"
 #include "graphics/host_gpu/renderer/pipeline/pipelineRecord.h"
@@ -28,6 +29,8 @@
 #include "graphics/host_gpu/renderer/renderContext.h"
 #include "graphics/shader/recompiler/ShaderRecompiler.h"
 #include "graphics/shader/recompiler/backend/spirv/spirvHalfLanes.h"
+#include "graphics/shader/recompiler/Tessellation.h"
+#include "graphics/shader/recompiler/ir/Serialize.h"
 #include "graphics/shader/shaderCompiler.h"
 #include "kernel/memory.h"
 #include "kytyGitVersion.h"
@@ -39,7 +42,6 @@
 #include <atomic>
 #include <chrono>
 #include <cctype>
-#include <chrono>
 #include <condition_variable>
 
 #include <cstdio>
@@ -56,6 +58,7 @@
 #include <spirv-tools/libspirv.hpp>
 #include <string_view>
 #include <unordered_set>
+#include <ranges>
 #include <utility>
 #include <vector>
 #include <xxhash.h>
@@ -64,7 +67,7 @@ namespace Libs::Graphics {
 
 namespace {
 
-constexpr auto DriverCacheSaveInterval = std::chrono::minutes {5};
+constexpr auto DriverCacheSaveInterval = std::chrono::minutes {1};
 
 uint8_t RemapSourceAlphaFactor(uint8_t factor) {
 	switch (static_cast<Prospero::BlendFactor>(factor)) {
@@ -77,7 +80,7 @@ uint8_t RemapSourceAlphaFactor(uint8_t factor) {
 }
 
 vk::PolygonMode ResolvePolygonMode(const HW::ModeControl& mode, bool cull_front, bool cull_back) {
-	// CxPrimitiveSetup::PolygonMode disables both per-face modes when it is zero.
+	// PA_SU_SC_MODE_CNTL.POLY_MODE disables both per-face modes when it is zero.
 	if (mode.poly_mode == 0) {
 		return vk::PolygonMode::eFill;
 	}
@@ -749,17 +752,11 @@ private:
 	std::atomic_flag& m_flag;
 };
 
-void DumpShaderSpirv(const char* stage_name, uint64_t shader_hash,
-                     const std::vector<uint32_t>& spirv) {
-	// KYTY_DBG_DUMP_ALL_SPIRV=1: every shader's SPIR-V, nothing else (to validate code-gen changes
-	// with spirv-val).
-	static const bool all_spirv = std::getenv("KYTY_DBG_DUMP_ALL_SPIRV") != nullptr;
-	if (!all_spirv && !Config::GraphicsDebugDumpEnabled() && !ForceDumpShader(shader_hash)) {
+void DumpShader(std::span<const uint32_t> words, const std::string& name) {
+	if (words.empty()) {
 		return;
 	}
-	static std::atomic_int id = 0;
-	const auto path = Config::GetShaderLogFolder() / fmt::format("{:04d}_new_shader_{}_{:016x}.spv",
-	                                                             id++, stage_name, shader_hash);
+	const auto path = Config::GetShaderLogFolder() / name;
 	Common::File::CreateDirectories(path.parent_path());
 	Common::File file(path);
 	if (file.IsInvalid()) {
@@ -767,32 +764,13 @@ void DumpShaderSpirv(const char* stage_name, uint64_t shader_hash,
 		LOGF_COLOR(Log::Color::BrightRed, "Can't create file: %s\n", path_text.c_str());
 		return;
 	}
-	file.Write(spirv.data(), spirv.size() * sizeof(uint32_t));
+	file.Write(words.data(), words.size_bytes());
 }
 
-void DumpShaderOriginal(const char* stage_name, uint64_t shader_hash,
-                        std::span<const uint32_t> code) {
-	if (!Config::GraphicsDebugDumpEnabled() && !ForceDumpShader(shader_hash)) {
-		return;
-	}
-	EXIT_IF(code.empty());
-	static std::atomic_int id = 0;
-	const auto path = Config::GetShaderLogFolder() / "original" /
-	                  fmt::format("{:04d}_new_shader_{}_{:016x}.bin", id++, stage_name, shader_hash);
-	Common::File::CreateDirectories(path.parent_path());
-	Common::File file(path);
-	if (file.IsInvalid()) {
-		const auto path_text = Common::PathToString(path);
-		LOGF_COLOR(Log::Color::BrightRed, "Can't create file: %s\n", path_text.c_str());
-		return;
-	}
-	file.Write(code.data(), code.size_bytes());
-}
-
-bool ValidateShaderSpirv(const char* label, uint64_t shader_hash,
+void ValidateShaderSpirv(const char* stage, uint64_t shader_hash,
                          const std::vector<uint32_t>& spirv, bool maintenance8_enabled) {
 	if (!Config::ShaderValidationEnabled()) {
-		return true;
+		return;
 	}
 	spvtools::SpirvTools tools(SPV_ENV_VULKAN_1_3);
 	std::string          messages;
@@ -805,7 +783,7 @@ bool ValidateShaderSpirv(const char* label, uint64_t shader_hash,
 	spvtools::ValidatorOptions validator_options;
 	validator_options.SetAllowOffsetTextureOperand(maintenance8_enabled);
 	if (tools.Validate(spirv.data(), spirv.size(), validator_options)) {
-		return true;
+		return;
 	}
 	spvtools::SpirvTools disassembler(SPV_ENV_VULKAN_1_2);
 	std::string          text;
@@ -815,1077 +793,158 @@ bool ValidateShaderSpirv(const char* label, uint64_t shader_hash,
 	                             static_cast<uint32_t>(SPV_BINARY_TO_TEXT_OPTION_COMMENT) |
 	                             static_cast<uint32_t>(SPV_BINARY_TO_TEXT_OPTION_INDENT) |
 	                             static_cast<uint32_t>(SPV_BINARY_TO_TEXT_OPTION_COLOR));
-	LOGF_COLOR(Log::Color::BrightRed, "%s SPIR-V validation failed hash=0x%016" PRIx64 ":\n%s",
-	           label, shader_hash, messages.c_str());
 	LOGF("%s\n", text.c_str());
-	return false;
+	EXIT("ShaderRecompiler %s SPIR-V validation failed hash=0x%016" PRIx64 ":\n%s", stage,
+	     shader_hash, messages.c_str());
 }
+
+template <typename InputInfo>
+ShaderRecompiler::CompileOptions
+MakeCompileOptions(ShaderType stage, const ShaderParams& params, InputInfo& input_info) {
+	const auto user_data = std::span(params.user_data).first(params.user_data_count);
+	ShaderStageInputInfo stage_input {};
+	if constexpr (std::is_same_v<InputInfo, ShaderVertexInputInfo>) {
+		stage_input.vertex = &input_info;
+	} else if constexpr (std::is_same_v<InputInfo, ShaderPixelInputInfo>) {
+		stage_input.pixel = &input_info;
+	} else {
+		stage_input.compute = &input_info;
+	}
+	ShaderRecompiler::CompileOptions options;
+	options.stage       = stage;
+	options.shader_hash = params.hash;
+	options.user_data   = user_data;
+	options.back_code   = params.back_code;
+	options.dump_ir     = Config::GetShaderLogDirection() != Config::LogDirection::Silent ||
+	                      ForceDumpShader(params.hash);
+	options.early_dump  = Config::GetShaderLogDirection() != Config::LogDirection::Silent;
+	const char* scalar = std::getenv("KYTY_GPU_SCALAR_DATA");
+	options.gpu_scalar_data = scalar != nullptr && scalar[0] == '1' && scalar[1] == 0;
+	options.emit_debug_info = Config::GraphicsDebugDumpEnabled();
+	options.input_info  = stage_input;
+
+	if constexpr (std::is_same_v<InputInfo, ShaderVertexInputInfo>) {
+		options.user_data_base = 8;
+		options.wave_size      = input_info.wave_size;
+		if (stage == ShaderType::Mesh || stage == ShaderType::TessellationControl) {
+			options.user_data_base = 0;
+			options.wave_size = stage == ShaderType::Mesh ? input_info.mesh.wave_size : input_info.wave_size;
+		}
+	} else {
+		options.wave_size = input_info.wave_size;
+	}
+	return options;
+}
+
+
+template <typename InputInfo>
+ShaderType ProgramStage(const InputInfo& input_info) {
+	if constexpr (std::is_same_v<InputInfo, ShaderVertexInputInfo>) {
+		return input_info.logical_stage;
+	} else if constexpr (std::is_same_v<InputInfo, ShaderPixelInputInfo>) {
+		return ShaderType::Pixel;
+	} else {
+		static_assert(std::is_same_v<InputInfo, ShaderComputeInputInfo>);
+		return ShaderType::Compute;
+	}
+}
+
+constexpr std::size_t MaxStaticKeyWords = 32 + ShaderVertexInputInfo::RES_MAX * 6;
+
+uint32_t PackLegacyWindow(ShaderRecompiler::IR::PushData::Window window) {
+	return (window.begin & 0xffffu) | ((window.end & 0xffffu) << 16u);
+}
+
+ShaderRecompiler::IR::PushData::Window UnpackLegacyWindow(uint32_t packed) {
+	const uint32_t end = packed >> 16u;
+	return {.begin = packed & 0xffffu,
+	        .end   = end == 0 ? ShaderRecompiler::IR::PushData::DwordCount : end};
+}
+
+class PlanFlagGuard {
+public:
+	explicit PlanFlagGuard(std::atomic_flag& flag): m_flag(flag) {
+		while (m_flag.test_and_set(std::memory_order_acquire)) {
+			while (m_flag.test(std::memory_order_relaxed)) {
+				Common::SpinPause();
+			}
+		}
+	}
+	~PlanFlagGuard() { m_flag.clear(std::memory_order_release); }
+	PlanFlagGuard(const PlanFlagGuard&)            = delete;
+	PlanFlagGuard& operator=(const PlanFlagGuard&) = delete;
+
+private:
+	std::atomic_flag& m_flag;
+};
 
 } // namespace
 
-std::size_t PipelineCache::GraphicsPipelineKeyHash::operator()(const GraphicsPipelineKey& key) const {
-	std::size_t hash = 0;
-	PipelineKeyHash::Mix(hash, key.rendering.color_count);
-	for (uint32_t i = 0; i < key.rendering.color_count; i++) {
-		PipelineKeyHash::Mix(hash, static_cast<uint32_t>(key.rendering.color_formats[i]));
-	}
-	PipelineKeyHash::Mix(hash, static_cast<uint32_t>(key.rendering.depth_format));
-	PipelineKeyHash::Mix(hash, static_cast<uint32_t>(key.rendering.stencil_format));
-	for (const auto id: key.vertex_shader_ids) {
-		PipelineKeyHash::Mix(hash, id);
-	}
-	PipelineKeyHash::Mix(hash, key.ps_shader_id);
-	PipelineKeyHash::Mix(hash, key.vertex_input.binding_count);
-	for (uint32_t i = 0; i < key.vertex_input.binding_count; i++) {
-		PipelineKeyHash::Mix(hash, key.vertex_input.bindings[i].stride);
-		PipelineKeyHash::Mix(hash, key.vertex_input.bindings[i].instance);
-	}
-	PipelineKeyHash::Mix(hash, key.vertex_input.attribute_count);
-	for (uint32_t i = 0; i < key.vertex_input.attribute_count; i++) {
-		PipelineKeyHash::Mix(hash, key.vertex_input.attributes[i].offset);
-		PipelineKeyHash::Mix(hash, key.vertex_input.attributes[i].binding);
-	}
-	PipelineKeyHash::Mix(hash, XXH3_64bits(&key.static_params, sizeof(key.static_params)));
-	return hash;
+ShaderRecompiler::Spirv::Profile SpirvProfile(const GraphicContext& graphics) {
+	// AMD GPUs (vendor 0x1002) run NMin/NMax as v_min/v_max, which give the guest's NaN and
+	// signed-zero results; GLSL.std.450 alone does not order -0 below +0.
+	return {.maintenance8           = graphics.maintenance8_enabled,
+	        .native_float_min_max   = graphics.physical_device_properties.vendorID == 0x1002u,
+	        .device_clock_period_ps = graphics.device_clock_period_ps,
+	        .robust_buffer_access   = graphics.robust_buffer_access_enabled,
+	        .r8_srgb_views          = graphics.r8_srgb_views,
+	        .r8g8_srgb_views        = graphics.r8g8_srgb_views,
+	        .relaxed_float          = Config::RelaxedShaderFloatEnabled(),
+	        .ray_query              = graphics.ray_query_enabled};
 }
 
-struct PipelineCache::ProgramCache {
-	struct ProgramKey {
-		ShaderType            stage           = ShaderType::Unknown;
-		uint64_t              hash            = 0;
-		uint32_t              user_data_count = 0;
-		uint32_t              code_size       = 0;
-		std::vector<uint32_t> static_state;
+std::filesystem::path ShaderStorePath() {
+	if (KYTY_BUILD != KYTY_BUILD_RELEASE || !Config::ShaderCacheEnabled() ||
+	    Config::GraphicsDebugDumpEnabled()) {
+		return {};
+	}
+	const auto title_id = PipelineCacheTitleId();
+	if (title_id.empty()) {
+		return {};
+	}
+	return std::filesystem::path("_PipelineCache") / (title_id + ".shaders");
+}
 
-		bool operator==(const ProgramKey&) const = default;
-	};
+bool GraphicsPipelineKey::operator==(const GraphicsPipelineKey& other) const {
+	return std::memcmp(this, &other, sizeof(*this)) == 0;
+}
 
-	struct Permutation {
-		std::vector<uint32_t>                       function_code;
-		ShaderRecompiler::IR::ResourceSpecialization specialization;
-		ShaderRecompiler::IR::CompiledShaderInfo     program;
-		ShaderProgram                                handle;
-	};
+std::size_t PipelineCache::GraphicsPipelineKeyHash::operator()(const GraphicsPipelineKey& key) const {
+	return XXH3_64bits(&key, sizeof(key));
+}
 
-	struct SourceEntry {
-		SourceEntry(ShaderRecompiler::IR::ResourcePlan plan,
-		            std::unique_ptr<ShaderRecompiler::ShaderSource> call_source)
-		    : call_source(std::move(call_source)), resource_plan(std::move(plan)) {}
+std::span<const uint32_t> PipelineCache::Program::FunctionCode() const {
+	return call_source
+	    ? std::span<const uint32_t>(call_source->linked->code).subspan(call_source->code.size())
+	    : std::span<const uint32_t>{};
+}
 
-		std::span<const uint32_t> FunctionCode() const {
-			return call_source
-			    ? std::span<const uint32_t>(call_source->linked->code).subspan(call_source->code.size())
-			    : std::span<const uint32_t>{};
-		}
+bool PipelineCache::Program::RefreshCallSource(const ShaderRecompiler::IR::SrtRuntime& runtime) {
+	const auto revision = call_source->revision;
+	ShaderRecompiler::RefreshShaderSource(*call_source, runtime);
+	resource_plan.source_reads = call_source->reads;
+	return revision != call_source->revision;
+}
 
-		bool RefreshCallSource(const ShaderRecompiler::IR::SrtRuntime& runtime) {
-			const auto revision = call_source->revision;
-			ShaderRecompiler::RefreshShaderSource(*call_source, runtime);
-			resource_plan.source_reads = call_source->reads;
-			return revision != call_source->revision;
-		}
-
-		std::unique_ptr<ShaderRecompiler::ShaderSource> call_source;
-		ShaderRecompiler::IR::ResourcePlan           resource_plan;
-		ShaderRecompiler::IR::ResourceSnapshot       resources;
-		ShaderRecompiler::IR::ResourceSpecialization specialization;
-		std::deque<Permutation>                    permutations;
-		// Unsupported GPU-selected callable target: the dispatch is skipped (see Get()).
-		bool                                       skip_dispatch = false;
-		// The permutation the last resolution ahead took (resolve thread, under the program lock).
-		size_t                                     ahead_permutation = 0;
-		ResourceMemo                               resource_memo;
-		ShaderRecompiler::IR::ResourceSpecializationCache specialization_cache;
-		ShaderRecompiler::IR::ResourceDelta               delta; // KYTY_SRT_COMPILED: this program's previous outputs
-		size_t                                     last_permutation = std::numeric_limits<size_t>::max();
-		bool                                       native_plan_checked = false;
-		bool                                       native_plan_allowed = false;
-		// Experiments AheadUnlocked / ComputeUnlocked: a thread materializes this entry's plan
-		// without the program lock (the plan's scratch is the entry's own); set and cleared
-		// under the lock. The resolve thread skips a busy entry, the execution thread waits.
-		std::atomic<bool>                          busy {false};
-		uint64_t                                   refresh_ns = 0;
-		uint64_t                                   refresh_calls = 0;
-		uint64_t                                   refresh_hits = 0;
-		// Held while a thread walks resource_plan: the plan keeps mutable walk state, so two
-		// threads must not walk it at once. Taken under the program lock (KYTY_PROGRAM_LOCK_SPLIT:
-		// the resolve thread then walks without the program lock).
-		struct PlanBusy {
-			std::atomic_flag flag;
-			PlanBusy() = default;
-			PlanBusy(PlanBusy&&) noexcept {}
-			PlanBusy& operator=(PlanBusy&&) noexcept { return *this; }
-		} plan_busy;
-	};
-
-	static void LockPlan(SourceEntry& source) {
-		while (source.plan_busy.flag.test_and_set(std::memory_order_acquire)) {
-			while (source.plan_busy.flag.test(std::memory_order_relaxed)) {
-				Common::SpinPause();
-			}
+template <bool HasCalls>
+ShaderModule* PipelineCache::Program::FindModule(const ShaderRecompiler::IR::SrtRuntime& runtime,
+                                                 ShaderRecompiler::IR::PushData::Window  push_data) {
+	EXIT_IF(!ShaderRecompiler::IR::MaterializeResources(resource_plan, runtime, resources,
+	                                                    specialization));
+	const auto function_code = HasCalls ? FunctionCode() : std::span<const uint32_t> {};
+	for (auto& candidate: modules) {
+		const auto& layout = candidate.info.bindings;
+		if (layout.push_data_start_dword ==
+		        push_data.StartFor(layout.ShaderDataDwords(), candidate.info.stage) &&
+		    candidate.specialization == specialization &&
+		    (!HasCalls || std::ranges::equal(candidate.function_code, function_code))) {
+			return &candidate;
 		}
 	}
-	static bool TryLockPlan(SourceEntry& source) {
-		return !source.plan_busy.flag.test_and_set(std::memory_order_acquire);
-	}
-	static void UnlockPlan(SourceEntry& source) {
-		source.plan_busy.flag.clear(std::memory_order_release);
-	}
-	struct PlanGuard {
-		explicit PlanGuard(SourceEntry& source): source(source) { LockPlan(source); }
-		~PlanGuard() { UnlockPlan(source); }
-		PlanGuard(const PlanGuard&)            = delete;
-		PlanGuard& operator=(const PlanGuard&) = delete;
-		SourceEntry& source;
-	};
+	return nullptr;
+}
 
-	struct ProgramKeyHash {
-		std::size_t operator()(const ProgramKey& key) const {
-			std::size_t hash = static_cast<std::size_t>(key.stage);
-			PipelineKeyHash::Mix(hash, static_cast<std::size_t>(key.hash));
-			if constexpr (sizeof(std::size_t) < sizeof(uint64_t)) {
-				PipelineKeyHash::Mix(hash, static_cast<std::size_t>(key.hash >> 32u));
-			}
-			PipelineKeyHash::Mix(hash, key.user_data_count);
-			PipelineKeyHash::Mix(hash, key.code_size);
-			PipelineKeyHash::Mix(hash, key.static_state.size());
-			// Bucket same-shape static variants by source. ProgramKey equality performs the one
-			// exact state comparison needed on a stable hit without hashing the full state first.
-			return hash;
-		}
-	};
-
-	static constexpr std::size_t MaxStaticKeyWords = 32 + ShaderVertexInputInfo::RES_MAX * 6;
-
-	Permutation CompilePermutation(const char*                                  stage_name,
-	                               const ShaderRecompiler::CompileOptions&      options,
-	                               ShaderRecompiler::TranslateResult            translated,
-	                               ShaderRecompiler::IR::ResourceSpecialization specialization,
-	                               uint32_t push_data_start_dword,
-	                               std::span<const uint32_t> function_code) {
-		// KYTY_PERF_STATS: shader permutation compile time (SPIR-V generation and module creation).
-		FrameBreakdown::Timer compile_timer(FrameBreakdown::g_counters.compile_ns);
-		FrameBreakdown::Add(FrameBreakdown::g_counters.compile_count);
-		Common::DebugCounters::ScopedTimer timer(Common::DebugCounters::Counter::ShadersCompiled,
-		                                         Common::DebugCounters::Counter::ShaderCompileNs,
-		                                         Common::DebugCounters::Peak::ShaderCompileNs);
-
-		auto result = ShaderRecompiler::CompileProgram(std::move(translated), options,
-		                                               specialization, push_data_start_dword);
-		// KYTY_DBG_SPIRV_OVERRIDE=<hex hash>=<file.spv>: compile that SPIR-V for the shader instead
-		// (a hand-edited or spirv-opt'ed dump of it, to try code-gen changes with isa-bench.ps1).
-		if (const char* override_spec = std::getenv("KYTY_DBG_SPIRV_OVERRIDE"); override_spec != nullptr) {
-			char*      end  = nullptr;
-			const auto hash = std::strtoull(override_spec, &end, 16);
-			if (end != override_spec && *end == '=' && hash == options.shader_hash) {
-				std::ifstream file(end + 1, std::ios::binary | std::ios::ate);
-				const auto    bytes = file ? static_cast<size_t>(file.tellg()) : size_t {0};
-				file.seekg(0);
-				std::vector<uint32_t> words(bytes / 4u, 0u);
-				file.read(reinterpret_cast<char*>(words.data()), static_cast<std::streamsize>(words.size() * 4u));
-				if (!words.empty()) {
-					std::printf("NHL27SPIRVOVERRIDE hash=%016llx words=%zu\n",
-					            static_cast<unsigned long long>(hash), words.size());
-					result.spirv = std::move(words);
-				}
-			}
-		}
-		if (ShaderRecompiler::Spirv::HalfVectorEnabled()) {
-			// KYTY_HALF_VECTOR=1: 16-bit lane reads/writes as f16vec2 operations (experiment).
-			ShaderRecompiler::Spirv::HalfLaneStats half_stats;
-			const auto rewrites = ShaderRecompiler::Spirv::RewriteHalfLanes(result.spirv, &half_stats);
-			static std::atomic<uint32_t> half_shaders {0};
-			if (rewrites != 0 && half_shaders.fetch_add(1, std::memory_order_relaxed) < 256u) {
-				std::printf("NHL27HALF: %s 0x%016" PRIx64 " reads=%u shuffles=%u writes=%u\n",
-				            stage_name, options.shader_hash, half_stats.reads, half_stats.shuffles,
-				            half_stats.writes);
-			}
-		}
-		if (ShaderRecompiler::Spirv::LaneRegionsEnabled() && std::strcmp(stage_name, "ps") != 0) {
-			// KYTY_LANE_REGIONS=1: exec-guarded runs of work as real if-blocks merged with OpPhi.
-			// Not for pixel shaders: the Oct 17 A/B made draw f2e5 ~2x slower with them.
-			ShaderRecompiler::Spirv::LaneRegionStats region_stats;
-			const auto regions = ShaderRecompiler::Spirv::RewriteLaneRegions(result.spirv, &region_stats);
-			static std::atomic<uint32_t> region_shaders {0};
-			if (regions != 0 && region_shaders.fetch_add(1, std::memory_order_relaxed) < 256u) {
-				std::printf("NHL27REGION: %s 0x%016" PRIx64 " regions=%u moved=%u phis=%u\n", stage_name,
-				            options.shader_hash, region_stats.regions, region_stats.moved, region_stats.phis);
-			}
-		}
-		if (ShaderRecompiler::Spirv::LaneDemandEnabled()) {
-			// KYTY_LANE_DEMAND=1: drop select(exec, new, old) whose old lanes are never observed.
-			ShaderRecompiler::Spirv::LaneDemandStats lane_stats;
-			const auto removed = ShaderRecompiler::Spirv::RewriteLaneDemand(result.spirv, &lane_stats);
-			static std::atomic<uint32_t> lane_shaders {0};
-			if (removed != 0 && lane_shaders.fetch_add(1, std::memory_order_relaxed) < 256u) {
-				std::printf("NHL27LANE: %s 0x%016" PRIx64 " selects=%u removed=%u\n", stage_name,
-				            options.shader_hash, lane_stats.selects, lane_stats.removed);
-			}
-		}
-		if (!ValidateShaderSpirv(options.dump_label, options.shader_hash, result.spirv,
-		                         options.profile->maintenance8)) {
-			DumpShaderSpirv(stage_name, options.shader_hash, result.spirv);
-			EXIT("%s failed hash=0x%016" PRIx64 ": SPIR-V validation failed\n", options.dump_label,
-			     options.shader_hash);
-		}
-		DumpShaderSpirv(stage_name, options.shader_hash, result.spirv);
-		// KYTY_DBG_DUMP_SHADERS: the guest disassembly and the IR next to the SPIR-V.
-		if (ForceDumpShader(options.shader_hash) && !result.decoded_dump.empty()) {
-			static std::atomic_int text_id = 0;
-			const auto path = Config::GetShaderLogFolder() /
-			                  fmt::format("{:04d}_ir_{}_{:016x}.txt", text_id++, stage_name, options.shader_hash);
-			Common::File::CreateDirectories(path.parent_path());
-			Common::File file(path);
-			if (!file.IsInvalid()) {
-				file.Write(result.decoded_dump.data(), result.decoded_dump.size());
-				file.Write(result.ir_dump.data(), result.ir_dump.size());
-			}
-		}
-
-		const auto module = CompileSPV(result.spirv, graphics.device);
-		EXIT_IF(module == nullptr);
-		if (options.dump_ir) {
-			LOGF("%s SPIR-V words=%" PRIu64 " wave_size=%u\n", options.dump_label,
-			     static_cast<uint64_t>(result.spirv.size()), options.wave_size);
-		}
-		return {
-		    .function_code  = {function_code.begin(), function_code.end()},
-		    .specialization = std::move(specialization),
-		    .program        = std::move(result.program).TakeCompiledInfo(),
-		    .handle         = {.id = next_shader_id.fetch_add(1) + 1, .module = module},
-		};
-	}
-
-	template <typename InputInfo>
-	static std::pair<ShaderRecompiler::CompileOptions, const char*>
-	MakeCompileOptions(ShaderType stage, const ShaderParams& params, InputInfo& input_info) {
-		const auto           user_data = std::span(params.user_data).first(params.user_data_count);
-		ShaderStageInputInfo stage_input {};
-		if constexpr (std::is_same_v<InputInfo, ShaderVertexInputInfo>) {
-			stage_input.vertex = &input_info;
-		} else if constexpr (std::is_same_v<InputInfo, ShaderPixelInputInfo>) {
-			stage_input.pixel = &input_info;
-		} else {
-			stage_input.compute = &input_info;
-		}
-		const char* label      = nullptr;
-		const char* stage_name = nullptr;
-		switch (stage) {
-			case ShaderType::Vertex:
-				label      = "ShaderRecompiler VS";
-				stage_name = "vs";
-				break;
-			case ShaderType::Mesh:
-				label      = "ShaderRecompiler MS";
-				stage_name = "ms";
-				break;
-			case ShaderType::Local:
-				label      = "ShaderRecompiler LS";
-				stage_name = "ls";
-				break;
-			case ShaderType::TessellationControl:
-				label      = "ShaderRecompiler HS";
-				stage_name = "hs";
-				break;
-			case ShaderType::TessellationEvaluation:
-				label      = "ShaderRecompiler DS";
-				stage_name = "ds";
-				break;
-			case ShaderType::Pixel:
-				label      = "ShaderRecompiler PS";
-				stage_name = "ps";
-				break;
-			case ShaderType::Compute:
-				label      = "ShaderRecompiler CS";
-				stage_name = "cs";
-				break;
-			default: EXIT("invalid pipeline shader stage\n");
-		}
-		ShaderRecompiler::CompileOptions options;
-		options.stage       = stage;
-		options.shader_hash = params.hash;
-		options.user_data   = user_data;
-		options.back_code   = params.back_code;
-		options.dump_ir     = Config::GetShaderLogDirection() != Config::LogDirection::Silent ||
-		                      ForceDumpShader(params.hash);
-		options.early_dump  = Config::GetShaderLogDirection() != Config::LogDirection::Silent;
-		const char* scalar = std::getenv("KYTY_GPU_SCALAR_DATA");
-		options.gpu_scalar_data = scalar != nullptr && scalar[0] == '1' && scalar[1] == 0;
-		options.dump_label  = label;
-		options.input_info  = stage_input;
-
-		if constexpr (std::is_same_v<InputInfo, ShaderVertexInputInfo>) {
-			options.user_data_base = 8;
-			options.wave_size      = input_info.wave_size;
-			if (stage == ShaderType::Mesh || stage == ShaderType::TessellationControl) {
-				options.user_data_base = 0;
-				options.wave_size = stage == ShaderType::Mesh ? input_info.mesh.wave_size : 64u;
-			}
-		} else {
-			options.wave_size = input_info.wave_size;
-		}
-		return {options, stage_name};
-	}
-
-	// Resolves a stage ahead of execution: only programs and permutations that exist, into the
-	// storage of the resolution, reading guest memory through its log.
-	template <typename InputInfo>
-	ShaderProgram GetAhead(const ShaderParams& params, InputInfo& input_info,
-	                       uint32_t& push_data_cursor, ProgramResolution& ahead) {
-		ShaderType stage;
-		constexpr bool compute = std::is_same_v<InputInfo, ShaderComputeInputInfo>;
-		if constexpr (std::is_same_v<InputInfo, ShaderVertexInputInfo>) {
-			stage = input_info.logical_stage;
-		} else if constexpr (compute) {
-			stage = ShaderType::Compute;
-		} else {
-			static_assert(std::is_same_v<InputInfo, ShaderPixelInputInfo>);
-			stage = ShaderType::Pixel;
-		}
-		lookup_key.stage           = stage;
-		lookup_key.hash            = params.hash;
-		lookup_key.user_data_count = params.user_data_count;
-		lookup_key.code_size       = static_cast<uint32_t>(params.code.size());
-		BuildStageStaticKey(input_info, lookup_key.static_state);
-		const auto entry = programs.find(lookup_key);
-		// Compute programs are compiled by the execution thread itself.
-		if constexpr (!compute) {
-			if (entry == programs.end() && ahead.stages != ProgramResolution::MaxStages) {
-				QueueCompile(stage, params, input_info, push_data_cursor, nullptr);
-			}
-		}
-		// Experiment DrawResolver: the other draw resolver materializes this program; wait for it
-		// without the lock (a busy entry would leave the draw to the execution thread).
-		if constexpr (!compute) {
-			if (program_lock != nullptr && entry != programs.end() &&
-			    entry->second.busy.load(std::memory_order_acquire) &&
-			    Common::Experiments::Enabled(Common::Experiments::DrawResolver)) {
-				const auto& waited = entry->second;
-				UnlockPrograms();
-				while (waited.busy.load(std::memory_order_acquire)) {
-					Common::SpinPause();
-				}
-				LockPrograms();
-				return GetAhead(params, input_info, push_data_cursor, ahead);
-			}
-		}
-		// SWAPPC programs link the functions they call from guest memory: the execution thread
-		// resolves them.
-		if (entry == programs.end() || ahead.stages == ProgramResolution::MaxStages ||
-		    entry->second.call_source || entry->second.busy.load(std::memory_order_acquire)) {
-			ahead.reads.Fail();
-			return {};
-		}
-		const auto                             stage_index    = ahead.stages++;
-		auto&                                  resources      = ahead.resources[stage_index];
-		auto&                                  specialization = ahead.specializations[stage_index];
-		ShaderRecompiler::IR::SrtRuntime runtime {
-		    .user_data                  = std::span(params.user_data).first(params.user_data_count),
-		    .shader_base                = params.Base(),
-		    .read_memory                = ReadAheadPlain,
-		    .userdata                   = &ahead.reads,
-		    .read_specialization_memory = ReadAheadStrict,
-		};
-		if constexpr (compute) {
-			runtime.workgroup_counts = input_info.workgroup_counts;
-		}
-		// Contiguous resource-table words are read with one call, as the execution thread reads them
-		// (the resolve thread read each dword with its own call chain, 25% of the thread; and each
-		// switch between the two rebuilt the plan's read runs).
-		runtime.batch_reads = env_batch_reads || Common::Experiments::Enabled(Common::Experiments::SrtBatchReads);
-		auto& source = entry->second;
-		bool  materialized = false;
-		// Experiment AheadUnlocked: the execution thread may take the lock meanwhile; it keeps
-		// off this entry until the materialization is done.
-		if (program_lock != nullptr && Common::Experiments::Enabled(Common::Experiments::AheadUnlocked)) {
-			source.busy.store(true, std::memory_order_release);
-			UnlockPrograms();
-			{
-				const PlanGuard plan_guard(source);
-				materialized = ShaderRecompiler::IR::MaterializeResources(source.resource_plan, runtime, resources,
-				                                                          specialization);
-			}
-			LockPrograms();
-			source.busy.store(false, std::memory_order_release);
-			// The other thread may have used the shared lookup key meanwhile.
-			lookup_key.stage           = stage;
-			lookup_key.hash            = params.hash;
-			lookup_key.user_data_count = params.user_data_count;
-			lookup_key.code_size       = static_cast<uint32_t>(params.code.size());
-			BuildStageStaticKey(input_info, lookup_key.static_state);
-		} else {
-			const PlanGuard plan_guard(source);
-			materialized =
-			    ShaderRecompiler::IR::MaterializeResources(source.resource_plan, runtime, resources, specialization);
-		}
-		if (!materialized) {
-			ahead.reads.Fail();
-			return {};
-		}
-		const auto matches = [&](const Permutation& candidate) {
-			const auto& layout = candidate.program.bindings;
-			return layout.push_data_start_dword ==
-			           ShaderRecompiler::IR::PushData::StartFor(push_data_cursor, layout.ShaderDataDwords()) &&
-			       candidate.specialization == specialization;
-		};
-		// Consecutive draws of a program mostly take the same permutation: try it first.
-		auto permutation = source.permutations.end();
-		if (source.ahead_permutation < source.permutations.size() &&
-		    matches(source.permutations[source.ahead_permutation])) {
-			permutation = source.permutations.begin() + static_cast<ptrdiff_t>(source.ahead_permutation);
-		} else {
-			permutation = std::ranges::find_if(source.permutations, matches);
-			if (permutation != source.permutations.end()) {
-				source.ahead_permutation = static_cast<size_t>(permutation - source.permutations.begin());
-			}
-		}
-		if (permutation == source.permutations.end()) {
-			if constexpr (!compute) {
-				QueueCompile(stage, params, input_info, push_data_cursor, &specialization);
-			}
-			ahead.reads.Fail();
-			return {};
-		}
-		input_info.stage = {.program = &permutation->program, .resources = &resources};
-		permutation->program.bindings.AdvancePushData(push_data_cursor);
-		return permutation->handle;
-	}
-
-	// KYTY_PROGRAM_LOCK_SPLIT: GetAhead that takes the program lock itself (called without it)
-	// and releases it while it walks the shader tables, so the execution thread does not spin
-	// on the lock while the resolve thread walks. The walk holds only the program's plan lock;
-	// when the execution thread walks the same plan at that moment, the stage is left to it.
-	template <typename InputInfo>
-	ShaderProgram GetAheadUnlocked(const ShaderParams& params, InputInfo& input_info,
-	                               uint32_t& push_data_cursor, ProgramResolution& ahead) {
-		ShaderType stage;
-		if constexpr (std::is_same_v<InputInfo, ShaderVertexInputInfo>) {
-			stage = input_info.logical_stage;
-		} else {
-			static_assert(std::is_same_v<InputInfo, ShaderPixelInputInfo>);
-			stage = ShaderType::Pixel;
-		}
-		// Resolve thread only: its own key, so the walk does not need lookup_key.
-		ahead_key.stage           = stage;
-		ahead_key.hash            = params.hash;
-		ahead_key.user_data_count = params.user_data_count;
-		ahead_key.code_size       = static_cast<uint32_t>(params.code.size());
-		BuildStageStaticKey(input_info, ahead_key.static_state);
-		struct ProgramsScope {
-			ProgramCache& cache;
-			bool          locked = false;
-			void Lock() { cache.LockPrograms(); locked = true; }
-			void Unlock() { cache.UnlockPrograms(); locked = false; }
-			~ProgramsScope() { if (locked) Unlock(); }
-		} programs_scope {*this};
-		programs_scope.Lock();
-		const auto entry = programs.find(ahead_key);
-		if (entry == programs.end() && ahead.stages != ProgramResolution::MaxStages) {
-			lookup_key = ahead_key;
-			QueueCompile(stage, params, input_info, push_data_cursor, nullptr);
-		}
-		// SWAPPC programs link the functions they call from guest memory: the execution thread
-		// resolves them.
-		if (entry == programs.end() || ahead.stages == ProgramResolution::MaxStages ||
-		    entry->second.call_source || entry->second.busy.load(std::memory_order_acquire) ||
-		    !TryLockPlan(entry->second)) {
-			ahead.reads.Fail();
-			return {};
-		}
-		// Map nodes keep their address; programs are never erased while the cache runs.
-		SourceEntry& source = entry->second;
-		programs_scope.Unlock();
-		const auto                             stage_index    = ahead.stages++;
-		auto&                                  resources      = ahead.resources[stage_index];
-		auto&                                  specialization = ahead.specializations[stage_index];
-		ShaderRecompiler::IR::SrtRuntime runtime {
-		    .user_data                  = std::span(params.user_data).first(params.user_data_count),
-		    .shader_base                = params.Base(),
-		    .read_memory                = ReadAheadPlain,
-		    .userdata                   = &ahead.reads,
-		    .read_specialization_memory = ReadAheadStrict,
-		};
-		runtime.batch_reads = env_batch_reads || Common::Experiments::Enabled(Common::Experiments::SrtBatchReads);
-		bool materialized = false;
-		{
-			struct PlanRelease {
-				SourceEntry& source;
-				~PlanRelease() { UnlockPlan(source); }
-			} plan_release {source};
-			materialized = ShaderRecompiler::IR::MaterializeResources(
-			    source.resource_plan, runtime, resources, specialization);
-		}
-		if (!materialized) {
-			ahead.reads.Fail();
-			return {};
-		}
-		programs_scope.Lock();
-		const auto permutation =
-		    std::ranges::find_if(source.permutations, [&](const Permutation& candidate) {
-			    const auto& layout = candidate.program.bindings;
-			    return layout.push_data_start_dword ==
-			               ShaderRecompiler::IR::PushData::StartFor(push_data_cursor,
-			                                                        layout.ShaderDataDwords()) &&
-			           candidate.specialization == specialization;
-		    });
-		if (permutation == source.permutations.end()) {
-			lookup_key = ahead_key;
-			QueueCompile(stage, params, input_info, push_data_cursor, &specialization);
-			ahead.reads.Fail();
-			return {};
-		}
-		input_info.stage = {.program = &permutation->program, .resources = &resources};
-		permutation->program.bindings.AdvancePushData(push_data_cursor);
-		return permutation->handle;
-	}
-
-	template <typename InputInfo>
-	ShaderProgram Get(const ShaderParams& params, InputInfo& input_info,
-	                  uint32_t& push_data_cursor) {
-		ShaderType stage;
-		if constexpr (std::is_same_v<InputInfo, ShaderVertexInputInfo>) {
-			stage = input_info.logical_stage;
-		} else if constexpr (std::is_same_v<InputInfo, ShaderPixelInputInfo>) {
-			stage = ShaderType::Pixel;
-		} else {
-			static_assert(std::is_same_v<InputInfo, ShaderComputeInputInfo>);
-			stage = ShaderType::Compute;
-		}
-
-		// NHL debugging: shaders whose CFG build failed under KYTY_DBG_SKIP_BAD_SHADERS=1.
-		if (!failed_shaders.empty()) {
-			if (const auto failed = failed_shaders.find(params.hash); failed != failed_shaders.end()) {
-				if (failed->second++ < 4u) {
-					std::printf("NHL26DBG: skipping use of shader 0x%016" PRIx64
-					            " (CFG build failed)\n", params.hash);
-					std::fflush(stdout);
-				}
-				return {};
-			}
-		}
-
-		ApplyExperiments();
-		BufferCache::NoteReadbackShader(params.hash);
-		const auto user_data = std::span(params.user_data).first(params.user_data_count);
-		lookup_key.stage           = stage;
-		lookup_key.hash            = params.hash;
-		// Diagnostics (KYTY_SPECULATE_DIRTY_READS stats): which shader the following guest reads serve.
-		Libs::LibKernel::Memory::SetReadContext(params.hash);
-		lookup_key.user_data_count = params.user_data_count;
-		lookup_key.code_size       = static_cast<uint32_t>(params.code.size());
-		BuildStageStaticKey(input_info, lookup_key.static_state);
-		static const bool reuse_enabled = [] {
-			const char* value = std::getenv("KYTY_PROGRAM_RESOURCE_CACHE");
-			return value != nullptr && value[0] == '1' && value[1] == 0;
-		}();
-		++lookups;
-		auto& last = last_sources[static_cast<size_t>(stage)];
-		SourceEntry* entry = nullptr;
-		if (reuse_enabled && last.key != nullptr && *last.key == lookup_key) {
-			entry = last.source;
-			++source_hits;
-		} else if (auto found = programs.find(lookup_key); found != programs.end()) {
-			entry = &found->second;
-			last = {&found->first, entry};
-		}
-		// Experiments AheadUnlocked / ComputeUnlocked: another thread materializes this entry
-		// without the lock; wait without it, then look up again.
-		if (entry != nullptr && entry->busy.load(std::memory_order_acquire)) {
-			UnlockPrograms();
-			while (entry->busy.load(std::memory_order_acquire)) {
-				Common::SpinPause();
-			}
-			LockPrograms();
-			return Get(params, input_info, push_data_cursor);
-		}
-		const auto runtime_flags = Common::RuntimeFlags::Current();
-		ShaderRecompiler::IR::SrtRuntime             runtime {
-		    .user_data                  = user_data,
-		    .shader_base                = params.Base(),
-		    .read_memory = runtime_flags.shader_clean_reads
-		                       ? ReadShaderOrdinaryBacking : nullptr,
-		    .read_specialization_memory = ReadShaderGuestMemory,
-		    .try_read_memory_span = runtime_flags.srt_scalar_batch
-		                                ? (runtime_flags.shader_clean_reads
-		                                       ? PeekShaderCleanSpan : ReadShaderNativeSpan) : nullptr,
-		    .try_read_specialization_span = runtime_flags.srt_scalar_batch
-		                                        ? PeekShaderCleanSpan : nullptr,
-		    .image_heap                 = image_heap,
-
-		};
-		if constexpr (std::is_same_v<InputInfo, ShaderComputeInputInfo>) {
-			runtime.workgroup_counts = input_info.workgroup_counts;
-			runtime.indirect_args_address = input_info.indirect_args_address;
-		}
-		if (replaying != nullptr) {
-            runtime.read_memory = ReplayRawWords;
-            runtime.read_specialization_memory = ReplayCleanWords;
-            runtime.userdata = const_cast<PipelineRecord::Program*>(replaying);
-            // Frozen PipelineRecords replay through their domain readers. Never
-            // retain a live-memory capability after replacing its userdata.
-            runtime.try_read_memory_span = nullptr;
-            runtime.try_read_specialization_span = nullptr;
-        }
-        const bool memo_enabled = reuse_enabled && replaying == nullptr && !runtime_flags.resource_memo_bypass;
-		runtime.batch_reads = batch_reads;
-        const auto refresh = [&](SourceEntry& source, bool& reused) {
-            const PlanGuard plan_guard(source);
-            const auto begin = resource_timing ? std::chrono::steady_clock::now()
-                                               : std::chrono::steady_clock::time_point {};
-            auto observed_runtime = runtime;
-            observed_runtime.specialization_cache = runtime_flags.resource_spec_cache
-                ? &source.specialization_cache : nullptr;
-            // Frozen pipeline-record readers see single-dword requests only; never merge there.
-            observed_runtime.allow_compiled = replaying == nullptr;
-            observed_runtime.delta = runtime_flags.srt_compiled && replaying == nullptr ? &source.delta : nullptr;
-            bool ok = source.resource_memo.Refresh(source.resource_plan, observed_runtime,
-                source.resources, source.specialization, memo_enabled, reused);
-            if (!ok && replaying == nullptr) {
-                // Port diagnostic: name the shader, then retry on the pre-port reference walker
-                // without the memo, delta or specialization cache. A failed Refresh already
-                // dropped the memo's entries.
-                auto reference                 = runtime;
-                reference.allow_compiled       = false;
-                reference.delta                = nullptr;
-                reference.specialization_cache = nullptr;
-                ok = ShaderRecompiler::IR::MaterializeResources(source.resource_plan, reference,
-                    source.resources, source.specialization);
-                reused = false;
-                static std::atomic<uint32_t> logged {0};
-                if (logged.fetch_add(1, std::memory_order_relaxed) < 32u) {
-                    std::printf("NHL27GTAPORT: materialization failed shader=0x%016" PRIx64
-                                " stage=%u user_data=%u reference_walker=%s\n",
-                                params.hash, static_cast<unsigned>(stage), params.user_data_count,
-                                ok ? "ok" : "failed");
-                    std::fflush(stdout);
-                }
-            }
-            if (resource_timing) {
-                source.refresh_ns += std::chrono::duration_cast<std::chrono::nanoseconds>(
-                    std::chrono::steady_clock::now() - begin).count();
-                ++source.refresh_calls;
-                source.refresh_hits += reused;
-            }
-            if (!ok && replaying == nullptr) EXIT("Resource materialization failed\n");
-            return ok;
-        };
-        const auto native_plan_safe = [&](const ShaderRecompiler::IR::ResourcePlan& plan) {
-			if constexpr (std::is_same_v<InputInfo, ShaderVertexInputInfo>) {
-				if (input_info.native_draw.Enabled()) {
-					for (const auto& value: plan.value_storage) {
-						if (value.GetOpcode() != ShaderRecompiler::IR::ValueOpcode::GetUserData) continue;
-						const auto reg = ShaderRecompiler::IR::RegIndex(value.Arg(0).ScalarRegister());
-						if (std::ranges::find(input_info.native_draw.registers, reg) != input_info.native_draw.registers.end()) return false;
-					}
-				}
-			}
-			return true;
-		};
-		const auto check_native_plan = [&](SourceEntry& source) {
-			if (reuse_enabled && source.native_plan_checked) return source.native_plan_allowed;
-			const bool allowed = native_plan_safe(source.resource_plan);
-			if (reuse_enabled) {
-				// Native SGPR mappings belong to ProgramKey; the plan graph is immutable.
-				source.native_plan_checked = true;
-				source.native_plan_allowed = allowed;
-			}
-			return allowed;
-		};
-		// A permutation matches the push-data slot, the specialization and, for shaders with a
-		// SWAPPC call, the callee code it was linked against.
-		const auto permutation_matches = [&](const SourceEntry& source, const Permutation& candidate) {
-			const auto& layout = candidate.program.bindings;
-			return layout.push_data_start_dword ==
-			           ShaderRecompiler::IR::PushData::StartFor(push_data_cursor,
-			                                                    layout.ShaderDataDwords()) &&
-			       candidate.specialization == source.specialization &&
-			       (!source.call_source ||
-			        std::ranges::equal(candidate.function_code, source.FunctionCode()));
-		};
-		bool source_changed = false;
-		if (entry != nullptr && entry->call_source) {
-			// The callee lives in guest memory; a changed callee retranslates the program below.
-			source_changed = entry->RefreshCallSource(runtime);
-		}
-		if (entry != nullptr && !source_changed) {
-			// Unsupported callable target (remembered below): skip without materializing.
-			if (entry->skip_dispatch) return {};
-			if (!check_native_plan(*entry)) return {};
-			bool reused    = false;
-			bool refreshed = false;
-			// Experiment ComputeUnlocked: the resolve thread may look up graphics programs while
-			// the execution thread materializes a compute program (the entry is marked busy).
-			if (std::is_same_v<InputInfo, ShaderComputeInputInfo> && program_lock != nullptr &&
-			    replaying == nullptr && Common::Experiments::Enabled(Common::Experiments::ComputeUnlocked)) {
-				entry->busy.store(true, std::memory_order_release);
-				UnlockPrograms();
-				refreshed = refresh(*entry, reused);
-				LockPrograms();
-				entry->busy.store(false, std::memory_order_release);
-				lookup_key.stage           = stage;
-				lookup_key.hash            = params.hash;
-				lookup_key.user_data_count = params.user_data_count;
-				lookup_key.code_size       = static_cast<uint32_t>(params.code.size());
-				BuildStageStaticKey(input_info, lookup_key.static_state);
-			} else {
-				refreshed = refresh(*entry, reused);
-			}
-			if (!refreshed) return {};
-			resource_hits += reused;
-			materializations += !reused;
-			if (memo_enabled && !reused) ++resource_misses[static_cast<size_t>(entry->resource_memo.LastMiss())];
-			if (reuse_enabled && entry->last_permutation < entry->permutations.size()) {
-				const auto& candidate = entry->permutations[entry->last_permutation];
-				if (permutation_matches(*entry, candidate)) {
-					++permutation_hits;
-					input_info.stage = {.program = &candidate.program, .resources = &entry->resources};
-					candidate.program.bindings.AdvancePushData(push_data_cursor);
-					PrintStats(reuse_enabled);
-					return candidate.handle;
-				}
-			}
-			if (const auto permutation = std::ranges::find_if(
-			        entry->permutations,
-			        [&](const Permutation& candidate) { return permutation_matches(*entry, candidate); });
-			    permutation != entry->permutations.end()) {
-				entry->last_permutation = static_cast<size_t>(permutation - entry->permutations.begin());
-				input_info.stage = {.program   = &permutation->program,
-				                    .resources = &entry->resources};
-				permutation->program.bindings.AdvancePushData(push_data_cursor);
-				PrintStats(reuse_enabled);
-				return permutation->handle;
-			}
-		}
-
-		// A worker may be compiling this program: use it once it is there.
-		if (WaitForCompile()) {
-			return Get(params, input_info, push_data_cursor);
-		}
-		auto [options, stage_name] = MakeCompileOptions(stage, params, input_info);
-		// The profile selects the SPIR-V validator rules (maintenance8 allows offset textures).
-		options.profile = &profile;
-		DumpShaderOriginal(stage_name, options.shader_hash, params.code);
-		const auto push_data_start = push_data_cursor;
-		ShaderRecompiler::ShaderSource source;
-		if (entry == nullptr) source = ShaderRecompiler::PrepareShaderSource(params.code, options);
-		// Unsupported GPU-selected callable targets cannot translate: skip the dispatch and
-		// remember it, so later draws skip it without retranslating.
-		if (source.unsupported_call_pc != UINT32_MAX) {
-			PipelineCacheLog("!!! TEMPORARY COMPUTE DISPATCH SKIP !!! shader=0x{:016x} pc=0x{:08x} "
-			                 "reason=unsupported GPU-selected callable target; rendering is incomplete",
-			                 params.hash, source.unsupported_call_pc);
-			programs.try_emplace(lookup_key, ShaderRecompiler::IR::ResourcePlan{}, nullptr)
-			    .first->second.skip_dispatch = true;
-			return {};
-		}
-		auto* current = entry == nullptr ? &source : entry->call_source.get();
-
-		ShaderRecompiler::TranslateResult translated;
-		if (current != nullptr && !current->calls.empty()) {
-			if (entry == nullptr) ShaderRecompiler::RefreshShaderSource(*current, runtime);
-			translated = ShaderRecompiler::TranslateProgram(current->linked->decoded, options);
-			translated.program.source_reads = current->reads;
-		} else if (current != nullptr) {
-			translated = ShaderRecompiler::TranslateProgram(current->decoded, options);
-		} else {
-			translated = ShaderRecompiler::TranslateProgram(params.code, options);
-		}
-		if (translated.build_failed) {
-			// NHL debugging: KYTY_DBG_SKIP_BAD_SHADERS=1 turned the CFG failure into a skipped draw.
-			failed_shaders.emplace(params.hash, 0u);
-			return {};
-		}
-		if (entry == nullptr) {
-			auto retained = !source.calls.empty()
-			                    ? std::make_unique<ShaderRecompiler::ShaderSource>(std::move(source))
-			                    : nullptr;
-			const auto found = programs.try_emplace(lookup_key,
-			    ShaderRecompiler::IR::ExtractResourcePlan(translated.program), std::move(retained)).first;
-			entry = &found->second;
-			last = {&found->first, entry};
-			if (!check_native_plan(*entry)) return {};
-			bool reused = false;
-			if (!refresh(*entry, reused)) return {};
-			++materializations;
-		} else if (source_changed) {
-			// New callee: the plan's reads changed, so every plan-derived memo starts over.
-			entry->resource_plan        = ShaderRecompiler::IR::ExtractResourcePlan(translated.program);
-			entry->resource_memo        = ResourceMemo {};
-			entry->specialization_cache = {};
-			entry->delta                = {};
-			entry->native_plan_checked  = false;
-			entry->last_permutation     = std::numeric_limits<size_t>::max();
-			if (!check_native_plan(*entry)) return {};
-			bool reused = false;
-			if (!refresh(*entry, reused)) return {};
-			++materializations;
-			if (const auto permutation = std::ranges::find_if(
-			        entry->permutations,
-			        [&](const Permutation& candidate) { return permutation_matches(*entry, candidate); });
-			    permutation != entry->permutations.end()) {
-				entry->last_permutation = static_cast<size_t>(permutation - entry->permutations.begin());
-				input_info.stage = {.program = &permutation->program, .resources = &entry->resources};
-				permutation->program.bindings.AdvancePushData(push_data_cursor);
-				return permutation->handle;
-			}
-		}
-
-        PipelineRecord::Program recorded;
-        bool recording = record != nullptr && record->IsOpen() && replaying == nullptr &&
-                         PipelineRecord::IsRecordableStage(stage) &&
-                         !entry->call_source;
-        if (recording) {
-            recorded.stage = stage; recorded.hash = params.hash;
-            recorded.shader_base = params.Base(); recorded.push_data_cursor = push_data_cursor;
-            recorded.code.assign(params.code.begin(), params.code.end());
-            recorded.back_code.assign(params.back_code.begin(), params.back_code.end());
-            recorded.user_data.assign(user_data.begin(), user_data.end());
-            if constexpr (std::is_same_v<InputInfo, ShaderVertexInputInfo>) recorded.vertex = input_info;
-            else if constexpr (std::is_same_v<InputInfo, ShaderPixelInputInfo>) recorded.pixel = input_info;
-            else recorded.compute = input_info;
-            auto capture_runtime = runtime;
-            capture_runtime.userdata = &recorded;
-            capture_runtime.read_memory = runtime.read_memory == ReadShaderOrdinaryBacking
-                ? CaptureOrdinaryBackingWords : CaptureRawWords;
-            capture_runtime.read_specialization_memory = CaptureCleanWords;
-            capture_runtime.try_read_memory_span = runtime.try_read_memory_span != nullptr
-                ? (runtime.try_read_memory_span == ReadShaderNativeSpan
-                       ? CaptureShaderSpan<false, true> : CaptureShaderSpan<false>) : nullptr;
-            capture_runtime.try_read_specialization_span = runtime.try_read_specialization_span != nullptr
-                ? CaptureShaderSpan<true> : nullptr;
-            ShaderRecompiler::IR::ResourceSnapshot captured;
-            ShaderRecompiler::IR::ResourceSpecialization captured_specialization;
-            const PlanGuard plan_guard(*entry);
-            recording = ShaderRecompiler::IR::MaterializeResources(entry->resource_plan, capture_runtime,
-                                                                  captured, captured_specialization) &&
-                        captured_specialization == entry->specialization;
-        }
-        entry->permutations.push_back(CompilePermutation(
-		    stage_name, options, std::move(translated), entry->specialization, push_data_cursor,
-		    entry->FunctionCode()));
-		entry->last_permutation = entry->permutations.size() - 1;
-		const auto& permutation = entry->permutations.back();
-        if (recording) ordinals[permutation.handle.id] = record->AppendProgram(recorded);
-		Store(lookup_key, params, input_info, push_data_start, permutation.specialization);
-		input_info.stage = {.program = &permutation.program, .resources = &entry->resources};
-		permutation.program.bindings.AdvancePushData(push_data_cursor);
-
-		std::array<size_t, static_cast<size_t>(ShaderType::TessellationEvaluation) + 1> counts {};
-		for (const auto& [key, source]: programs) {
-			counts[static_cast<size_t>(key.stage)] += source.permutations.size();
-		}
-		// Guest geometry shaders are compiled through the host mesh stage.
-		std::printf("Shaders: VS %zu | PS %zu | CS %zu | GS %zu | LS %zu | HS %zu | TES %zu\n",
-		            counts[static_cast<size_t>(ShaderType::Vertex)],
-		            counts[static_cast<size_t>(ShaderType::Pixel)],
-		            counts[static_cast<size_t>(ShaderType::Compute)],
-		            counts[static_cast<size_t>(ShaderType::Mesh)],
-		            counts[static_cast<size_t>(ShaderType::Local)],
-		            counts[static_cast<size_t>(ShaderType::TessellationControl)],
-		            counts[static_cast<size_t>(ShaderType::TessellationEvaluation)]);
-		return permutation.handle;
-	}
-	void PrintStats(bool enabled) {
-		static const bool stats = [] {
-			const char* value = std::getenv("KYTY_PERF_STATS");
-			return value != nullptr && value[0] == '1';
-		}();
-		if ((!stats && !resource_timing) || (lookups & 16383u) != 0) return;
-		const auto now = std::chrono::steady_clock::now();
-		if (now - last_stats < std::chrono::seconds(5)) return;
-		if (stats) std::printf("NHL27PROGRAM: cache=%d lookups=%llu source_hits=%llu resource_hits=%llu materialize=%llu perm_hits=%llu\n",
-		    enabled, static_cast<unsigned long long>(lookups), static_cast<unsigned long long>(source_hits),
-		    static_cast<unsigned long long>(resource_hits), static_cast<unsigned long long>(materializations),
-		    static_cast<unsigned long long>(permutation_hits));
-		if (stats) {
-			const auto spec = ShaderRecompiler::IR::GetResourceSpecializationCacheStats();
-			std::printf("NHL27SPECCACHE: enabled=%d calls=%llu buffers=%llu/%llu images=%llu/%llu indirect_uncached=%llu\n",
-			    Common::RuntimeFlags::Current().resource_spec_cache,
-			    static_cast<unsigned long long>(spec.calls),
-			    static_cast<unsigned long long>(spec.buffer_hits), static_cast<unsigned long long>(spec.buffer_misses),
-			    static_cast<unsigned long long>(spec.image_hits), static_cast<unsigned long long>(spec.image_misses),
-			    static_cast<unsigned long long>(spec.indirect_uncached));
-		}
-		if (stats && enabled) {
-			std::printf("NHL27PROGRAMMISS: cold=%llu base=%llu regs=%llu groups=%llu read_failed=%llu memory_changed=%llu\n",
-			    static_cast<unsigned long long>(resource_misses[static_cast<size_t>(ResourceMemo::Miss::Cold)]),
-			    static_cast<unsigned long long>(resource_misses[static_cast<size_t>(ResourceMemo::Miss::ShaderBase)]),
-			    static_cast<unsigned long long>(resource_misses[static_cast<size_t>(ResourceMemo::Miss::Registers)]),
-			    static_cast<unsigned long long>(resource_misses[static_cast<size_t>(ResourceMemo::Miss::Workgroups)]),
-			    static_cast<unsigned long long>(resource_misses[static_cast<size_t>(ResourceMemo::Miss::ReadFailed)]),
-			    static_cast<unsigned long long>(resource_misses[static_cast<size_t>(ResourceMemo::Miss::MemoryChanged)]));
-			if (ResourceMissDiag::Enabled()) {
-				auto& d = ResourceMissDiag::Get();
-				const auto get = [](const std::atomic<uint64_t>& v) {
-					return static_cast<unsigned long long>(v.load(std::memory_order_relaxed));
-				};
-				std::printf("NHL27MISSDIAG: misses=%llu changed=1:%llu,2:%llu,3-4:%llu,5+:%llu same: images=%llu samplers=%llu "
-				            "buffers=%llu buffers_ignoring_base=%llu flat_srt=%llu spec=%llu fill=%llu "
-				            "all_but_buffer_base=%llu identical=%llu first_reg:",
-				    get(d.misses), get(d.changed[0]), get(d.changed[1]), get(d.changed[2]), get(d.changed[3]),
-				    get(d.same_images), get(d.same_samplers), get(d.same_buffers), get(d.same_buffers_masked),
-				    get(d.same_flat), get(d.same_spec), get(d.same_fill), get(d.all_but_buffer_base), get(d.identical));
-				for (size_t i = 0; i < d.first_index.size(); ++i) {
-					if (get(d.first_index[i]) != 0) std::printf(" %zu=%llu", i, get(d.first_index[i]));
-				}
-				std::printf("\n");
-			}
-			const auto reuse_trace = GetResourceReuseTraceStats();
-			if (reuse_trace.checked != 0 || reuse_trace.evictions != 0) {
-				std::printf("NHL27REUSETRACE: evictions=%llu checked=%llu register_recur=%llu distance16=%llu distance32=%llu distance64=%llu distance128=%llu\n",
-				    static_cast<unsigned long long>(reuse_trace.evictions), static_cast<unsigned long long>(reuse_trace.checked),
-				    static_cast<unsigned long long>(reuse_trace.matched), static_cast<unsigned long long>(reuse_trace.distance16),
-				    static_cast<unsigned long long>(reuse_trace.distance32), static_cast<unsigned long long>(reuse_trace.distance64),
-				    static_cast<unsigned long long>(reuse_trace.distance128));
-			}
-			const auto tape = ShaderRecompiler::IR::GetSrtTapeStats();
-			const auto filter = GetResourceHashFilterStats();
-			if (filter.eligible != 0) {
-				std::printf("NHL27RESOURCEFILTER: eligible=%llu rejected=%llu hash_match=%llu\n",
-				    static_cast<unsigned long long>(filter.eligible),
-				    static_cast<unsigned long long>(filter.rejected),
-				    static_cast<unsigned long long>(filter.matched));
-			}
-			std::printf("NHL27SRTTAPE: runs=%llu failed=%llu walker=%llu built=%llu unsupported=%llu ops=%llu cfg_roots=%llu cfg_fallback=%llu cfg_checked=%llu cfg_matched=%llu cfg_mismatch=%llu cfg_inconclusive=%llu trace_hits=%llu trace_misses=%llu trace_recorded=%llu\n",
-			    static_cast<unsigned long long>(tape.runs),
-			    static_cast<unsigned long long>(tape.failed),
-			    static_cast<unsigned long long>(tape.walker),
-			    static_cast<unsigned long long>(tape.built),
-			    static_cast<unsigned long long>(tape.unsupported),
-			    static_cast<unsigned long long>(tape.ops),
-			    static_cast<unsigned long long>(tape.cfg_runs),
-			    static_cast<unsigned long long>(tape.cfg_fallback),
-			    static_cast<unsigned long long>(tape.cfg_checked),
-			    static_cast<unsigned long long>(tape.cfg_matched),
-			    static_cast<unsigned long long>(tape.cfg_mismatch),
-			    static_cast<unsigned long long>(tape.cfg_inconclusive),
-			    static_cast<unsigned long long>(tape.cfg_trace_hits),
-			    static_cast<unsigned long long>(tape.cfg_trace_misses),
-			    static_cast<unsigned long long>(tape.cfg_trace_recorded));
-		}
-		if (resource_timing) {
-			std::vector<std::pair<const ProgramKey*, SourceEntry*>> measured;
-			uint64_t total_ns = 0;
-			for (auto& [key, source]: programs) {
-				total_ns += source.refresh_ns;
-				if (source.refresh_calls != 0) measured.emplace_back(&key, &source);
-			}
-			std::ranges::sort(measured, {}, [](const auto& item) {
-				return UINT64_MAX - item.second->refresh_ns;
-			});
-			std::printf("NHL27RESOURCE: window=%.2f s refresh=%.2f ms sources=%zu\n",
-			    std::chrono::duration<double>(now - last_stats).count(), total_ns / 1e6, measured.size());
-			for (size_t i = 0; i < std::min<size_t>(15, measured.size()); ++i) {
-				const auto& [key, source] = measured[i];
-				const auto& plan = source->resource_plan;
-				const auto batches = std::ranges::count_if(plan.srt_batch_counts, [](uint32_t count) { return count > 1; });
-				std::printf("NHL27RESOURCE: hash=%016llx stage=%u ms=%.2f n=%llu hits=%llu avg=%.2f us values=%zu srt=%zu sources=%zu flat=%zu batch_starts=%zu\n",
-				    static_cast<unsigned long long>(key->hash), static_cast<unsigned>(key->stage),
-				    source->refresh_ns / 1e6, static_cast<unsigned long long>(source->refresh_calls),
-				    static_cast<unsigned long long>(source->refresh_hits),
-				    source->refresh_ns / 1e3 / source->refresh_calls, plan.value_storage.size(),
-				    plan.srt_reads.size(), plan.descriptor_sources.size(), source->resources.flattened_srt.size(), static_cast<size_t>(batches));
-			}
-			for (const auto& item: measured) {
-				item.second->refresh_ns = item.second->refresh_calls = item.second->refresh_hits = 0;
-			}
-			// Diagnostic A/B control runs on the sole cache-owning GPU thread. Changing
-			// policy invalidates memo states and retains compiled shaders/pipelines.
-			if (!cache_control_file.empty()) {
-				unsigned capacity = 0;
-				std::ifstream control(cache_control_file);
-				if (control >> capacity && (capacity == 1 || capacity == 16)) {
-					if (capacity != cache_control_capacity) {
-						size_t changed = 0;
-						// The merged resource memo keeps one state per shader; capacity is informational.
-						cache_control_capacity = capacity;
-						std::printf("NHL27RESOURCE: cache_capacity=%u changed=%zu\n", capacity, changed);
-					}
-					unsigned batch = 0;
-					if (control >> batch && batch <= 1 && (batch != batch_reads || !batch_policy_reported)) {
-						batch_reads = batch != 0;
-						batch_policy_reported = true;
-						std::printf("NHL27RESOURCE: batch_reads=%u\n", batch);
-					}
-				}
-			}
-		}
-		last_stats = now;
-		std::fflush(stdout);
-	}
-
-	// Runtime experiment SrtBatchReads (KYTY_EXPERIMENT_FILE) switches scalar read batching inside
-	// one match; compiled shaders and pipelines are kept.
-	void ApplyExperiments() {
-		constexpr uint32_t Bits = Common::Experiments::SrtBatchReads;
-		const uint32_t mask = static_cast<uint32_t>(Common::Experiments::Mask() & Bits);
-		if (mask == applied_experiments) return;
-		applied_experiments = mask;
-		batch_reads = env_batch_reads || (mask & Common::Experiments::SrtBatchReads) != 0;
-		std::printf("NHL27RESOURCE: experiments batch_reads=%d\n", batch_reads ? 1 : 0);
-	}
-
-	ProgramCache(GraphicContext& graphics, ShaderRecompiler::IR::ImageHeapSource* image_heap)
-	    : graphics(graphics), image_heap(image_heap),
-	      // AMD GPUs (vendor 0x1002) run NMin/NMax as v_min/v_max, which give the guest's NaN and
-	      // signed-zero results; GLSL.std.450 alone does not order -0 below +0.
-	      profile {.maintenance8 = graphics.maintenance8_enabled,
-		           .native_float_min_max =
-		               graphics.physical_device_properties.vendorID == 0x1002u,
-		           .relaxed_float = Config::RelaxedShaderFloatEnabled()} {
-		lookup_key.static_state.reserve(MaxStaticKeyWords);
-		ahead_key.static_state.reserve(MaxStaticKeyWords);
-		const char* timing = std::getenv("KYTY_PERF_RESOURCE_TIMING");
-		resource_timing = timing != nullptr && timing[0] == '1';
-		// Default on: only an explicit KYTY_SRT_BATCH_READS=0 disables it. env_batch_reads (an
-		// explicit 1) keeps it on when a KYTY_EXPERIMENT_FILE mask turns the bit off.
-		const char* batch = std::getenv("KYTY_SRT_BATCH_READS");
-		batch_reads = Common::Experiments::Enabled(Common::Experiments::SrtBatchReads);
-		env_batch_reads = batch != nullptr && batch[0] == '1';
-		if (resource_timing) {
-			if (const char* path = std::getenv("KYTY_RESOURCE_CACHE_CONTROL_FILE")) cache_control_file = path;
-		}
-	}
-	~ProgramCache() {
-		StopWorkers();
-		for (const auto& [key, entry]: programs) {
-			(void)key;
-			for (const auto& permutation: entry.permutations) {
-				graphics.device.destroyShaderModule(permutation.handle.module, nullptr);
-			}
-		}
-	}
-
-	std::unordered_map<ProgramKey, SourceEntry, ProgramKeyHash> programs;
-	ProgramKey                                                  lookup_key;
-	ProgramKey                                                  ahead_key; // resolve thread (GetAheadUnlocked)
-	struct LastSource { const ProgramKey* key = nullptr; SourceEntry* source = nullptr; };
-	std::array<LastSource, static_cast<size_t>(ShaderType::TessellationEvaluation) + 1> last_sources {};
-	uint64_t lookups = 0, source_hits = 0, resource_hits = 0, materializations = 0, permutation_hits = 0;
-	bool resource_timing = false;
-	bool batch_reads = false;
-	bool env_batch_reads = false;
-	uint32_t applied_experiments = 0;
-	bool batch_policy_reported = false;
-	std::string cache_control_file;
-	unsigned cache_control_capacity = 0;
-	std::array<uint64_t, static_cast<size_t>(ResourceMemo::Miss::Count)> resource_misses {};
-	std::chrono::steady_clock::time_point last_stats = std::chrono::steady_clock::now();
-    PipelineRecord::RecordFile* record = nullptr;
-    const PipelineRecord::Program* replaying = nullptr;
-    std::unordered_map<uint64_t, uint32_t> ordinals;
-    uint32_t Ordinal(uint64_t id) const {
-        const auto found = ordinals.find(id);
-        return found == ordinals.end() ? PipelineRecord::NoProgram : found->second;
-    }
-	// NHL debugging: shader hash -> number of skip warnings printed.
-	std::unordered_map<uint64_t, uint32_t>                      failed_shaders;
-	std::atomic_uint64_t                                        next_shader_id {0};
-
-	// Graphics programs compiled on worker threads: the resolve thread queues the programs and
-	// permutations its draws miss, so the shaders of a new area compile in parallel instead of
-	// one after another on the execution thread. Workers only add programs; the execution
-	// thread still resolves every draw itself and compiles what they did not add.
+struct PipelineCache::BackgroundCompiler {
 	struct CompileJob {
 		ProgramKey                                                  key;
 		ShaderType                                                  stage = ShaderType::Vertex;
@@ -1893,54 +952,42 @@ struct PipelineCache::ProgramCache {
 		std::unique_ptr<ShaderVertexInputInfo>                      vertex;
 		std::unique_ptr<ShaderPixelInputInfo>                       pixel;
 		std::unique_ptr<ShaderComputeInputInfo>                     compute;
-		uint32_t                                                    push_data_cursor = 0;
+		ShaderRecompiler::IR::PushData::Window                      push_data;
 		std::optional<ShaderRecompiler::IR::ResourceSpecialization> specialization;
-		// A program of an earlier session: params.code points here, and it is not stored again.
 		std::vector<uint32_t>                                       code;
 		std::vector<uint32_t>                                       back_code;
 		bool                                                        stored = false;
 	};
 	static constexpr uint32_t CompileWorkers = 6;
 
-	std::atomic_flag* program_lock = nullptr;
-	// Under the program lock: programs a worker is compiling, with their number of jobs.
+	explicit BackgroundCompiler(PipelineCache& owner): owner(owner) {}
+	~BackgroundCompiler() { StopWorkers(); }
+
+	PipelineCache&                                           owner;
 	std::unordered_map<ProgramKey, uint32_t, ProgramKeyHash> in_flight;
-	std::mutex                                     job_mutex;
-	std::condition_variable                        job_available;
-	std::deque<std::unique_ptr<CompileJob>>        jobs;
-	bool                                           stopping = false;
-	std::vector<std::jthread>                      workers;
+	std::mutex                                               job_mutex;
+	std::condition_variable                                  job_available;
+	std::deque<std::unique_ptr<CompileJob>>                  jobs;
+	bool                                                     stopping = false;
+	std::vector<std::jthread>                                workers;
+	std::unique_ptr<ProgramStore>                            store;
+	std::unordered_map<ProgramKey, std::vector<ShaderRecompiler::IR::ResourceSpecialization>,
+	                   ProgramKeyHash>
+	    store_specializations;
 
-	void LockPrograms() {
-		if (!program_lock->test_and_set(std::memory_order_acquire)) {
-			return;
-		}
-		const bool stats = StageStats::Enabled();
-		const auto start = stats ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point {};
-		do {
-			while (program_lock->test(std::memory_order_relaxed)) {
-				Common::SpinPause();
-			}
-		} while (program_lock->test_and_set(std::memory_order_acquire));
-		if (stats && StageStats::ProgramLockCounter() != StageStats::CounterCount) {
-			StageStats::Add(StageStats::ProgramLockCounter(), start);
-		}
-	}
-	void UnlockPrograms() { program_lock->clear(std::memory_order_release); }
-
-	// Under the program lock (resolve thread).
+	// Under owner's program lock (resolve thread).
 	template <typename InputInfo>
-	void QueueCompile(ShaderType stage, const ShaderParams& params, const InputInfo& input_info,
-	                  uint32_t                                            push_data_cursor,
+	void QueueCompile(const ProgramKey& key, const ShaderParams& params, const InputInfo& input_info,
+	                  ShaderRecompiler::IR::PushData::Window              push_data,
 	                  const ShaderRecompiler::IR::ResourceSpecialization* specialization) {
-		if (in_flight.contains(lookup_key)) {
+		if (in_flight.contains(key)) {
 			return;
 		}
-		auto job              = std::make_unique<CompileJob>();
-		job->key              = lookup_key;
-		job->stage            = stage;
-		job->params           = params;
-		job->push_data_cursor = push_data_cursor;
+		auto job       = std::make_unique<CompileJob>();
+		job->key       = key;
+		job->stage     = key.stage;
+		job->params    = params;
+		job->push_data = push_data;
 		if (specialization != nullptr) {
 			job->specialization = *specialization;
 		}
@@ -1949,58 +996,50 @@ struct PipelineCache::ProgramCache {
 		} else {
 			job->pixel = std::make_unique<ShaderPixelInputInfo>(input_info);
 		}
-		in_flight[lookup_key]++;
+		in_flight[key]++;
 		{
-			// Ahead of the store and warm-up backlog: upcoming draws need these programs next.
 			std::lock_guard lock(job_mutex);
 			jobs.push_front(std::move(job));
 		}
 		job_available.notify_one();
 	}
 
-	// Execution thread, under the program lock: waits without the lock until no worker compiles
-	// the program of lookup_key. False when none did.
-	bool WaitForCompile() {
-		const auto count = in_flight.find(lookup_key);
+	// Execution thread, under owner's program lock.
+	bool WaitForCompile(const ProgramKey& key) {
+		const auto count = in_flight.find(key);
 		if (count == in_flight.end()) {
 			return false;
 		}
-		// Jobs for this program that no worker started yet are taken back: the caller compiles it
-		// now instead of waiting behind the queue (a boot queues ~2000 warm-up records).
 		{
 			std::lock_guard lock(job_mutex);
-			const auto taken = std::erase_if(jobs, [&](const auto& job) { return job->key == lookup_key; });
+			const auto taken = std::erase_if(jobs, [&](const auto& job) { return job->key == key; });
 			count->second -= static_cast<uint32_t>(taken);
 		}
 		if (count->second == 0) {
 			in_flight.erase(count);
 			return false;
 		}
-		const auto key = lookup_key;
+		const auto saved_key = key;
 		do {
-			UnlockPrograms();
-			// A worker that faults on a GPU-written page of the shader code waits for this
-			// thread to read the page back (a menu deadlock on NHL 27).
+			owner.UnlockPrograms();
 			GuestGpu::ServiceUrgentCommands();
 			std::this_thread::yield();
-			LockPrograms();
-		} while (in_flight.contains(key));
+			owner.LockPrograms();
+		} while (in_flight.contains(saved_key));
 		return true;
 	}
 
 	template <typename InputInfo>
 	void RunCompileJob(CompileJob& job, InputInfo& input_info) {
 		std::optional<ShaderRecompiler::IR::ResourceSpecialization> stored_specialization;
-		std::optional<Permutation>                        permutation;
-		std::optional<ShaderRecompiler::IR::ResourcePlan> plan;
+		std::optional<ShaderModule>                                 module;
+		std::optional<ShaderRecompiler::IR::ResourcePlan>           plan;
+		std::vector<uint32_t>                                       spirv;
 		try {
 			Common::SoftExitScope soft_exit(true);
-			auto [options, stage_name] = MakeCompileOptions(job.stage, job.params, input_info);
-			options.profile              = &profile;
-			// SWAPPC programs link the functions they call from guest memory: the execution
-			// thread compiles them.
-			auto source = ShaderRecompiler::PrepareShaderSource(job.params.code, options);
-			if (!source.calls.empty()) {
+			auto options = MakeCompileOptions(job.stage, job.params, input_info);
+			auto source  = ShaderRecompiler::PrepareShaderSource(job.params.code, options);
+			if (!source.calls.empty() || source.unsupported_call_pc != UINT32_MAX) {
 				throw Common::SoftExitError("SWAPPC program");
 			}
 			auto translated = ShaderRecompiler::TranslateProgram(source.decoded, options);
@@ -2027,47 +1066,50 @@ struct PipelineCache::ProgramCache {
 				}
 			}
 			if (specialization) {
-				permutation =
-				    CompilePermutation(stage_name, options, std::move(translated),
-				                       std::move(*specialization), job.push_data_cursor, {});
+				module = owner.BuildModule(job.key, options, std::move(translated), *specialization,
+				                           job.push_data, {}, spirv);
 			}
 		} catch (const Common::SoftExitError&) {
-			// The execution thread compiles the program itself and reports the error.
-			permutation.reset();
+			module.reset();
 		}
-		LockPrograms();
-		if (permutation) {
-			auto entry = programs.find(job.key);
-			if (entry == programs.end()) {
-				entry = programs.try_emplace(job.key, std::move(*plan), nullptr).first;
+		owner.LockPrograms();
+		if (module) {
+			auto entry = owner.m_program_cache.find(job.key);
+			if (entry == owner.m_program_cache.end()) {
+				entry                       = owner.m_program_cache.try_emplace(job.key).first;
+				entry->second.resource_plan = std::move(*plan);
 			}
-			auto&       permutations = entry->second.permutations;
-			const auto& layout       = permutation->program.bindings;
-			const bool  known = std::ranges::any_of(permutations, [&](const Permutation& other) {
-				return other.specialization == permutation->specialization &&
-				       other.program.bindings.push_data_start_dword == layout.push_data_start_dword;
+			auto&       modules = entry->second.modules;
+			const auto& layout  = module->info.bindings;
+			const bool  known   = std::ranges::any_of(modules, [&](const ShaderModule& other) {
+				return other.specialization == module->specialization &&
+				       other.info.bindings.push_data_start_dword == layout.push_data_start_dword;
 			});
 			if (known) {
-				graphics.device.destroyShaderModule(permutation->handle.module, nullptr);
+				owner.m_graphics.device.destroyShaderModule(module->module, nullptr);
 			} else {
 				if (store != nullptr && !job.stored) {
-					stored_specialization = permutation->specialization;
+					stored_specialization = module->specialization;
 				}
-				permutations.push_back(std::move(*permutation));
+				const auto& inserted = modules.emplace_back(std::move(*module));
+				owner.m_compiled[static_cast<size_t>(job.key.stage)]++;
+				if (entry->second.call_source == nullptr) {
+					owner.StoreModule(job.key, entry->second, inserted, spirv);
+				}
 			}
 		}
-		if (const auto job_count = in_flight.find(job.key); --job_count->second == 0) {
+		if (const auto job_count = in_flight.find(job.key);
+		    job_count != in_flight.end() && --job_count->second == 0) {
 			in_flight.erase(job_count);
 		}
-		UnlockPrograms();
+		owner.UnlockPrograms();
 		if (stored_specialization) {
-			Store(job.key, job.params, input_info, job.push_data_cursor, *stored_specialization);
+			Store(job.key, job.params, input_info, job.push_data, *stored_specialization);
 		}
 	}
 
-	void CompileWorker(const std::stop_token& stop) {
+	void CompileWorker(const std::stop_token&) {
 		KYTY_PROFILER_THREAD("Thread_ShaderCompile");
-		// Background compiles (store, warm-up records) yield to the game's own threads.
 		Common::Thread::LowerCurrentPriority();
 		for (;;) {
 			std::unique_ptr<CompileJob> job;
@@ -2090,18 +1132,11 @@ struct PipelineCache::ProgramCache {
 		}
 	}
 
-	std::unique_ptr<ProgramStore> store;
-	// The permutations loaded from the store (read-only after LoadStore): a stored program compiled
-	// again because its job was taken back (WaitForCompile) is not appended a second time, so the
-	// store does not grow with duplicates every boot. A new specialization of it is still stored.
-	std::unordered_map<ProgramKey, std::vector<ShaderRecompiler::IR::ResourceSpecialization>, ProgramKeyHash>
-	    store_specializations;
-
 	template <typename InputInfo>
 	void Store(const ProgramKey& key, const ShaderParams& params, const InputInfo& input_info,
-	           uint32_t                                            push_data_cursor,
+	           ShaderRecompiler::IR::PushData::Window              push_data,
 	           const ShaderRecompiler::IR::ResourceSpecialization& specialization) {
-		if (store == nullptr || replaying != nullptr) {
+		if (store == nullptr || owner.m_replaying != nullptr) {
 			return;
 		}
 		if (const auto stored = store_specializations.find(key);
@@ -2113,12 +1148,12 @@ struct PipelineCache::ProgramCache {
 		program.stage           = key.stage;
 		program.hash            = key.hash;
 		program.user_data_count = key.user_data_count;
-		program.code_size       = key.code_size;
+		program.code_size       = static_cast<uint32_t>(params.code.size());
 		program.static_state    = key.static_state;
 		program.code.assign(params.code.begin(), params.code.end());
 		program.back_code.assign(params.back_code.begin(), params.back_code.end());
 		program.user_data        = params.user_data;
-		program.push_data_cursor = push_data_cursor;
+		program.push_data_cursor = PackLegacyWindow(push_data);
 		program.specialization   = specialization;
 		auto info                = input_info;
 		info.stage               = {};
@@ -2138,9 +1173,8 @@ struct PipelineCache::ProgramCache {
 		return info;
 	}
 
-	// Queues the programs of earlier sessions to the workers (before any draw runs).
 	void LoadStore(const std::filesystem::path& path) {
-		store = std::make_unique<ProgramStore>();
+		store         = std::make_unique<ProgramStore>();
 		auto programs = store->Open(path);
 		size_t queued = 0;
 		for (auto& program: programs) {
@@ -2148,7 +1182,6 @@ struct PipelineCache::ProgramCache {
 			job->key   = {.stage           = program.stage,
 			              .hash            = program.hash,
 			              .user_data_count = program.user_data_count,
-			              .code_size       = program.code_size,
 			              .static_state    = std::move(program.static_state)};
 			job->stage = program.stage;
 			switch (program.stage) {
@@ -2170,7 +1203,6 @@ struct PipelineCache::ProgramCache {
 			if (job->vertex == nullptr && job->pixel == nullptr && job->compute == nullptr) {
 				continue;
 			}
-			// The input info must give the stored key (and be in range for building it).
 			if ((job->vertex != nullptr &&
 			     (job->vertex->resources_num < 0 ||
 			      job->vertex->resources_num > ShaderVertexInputInfo::RES_MAX ||
@@ -2198,15 +1230,15 @@ struct PipelineCache::ProgramCache {
 			job->params.user_data       = program.user_data;
 			job->params.user_data_count = program.user_data_count;
 			job->params.hash            = program.hash;
-			job->push_data_cursor       = program.push_data_cursor;
+			job->push_data              = UnpackLegacyWindow(program.push_data_cursor);
 			job->specialization         = std::move(program.specialization);
 			job->stored                 = true;
 			if (job->specialization.has_value()) {
 				store_specializations[job->key].push_back(*job->specialization);
 			}
-			LockPrograms();
+			owner.LockPrograms();
 			in_flight[job->key]++;
-			UnlockPrograms();
+			owner.UnlockPrograms();
 			{
 				std::lock_guard lock(job_mutex);
 				jobs.push_back(std::move(job));
@@ -2218,8 +1250,7 @@ struct PipelineCache::ProgramCache {
 		                 Common::PathToString(path));
 	}
 
-	void StartWorkers(std::atomic_flag* lock) {
-		program_lock = lock;
+	void StartWorkers() {
 		for (uint32_t i = 0; i < CompileWorkers; i++) {
 			workers.emplace_back([this](const std::stop_token& stop) { CompileWorker(stop); });
 		}
@@ -2233,80 +1264,912 @@ struct PipelineCache::ProgramCache {
 		job_available.notify_all();
 		workers.clear();
 	}
-	GraphicContext&                                             graphics;
-	ShaderRecompiler::IR::ImageHeapSource*                      image_heap;
-	const ShaderRecompiler::Spirv::Profile                      profile;
-
 };
 
-PipelineCache::PipelineCache(GraphicContext&                         graphics,
-                             ShaderRecompiler::IR::ImageHeapSource* image_heap)
-    : m_graphics(graphics), m_program_cache(std::make_unique<ProgramCache>(graphics, image_heap)),
+ShaderModule PipelineCache::BuildModule(
+    const ProgramKey& key, ShaderRecompiler::CompileOptions options,
+    ShaderRecompiler::TranslateResult translated,
+    const ShaderRecompiler::IR::ResourceSpecialization& specialization,
+    ShaderRecompiler::IR::PushData::Window push_data, std::span<const uint32_t> function_code,
+    std::vector<uint32_t>& spirv_out) const {
+	FrameBreakdown::Timer compile_timer(FrameBreakdown::g_counters.compile_ns);
+	FrameBreakdown::Add(FrameBreakdown::g_counters.compile_count);
+	Common::DebugCounters::ScopedTimer timer(Common::DebugCounters::Counter::ShadersCompiled,
+	                                         Common::DebugCounters::Counter::ShaderCompileNs,
+	                                         Common::DebugCounters::Peak::ShaderCompileNs);
+	const auto profile = SpirvProfile(m_graphics);
+	const auto* stage_name = ShaderRecompiler::StageName(key.stage);
+	options.profile = &profile;
+	auto result = ShaderRecompiler::CompileProgram(std::move(translated), options, specialization,
+	                                               push_data);
+	// KYTY_DBG_SPIRV_OVERRIDE=<hex hash>=<file.spv>: compile that SPIR-V for the shader instead
+	// (a hand-edited or spirv-opt'ed dump of it, to try code-gen changes with isa-bench.ps1).
+	if (const char* override_spec = std::getenv("KYTY_DBG_SPIRV_OVERRIDE"); override_spec != nullptr) {
+		char*      end  = nullptr;
+		const auto hash = std::strtoull(override_spec, &end, 16);
+		if (end != override_spec && *end == '=' && hash == options.shader_hash) {
+			std::ifstream file(end + 1, std::ios::binary | std::ios::ate);
+			const auto    bytes = file ? file.tellg() : std::streampos {0};
+			file.seekg(0);
+			std::vector<uint32_t> words(bytes > 0 ? static_cast<size_t>(bytes) / sizeof(uint32_t) : 0, 0u);
+			file.read(reinterpret_cast<char*>(words.data()), static_cast<std::streamsize>(words.size() * 4u));
+			if (!words.empty()) {
+				std::printf("NHL27SPIRVOVERRIDE hash=%016llx words=%zu\n",
+				            static_cast<unsigned long long>(hash), words.size());
+				result.spirv = std::move(words);
+			}
+		}
+	}
+	if (ShaderRecompiler::Spirv::HalfVectorEnabled()) {
+		// KYTY_HALF_VECTOR=1: 16-bit lane reads/writes as f16vec2 operations (experiment).
+		ShaderRecompiler::Spirv::HalfLaneStats half_stats;
+		const auto rewrites = ShaderRecompiler::Spirv::RewriteHalfLanes(result.spirv, &half_stats);
+		static std::atomic<uint32_t> half_shaders {0};
+		if (rewrites != 0 && half_shaders.fetch_add(1, std::memory_order_relaxed) < 256u) {
+			std::printf("NHL27HALF: %s 0x%016" PRIx64 " reads=%u shuffles=%u writes=%u\n",
+			            stage_name, options.shader_hash, half_stats.reads, half_stats.shuffles,
+			            half_stats.writes);
+		}
+	}
+	if (ShaderRecompiler::Spirv::LaneRegionsEnabled() && std::strcmp(stage_name, "ps") != 0) {
+		// KYTY_LANE_REGIONS=1: exec-guarded runs of work as real if-blocks merged with OpPhi.
+		// Not for pixel shaders: the Oct 17 A/B made draw f2e5 ~2x slower with them.
+		ShaderRecompiler::Spirv::LaneRegionStats region_stats;
+		const auto regions = ShaderRecompiler::Spirv::RewriteLaneRegions(result.spirv, &region_stats);
+		static std::atomic<uint32_t> region_shaders {0};
+		if (regions != 0 && region_shaders.fetch_add(1, std::memory_order_relaxed) < 256u) {
+			std::printf("NHL27REGION: %s 0x%016" PRIx64 " regions=%u moved=%u phis=%u\n", stage_name,
+			            options.shader_hash, region_stats.regions, region_stats.moved, region_stats.phis);
+		}
+	}
+	if (ShaderRecompiler::Spirv::LaneDemandEnabled()) {
+		// KYTY_LANE_DEMAND=1: drop select(exec, new, old) whose old lanes are never observed.
+		ShaderRecompiler::Spirv::LaneDemandStats lane_stats;
+		const auto removed = ShaderRecompiler::Spirv::RewriteLaneDemand(result.spirv, &lane_stats);
+		static std::atomic<uint32_t> lane_shaders {0};
+		if (removed != 0 && lane_shaders.fetch_add(1, std::memory_order_relaxed) < 256u) {
+			std::printf("NHL27LANE: %s 0x%016" PRIx64 " selects=%u removed=%u\n", stage_name,
+			            options.shader_hash, lane_stats.selects, lane_stats.removed);
+		}
+	}
+
+	auto info = std::move(result.program).TakeCompiledInfo();
+	// The same inputs give the same module id across runs.
+	ShaderRecompiler::IR::Writer inputs;
+	ShaderRecompiler::IR::IoAll(inputs, key.stage, key.hash, key.user_data_count, key.static_state,
+	                            info.bindings.push_data_start_dword, specialization);
+	inputs.Raw(function_code.data(), function_code.size_bytes());
+	const auto id = XXH3_64bits(inputs.bytes.data(), inputs.bytes.size());
+
+	static const bool all_spirv = std::getenv("KYTY_DBG_DUMP_ALL_SPIRV") != nullptr;
+	if (all_spirv || Config::GraphicsDebugDumpEnabled() || ForceDumpShader(key.hash)) {
+		DumpShader(result.spirv, fmt::format("{}_{:016x}_{:016x}.spv", stage_name, key.hash, id));
+	}
+	if (ForceDumpShader(key.hash) && !result.decoded_dump.empty()) {
+		const auto path = Config::GetShaderLogFolder() /
+		                  fmt::format("ir_{}_{:016x}_{:016x}.txt", stage_name, key.hash, id);
+		Common::File::CreateDirectories(path.parent_path());
+		Common::File file(path);
+		if (!file.IsInvalid()) {
+			file.Write(result.decoded_dump.data(), result.decoded_dump.size());
+			file.Write(result.ir_dump.data(), result.ir_dump.size());
+		}
+	}
+	ValidateShaderSpirv(stage_name, key.hash, result.spirv, profile.maintenance8);
+	spirv_out = std::move(result.spirv);
+	ShaderModule module {
+	    .id             = id,
+	    .module         = CompileSPV(spirv_out, m_graphics.device),
+	    .info           = std::move(info),
+	    .specialization = specialization,
+	    .function_code  = {function_code.begin(), function_code.end()},
+	};
+	if (key.stage == ShaderType::Pixel &&
+	    options.input_info.pixel->parameter_mode == ShaderPixelParameterMode::Rectangle) {
+		module.rect_parameters = RectListParameters(*options.input_info.pixel, module.info);
+	} else if (key.stage == ShaderType::Mesh) {
+		module.mesh_task = options.input_info.vertex->indirect_draw;
+	}
+	return module;
+}
+
+ShaderModule& PipelineCache::CompileModule(Program& program, const ProgramKey& key,
+                                           ShaderRecompiler::CompileOptions options,
+                                           ShaderRecompiler::TranslateResult translated,
+                                           ShaderRecompiler::IR::PushData::Window push_data) {
+	std::vector<uint32_t> spirv;
+	auto& module = program.modules.emplace_back(BuildModule(
+	    key, options, std::move(translated), program.specialization, push_data,
+	    program.FunctionCode(), spirv));
+	m_compiled[static_cast<size_t>(key.stage)]++;
+	std::printf("Shaders: VS %u | PS %u | CS %u | GS %u | LS %u | HS %u | TES %u\n",
+	            m_compiled[static_cast<size_t>(ShaderType::Vertex)],
+	            m_compiled[static_cast<size_t>(ShaderType::Pixel)],
+	            m_compiled[static_cast<size_t>(ShaderType::Compute)],
+	            m_compiled[static_cast<size_t>(ShaderType::Mesh)],
+	            m_compiled[static_cast<size_t>(ShaderType::Local)],
+	            m_compiled[static_cast<size_t>(ShaderType::TessellationControl)],
+	            m_compiled[static_cast<size_t>(ShaderType::TessellationEvaluation)]);
+	// Programs with GPU-selected calls depend on their callees' current code.
+	if (program.call_source == nullptr) {
+		StoreModule(key, program, module, spirv);
+	}
+	return module;
+}
+
+// Resolves a stage ahead of execution: only programs and permutations that exist, into the
+// storage of the resolution, reading guest memory through its log.
+template <typename InputInfo>
+const ShaderModule* PipelineCache::GetProgramAhead(const ShaderParams& params, InputInfo& input_info,
+                                                   ShaderRecompiler::IR::PushData::Window& push_data,
+                                                   ProgramResolution& ahead) {
+	constexpr bool compute = std::is_same_v<InputInfo, ShaderComputeInputInfo>;
+	const auto     stage   = ProgramStage(input_info);
+	const auto     make_lookup_key = [&] {
+		m_lookup_key.stage           = stage;
+		m_lookup_key.hash            = params.hash;
+		m_lookup_key.user_data_count = params.user_data_count;
+		BuildStageStaticKey(input_info, m_lookup_key.static_state);
+	};
+	make_lookup_key();
+	const auto entry = m_program_cache.find(m_lookup_key);
+	// Compute programs are compiled by the execution thread itself.
+	if constexpr (!compute) {
+		if (m_compiler && entry == m_program_cache.end() &&
+		    ahead.stages != ProgramResolution::MaxStages) {
+			m_compiler->QueueCompile(m_lookup_key, params, input_info, push_data, nullptr);
+		}
+	}
+	// Experiment DrawResolver: the other draw resolver materializes this program; wait for it
+	// without the lock (a busy entry would leave the draw to the execution thread).
+	if constexpr (!compute) {
+		if (entry != m_program_cache.end() &&
+		    entry->second.busy.load(std::memory_order_acquire) &&
+		    Common::Experiments::Enabled(Common::Experiments::DrawResolver)) {
+			const auto& waited = entry->second;
+			UnlockPrograms();
+			while (waited.busy.load(std::memory_order_acquire)) {
+				Common::SpinPause();
+			}
+			LockPrograms();
+			return GetProgramAhead(params, input_info, push_data, ahead);
+		}
+	}
+	// SWAPPC programs link the functions they call from guest memory: the execution thread
+	// resolves them.
+	if (entry == m_program_cache.end() || ahead.stages == ProgramResolution::MaxStages ||
+	    entry->second.call_source || entry->second.skip_dispatch ||
+	    entry->second.busy.load(std::memory_order_acquire)) {
+		ahead.reads.Fail();
+		return nullptr;
+	}
+	const auto stage_index    = ahead.stages++;
+	auto&      resources      = ahead.resources[stage_index];
+	auto&      specialization = ahead.specializations[stage_index];
+	ShaderRecompiler::IR::SrtRuntime runtime {
+	    .user_data                  = std::span(params.user_data).first(params.user_data_count),
+	    .shader_base                = params.Base(),
+	    .read_memory                = ReadAheadPlain,
+	    .userdata                   = &ahead.reads,
+	    .read_specialization_memory = ReadAheadStrict,
+	};
+	if constexpr (compute) {
+		runtime.workgroup_counts      = input_info.workgroup_counts;
+		runtime.indirect_args_address = input_info.indirect_args_address;
+	}
+	runtime.batch_reads =
+	    m_env_batch_reads || Common::Experiments::Enabled(Common::Experiments::SrtBatchReads);
+	auto& source       = entry->second;
+	bool  materialized = false;
+	if (Common::Experiments::Enabled(Common::Experiments::AheadUnlocked)) {
+		source.busy.store(true, std::memory_order_release);
+		UnlockPrograms();
+		{
+			const PlanFlagGuard plan_guard(source.plan_busy.flag);
+			materialized = ShaderRecompiler::IR::MaterializeResources(source.resource_plan, runtime,
+			                                                          resources, specialization);
+		}
+		LockPrograms();
+		source.busy.store(false, std::memory_order_release);
+		make_lookup_key();
+	} else {
+		const PlanFlagGuard plan_guard(source.plan_busy.flag);
+		materialized = ShaderRecompiler::IR::MaterializeResources(source.resource_plan, runtime,
+		                                                          resources, specialization);
+	}
+	if (!materialized) {
+		ahead.reads.Fail();
+		return nullptr;
+	}
+	const auto matches = [&](const ShaderModule& candidate) {
+		const auto& layout = candidate.info.bindings;
+		return layout.push_data_start_dword ==
+		           push_data.StartFor(layout.ShaderDataDwords(), candidate.info.stage) &&
+		       candidate.specialization == specialization;
+	};
+	auto permutation = source.modules.end();
+	if (source.ahead_module < source.modules.size() &&
+	    matches(source.modules[source.ahead_module])) {
+		permutation = source.modules.begin() + static_cast<ptrdiff_t>(source.ahead_module);
+	} else {
+		permutation = std::ranges::find_if(source.modules, matches);
+		if (permutation != source.modules.end()) {
+			source.ahead_module = static_cast<size_t>(permutation - source.modules.begin());
+		}
+	}
+	if (permutation == source.modules.end()) {
+		if constexpr (!compute) {
+			if (m_compiler) {
+				m_compiler->QueueCompile(m_lookup_key, params, input_info, push_data,
+				                         &specialization);
+			}
+		}
+		ahead.reads.Fail();
+		return nullptr;
+	}
+	input_info.stage = {.module = &*permutation, .resources = &resources};
+	permutation->info.bindings.AdvancePushData(push_data, permutation->info.stage);
+	return &*permutation;
+}
+
+// KYTY_PROGRAM_LOCK_SPLIT: GetProgramAhead that takes the program lock itself and releases it
+// while walking shader tables, holding only the program's plan lock.
+template <typename InputInfo>
+const ShaderModule* PipelineCache::GetProgramAheadUnlocked(
+    const ShaderParams& params, InputInfo& input_info,
+    ShaderRecompiler::IR::PushData::Window& push_data, ProgramResolution& ahead) {
+	const auto stage             = ProgramStage(input_info);
+	m_ahead_key.stage            = stage;
+	m_ahead_key.hash             = params.hash;
+	m_ahead_key.user_data_count  = params.user_data_count;
+	BuildStageStaticKey(input_info, m_ahead_key.static_state);
+	struct ProgramsScope {
+		PipelineCache& cache;
+		bool           locked = false;
+		void           Lock() {
+			cache.LockPrograms();
+			locked = true;
+		}
+		void Unlock() {
+			cache.UnlockPrograms();
+			locked = false;
+		}
+		~ProgramsScope() {
+			if (locked) Unlock();
+		}
+	} programs_scope {*this};
+	programs_scope.Lock();
+	const auto entry = m_program_cache.find(m_ahead_key);
+	if (m_compiler && entry == m_program_cache.end() &&
+	    ahead.stages != ProgramResolution::MaxStages) {
+		m_compiler->QueueCompile(m_ahead_key, params, input_info, push_data, nullptr);
+	}
+	if (entry == m_program_cache.end() || ahead.stages == ProgramResolution::MaxStages ||
+	    entry->second.call_source || entry->second.skip_dispatch ||
+	    entry->second.busy.load(std::memory_order_acquire) ||
+	    entry->second.plan_busy.flag.test_and_set(std::memory_order_acquire)) {
+		ahead.reads.Fail();
+		return nullptr;
+	}
+	Program& source = entry->second;
+	programs_scope.Unlock();
+	const auto stage_index    = ahead.stages++;
+	auto&      resources      = ahead.resources[stage_index];
+	auto&      specialization = ahead.specializations[stage_index];
+	ShaderRecompiler::IR::SrtRuntime runtime {
+	    .user_data                  = std::span(params.user_data).first(params.user_data_count),
+	    .shader_base                = params.Base(),
+	    .read_memory                = ReadAheadPlain,
+	    .userdata                   = &ahead.reads,
+	    .read_specialization_memory = ReadAheadStrict,
+	};
+	runtime.batch_reads =
+	    m_env_batch_reads || Common::Experiments::Enabled(Common::Experiments::SrtBatchReads);
+	bool materialized = false;
+	{
+		struct PlanRelease {
+			std::atomic_flag& flag;
+			~PlanRelease() { flag.clear(std::memory_order_release); }
+		} plan_release {source.plan_busy.flag};
+		materialized = ShaderRecompiler::IR::MaterializeResources(source.resource_plan, runtime,
+		                                                          resources, specialization);
+	}
+	if (!materialized) {
+		ahead.reads.Fail();
+		return nullptr;
+	}
+	programs_scope.Lock();
+	const auto permutation = std::ranges::find_if(source.modules, [&](const ShaderModule& candidate) {
+		const auto& layout = candidate.info.bindings;
+		return layout.push_data_start_dword ==
+		           push_data.StartFor(layout.ShaderDataDwords(), candidate.info.stage) &&
+		       candidate.specialization == specialization;
+	});
+	if (permutation == source.modules.end()) {
+		if (m_compiler) {
+			m_compiler->QueueCompile(m_ahead_key, params, input_info, push_data, &specialization);
+		}
+		ahead.reads.Fail();
+		return nullptr;
+	}
+	input_info.stage = {.module = &*permutation, .resources = &resources};
+	permutation->info.bindings.AdvancePushData(push_data, permutation->info.stage);
+	return &*permutation;
+}
+
+template <typename InputInfo>
+const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputInfo& input_info,
+                                              ShaderRecompiler::IR::PushData::Window& push_data,
+                                              bool                                    lock_held) {
+	if (!lock_held) {
+		const ProgramLockGuard lock(m_program_lock);
+		return GetProgram(params, input_info, push_data, true);
+	}
+	const auto stage = ProgramStage(input_info);
+
+	// NHL debugging: shaders whose CFG build failed under KYTY_DBG_SKIP_BAD_SHADERS=1.
+	if (!m_failed_shaders.empty()) {
+		if (const auto failed = m_failed_shaders.find(params.hash); failed != m_failed_shaders.end()) {
+			if (failed->second++ < 4u) {
+				std::printf("NHL26DBG: skipping use of shader 0x%016" PRIx64
+				            " (CFG build failed)\n",
+				            params.hash);
+				std::fflush(stdout);
+			}
+			return nullptr;
+		}
+	}
+
+	ApplyExperiments();
+	BufferCache::NoteReadbackShader(params.hash);
+	const auto user_data         = std::span(params.user_data).first(params.user_data_count);
+	const auto make_lookup_key   = [&] {
+		m_lookup_key.stage           = stage;
+		m_lookup_key.hash            = params.hash;
+		m_lookup_key.user_data_count = params.user_data_count;
+		BuildStageStaticKey(input_info, m_lookup_key.static_state);
+	};
+	// Diagnostics (KYTY_SPECULATE_DIRTY_READS stats): which shader the following guest reads serve.
+	Libs::LibKernel::Memory::SetReadContext(params.hash);
+	make_lookup_key();
+	static const bool reuse_enabled = [] {
+		const char* value = std::getenv("KYTY_PROGRAM_RESOURCE_CACHE");
+		return value != nullptr && value[0] == '1' && value[1] == 0;
+	}();
+	++m_lookups;
+	auto&    last  = m_last_sources[static_cast<size_t>(stage)];
+	Program* entry = nullptr;
+	if (reuse_enabled && last.key != nullptr && *last.key == m_lookup_key) {
+		entry = last.source;
+		++m_source_hits;
+	} else if (auto found = m_program_cache.find(m_lookup_key); found != m_program_cache.end()) {
+		entry = &found->second;
+		last  = {&found->first, entry};
+	}
+	// Experiments AheadUnlocked / ComputeUnlocked: another thread materializes this entry
+	// without the lock; wait without it, then look up again.
+	if (entry != nullptr && entry->busy.load(std::memory_order_acquire)) {
+		UnlockPrograms();
+		while (entry->busy.load(std::memory_order_acquire)) {
+			Common::SpinPause();
+		}
+		LockPrograms();
+		return GetProgram(params, input_info, push_data, true);
+	}
+	const auto                       runtime_flags = Common::RuntimeFlags::Current();
+	ShaderRecompiler::IR::SrtRuntime runtime {
+	    .user_data                  = user_data,
+	    .shader_base                = params.Base(),
+	    .read_memory                = runtime_flags.shader_clean_reads ? ReadShaderOrdinaryBacking : nullptr,
+	    .read_specialization_memory = ReadShaderGuestMemory,
+	    .try_read_memory_span       = runtime_flags.srt_scalar_batch
+	                                      ? (runtime_flags.shader_clean_reads ? PeekShaderCleanSpan
+	                                                                          : ReadShaderNativeSpan)
+	                                      : nullptr,
+	    .try_read_specialization_span =
+	        runtime_flags.srt_scalar_batch ? PeekShaderCleanSpan : nullptr,
+	    .image_heap = m_image_heap,
+	};
+	if constexpr (std::is_same_v<InputInfo, ShaderComputeInputInfo>) {
+		runtime.workgroup_counts      = input_info.workgroup_counts;
+		runtime.indirect_args_address = input_info.indirect_args_address;
+	}
+	if (m_replaying != nullptr) {
+		runtime.read_memory                  = ReplayRawWords;
+		runtime.read_specialization_memory   = ReplayCleanWords;
+		runtime.userdata                     = const_cast<PipelineRecord::Program*>(m_replaying);
+		runtime.try_read_memory_span         = nullptr;
+		runtime.try_read_specialization_span = nullptr;
+	}
+	const bool memo_enabled =
+	    reuse_enabled && m_replaying == nullptr && !runtime_flags.resource_memo_bypass;
+	runtime.batch_reads = m_batch_reads;
+	const auto refresh  = [&](Program& source, bool& reused) {
+		const PlanFlagGuard plan_guard(source.plan_busy.flag);
+		const auto begin = m_resource_timing ? std::chrono::steady_clock::now()
+		                                     : std::chrono::steady_clock::time_point {};
+		auto observed_runtime                 = runtime;
+		observed_runtime.specialization_cache = runtime_flags.resource_spec_cache
+		                                            ? &source.specialization_cache
+		                                            : nullptr;
+		observed_runtime.allow_compiled = m_replaying == nullptr;
+		observed_runtime.delta =
+		    runtime_flags.srt_compiled && m_replaying == nullptr ? &source.delta : nullptr;
+		bool ok = source.resource_memo.Refresh(source.resource_plan, observed_runtime,
+		                                       source.resources, source.specialization,
+		                                       memo_enabled, reused);
+		if (!ok && m_replaying == nullptr) {
+			auto reference                 = runtime;
+			reference.allow_compiled       = false;
+			reference.delta                = nullptr;
+			reference.specialization_cache = nullptr;
+			ok = ShaderRecompiler::IR::MaterializeResources(source.resource_plan, reference,
+			                                                source.resources, source.specialization);
+			reused = false;
+			static std::atomic<uint32_t> logged {0};
+			if (logged.fetch_add(1, std::memory_order_relaxed) < 32u) {
+				std::printf("NHL27GTAPORT: materialization failed shader=0x%016" PRIx64
+				            " stage=%u user_data=%u reference_walker=%s\n",
+				            params.hash, static_cast<unsigned>(stage), params.user_data_count,
+				            ok ? "ok" : "failed");
+				std::fflush(stdout);
+			}
+		}
+		if (m_resource_timing) {
+			source.refresh_ns += std::chrono::duration_cast<std::chrono::nanoseconds>(
+			                         std::chrono::steady_clock::now() - begin)
+			                         .count();
+			++source.refresh_calls;
+			source.refresh_hits += reused;
+		}
+		if (!ok && m_replaying == nullptr) EXIT("Resource materialization failed\n");
+		return ok;
+	};
+	const auto native_plan_safe = [&](const ShaderRecompiler::IR::ResourcePlan& plan) {
+		if constexpr (std::is_same_v<InputInfo, ShaderVertexInputInfo>) {
+			if (input_info.native_draw.Enabled()) {
+				for (const auto& value: plan.value_storage) {
+					if (value.GetOpcode() != ShaderRecompiler::IR::ValueOpcode::GetUserData) continue;
+					const auto reg = ShaderRecompiler::IR::RegIndex(value.Arg(0).ScalarRegister());
+					if (std::ranges::find(input_info.native_draw.registers, reg) !=
+					    input_info.native_draw.registers.end()) {
+						return false;
+					}
+				}
+			}
+		}
+		return true;
+	};
+	const auto check_native_plan = [&](Program& source) {
+		if (reuse_enabled && source.native_plan_checked) return source.native_plan_allowed;
+		const bool allowed = native_plan_safe(source.resource_plan);
+		if (reuse_enabled) {
+			source.native_plan_checked = true;
+			source.native_plan_allowed = allowed;
+		}
+		return allowed;
+	};
+	const auto permutation_matches = [&](const Program& source, const ShaderModule& candidate) {
+		const auto& layout = candidate.info.bindings;
+		return layout.push_data_start_dword ==
+		           push_data.StartFor(layout.ShaderDataDwords(), candidate.info.stage) &&
+		       candidate.specialization == source.specialization &&
+		       (!source.call_source ||
+		        std::ranges::equal(candidate.function_code, source.FunctionCode()));
+	};
+	bool source_changed = false;
+	if (entry != nullptr && entry->call_source) {
+		source_changed = entry->RefreshCallSource(runtime);
+	}
+	if (entry != nullptr && !source_changed) {
+		if (entry->skip_dispatch) return nullptr;
+		if (!check_native_plan(*entry)) return nullptr;
+		bool reused    = false;
+		bool refreshed = false;
+		if (std::is_same_v<InputInfo, ShaderComputeInputInfo> && m_replaying == nullptr &&
+		    Common::Experiments::Enabled(Common::Experiments::ComputeUnlocked)) {
+			entry->busy.store(true, std::memory_order_release);
+			UnlockPrograms();
+			refreshed = refresh(*entry, reused);
+			LockPrograms();
+			entry->busy.store(false, std::memory_order_release);
+			make_lookup_key();
+		} else {
+			refreshed = refresh(*entry, reused);
+		}
+		if (!refreshed) return nullptr;
+		m_resource_hits += reused;
+		m_materializations += !reused;
+		if (memo_enabled && !reused) {
+			++m_resource_misses[static_cast<size_t>(entry->resource_memo.LastMiss())];
+		}
+		if (reuse_enabled && entry->last_module < entry->modules.size()) {
+			const auto& candidate = entry->modules[entry->last_module];
+			if (permutation_matches(*entry, candidate)) {
+				++m_module_hits;
+				input_info.stage = {.module = &candidate, .resources = &entry->resources};
+				candidate.info.bindings.AdvancePushData(push_data, candidate.info.stage);
+				PrintStats(reuse_enabled);
+				return &candidate;
+			}
+		}
+		if (const auto permutation = std::ranges::find_if(
+		        entry->modules,
+		        [&](const ShaderModule& candidate) { return permutation_matches(*entry, candidate); });
+		    permutation != entry->modules.end()) {
+			entry->last_module = static_cast<size_t>(permutation - entry->modules.begin());
+			input_info.stage   = {.module = &*permutation, .resources = &entry->resources};
+			permutation->info.bindings.AdvancePushData(push_data, permutation->info.stage);
+			PrintStats(reuse_enabled);
+			return &*permutation;
+		}
+	}
+
+	if (m_compiler && m_compiler->WaitForCompile(m_lookup_key)) {
+		return GetProgram(params, input_info, push_data, true);
+	}
+	auto       options         = MakeCompileOptions(stage, params, input_info);
+	const auto push_data_start = push_data;
+	ShaderRecompiler::ShaderSource source;
+	if (entry == nullptr) {
+		if (Config::GraphicsDebugDumpEnabled() || ForceDumpShader(params.hash)) {
+			DumpShader(params.code,
+			           fmt::format("original/{}_{:016x}.bin", ShaderRecompiler::StageName(stage),
+			                       params.hash));
+		}
+		source = ShaderRecompiler::PrepareShaderSource(params.code, options);
+		if (source.unsupported_call_pc != UINT32_MAX) {
+			PipelineCacheLog("!!! TEMPORARY COMPUTE DISPATCH SKIP !!! shader=0x{:016x} pc=0x{:08x} "
+			                 "reason=unsupported GPU-selected callable target; rendering is incomplete",
+			                 params.hash, source.unsupported_call_pc);
+			m_program_cache.try_emplace(m_lookup_key).first->second.skip_dispatch = true;
+			return nullptr;
+		}
+	}
+	auto* current = entry == nullptr ? &source : entry->call_source.get();
+	ShaderRecompiler::TranslateResult translated;
+	if (current == nullptr) {
+		translated = ShaderRecompiler::TranslateProgram(params.code, options);
+	} else if (!current->calls.empty()) {
+		if (entry == nullptr) ShaderRecompiler::RefreshShaderSource(*current, runtime);
+		translated                      = ShaderRecompiler::TranslateProgram(current->linked->decoded, options);
+		translated.program.source_reads = current->reads;
+	} else {
+		translated = ShaderRecompiler::TranslateProgram(current->decoded, options);
+	}
+	if (translated.build_failed) {
+		m_failed_shaders.emplace(params.hash, 0u);
+		return nullptr;
+	}
+	if (entry == nullptr) {
+		auto retained = !source.calls.empty()
+		                    ? std::make_unique<ShaderRecompiler::ShaderSource>(std::move(source))
+		                    : nullptr;
+		const auto found            = m_program_cache.try_emplace(m_lookup_key).first;
+		entry                       = &found->second;
+		entry->call_source          = std::move(retained);
+		entry->resource_plan        = ShaderRecompiler::IR::ExtractResourcePlan(translated.program);
+		last                        = {&found->first, entry};
+		if (!check_native_plan(*entry)) return nullptr;
+		bool reused = false;
+		if (!refresh(*entry, reused)) return nullptr;
+		++m_materializations;
+	} else if (source_changed) {
+		entry->resource_plan        = ShaderRecompiler::IR::ExtractResourcePlan(translated.program);
+		entry->resource_memo        = ResourceMemo {};
+		entry->specialization_cache = {};
+		entry->delta                = {};
+		entry->native_plan_checked  = false;
+		entry->last_module          = std::numeric_limits<size_t>::max();
+		if (!check_native_plan(*entry)) return nullptr;
+		bool reused = false;
+		if (!refresh(*entry, reused)) return nullptr;
+		++m_materializations;
+		if (const auto permutation = std::ranges::find_if(
+		        entry->modules,
+		        [&](const ShaderModule& candidate) { return permutation_matches(*entry, candidate); });
+		    permutation != entry->modules.end()) {
+			entry->last_module = static_cast<size_t>(permutation - entry->modules.begin());
+			input_info.stage   = {.module = &*permutation, .resources = &entry->resources};
+			permutation->info.bindings.AdvancePushData(push_data, permutation->info.stage);
+			return &*permutation;
+		}
+	}
+
+	PipelineRecord::Program recorded;
+	bool recording = m_record != nullptr && m_record->IsOpen() && m_replaying == nullptr &&
+	                 PipelineRecord::IsRecordableStage(stage) && !entry->call_source;
+	if (recording) {
+		recorded.stage            = stage;
+		recorded.hash             = params.hash;
+		recorded.shader_base      = params.Base();
+		recorded.push_data_cursor = PackLegacyWindow(push_data);
+		recorded.code.assign(params.code.begin(), params.code.end());
+		recorded.back_code.assign(params.back_code.begin(), params.back_code.end());
+		recorded.user_data.assign(user_data.begin(), user_data.end());
+		if constexpr (std::is_same_v<InputInfo, ShaderVertexInputInfo>) {
+			recorded.vertex = input_info;
+		} else if constexpr (std::is_same_v<InputInfo, ShaderPixelInputInfo>) {
+			recorded.pixel = input_info;
+		} else {
+			recorded.compute = input_info;
+		}
+		auto capture_runtime                       = runtime;
+		capture_runtime.userdata                   = &recorded;
+		capture_runtime.read_memory                = runtime.read_memory == ReadShaderOrdinaryBacking
+		                                                 ? CaptureOrdinaryBackingWords
+		                                                 : CaptureRawWords;
+		capture_runtime.read_specialization_memory = CaptureCleanWords;
+		capture_runtime.try_read_memory_span       = runtime.try_read_memory_span != nullptr
+		                                                 ? (runtime.try_read_memory_span == ReadShaderNativeSpan
+		                                                        ? CaptureShaderSpan<false, true>
+		                                                        : CaptureShaderSpan<false>)
+		                                                 : nullptr;
+		capture_runtime.try_read_specialization_span =
+		    runtime.try_read_specialization_span != nullptr ? CaptureShaderSpan<true> : nullptr;
+		ShaderRecompiler::IR::ResourceSnapshot       captured;
+		ShaderRecompiler::IR::ResourceSpecialization captured_specialization;
+		const PlanFlagGuard                          plan_guard(entry->plan_busy.flag);
+		recording = ShaderRecompiler::IR::MaterializeResources(entry->resource_plan, capture_runtime,
+		                                                       captured, captured_specialization) &&
+		            captured_specialization == entry->specialization;
+	}
+	auto& module       = CompileModule(*entry, m_lookup_key, options, std::move(translated), push_data);
+	entry->last_module = entry->modules.size() - 1;
+	if (recording) {
+		m_record_ordinals[module.id] = m_record->AppendProgram(recorded);
+	}
+	if (m_compiler && !entry->call_source) {
+		m_compiler->Store(m_lookup_key, params, input_info, push_data_start, module.specialization);
+	}
+	input_info.stage = {.module = &module, .resources = &entry->resources};
+	module.info.bindings.AdvancePushData(push_data, module.info.stage);
+	return &module;
+}
+
+uint32_t PipelineCache::RecordOrdinal(uint64_t id) const {
+	const auto found = m_record_ordinals.find(id);
+	return found == m_record_ordinals.end() ? PipelineRecord::NoProgram : found->second;
+}
+
+void PipelineCache::PrintStats(bool enabled) {
+	static const bool stats = [] {
+		const char* value = std::getenv("KYTY_PERF_STATS");
+		return value != nullptr && value[0] == '1';
+	}();
+	if ((!stats && !m_resource_timing) || (m_lookups & 16383u) != 0) return;
+	const auto now = std::chrono::steady_clock::now();
+	if (now - m_last_stats < std::chrono::seconds(5)) return;
+	if (stats) std::printf("NHL27PROGRAM: cache=%d m_lookups=%llu m_source_hits=%llu m_resource_hits=%llu materialize=%llu perm_hits=%llu\n",
+	    enabled, static_cast<unsigned long long>(m_lookups), static_cast<unsigned long long>(m_source_hits),
+	    static_cast<unsigned long long>(m_resource_hits), static_cast<unsigned long long>(m_materializations),
+	    static_cast<unsigned long long>(m_module_hits));
+	if (stats) {
+		const auto spec = ShaderRecompiler::IR::GetResourceSpecializationCacheStats();
+		std::printf("NHL27SPECCACHE: enabled=%d calls=%llu buffers=%llu/%llu images=%llu/%llu indirect_uncached=%llu\n",
+		    Common::RuntimeFlags::Current().resource_spec_cache,
+		    static_cast<unsigned long long>(spec.calls),
+		    static_cast<unsigned long long>(spec.buffer_hits), static_cast<unsigned long long>(spec.buffer_misses),
+		    static_cast<unsigned long long>(spec.image_hits), static_cast<unsigned long long>(spec.image_misses),
+		    static_cast<unsigned long long>(spec.indirect_uncached));
+	}
+	if (stats && enabled) {
+		std::printf("NHL27PROGRAMMISS: cold=%llu base=%llu regs=%llu groups=%llu read_failed=%llu memory_changed=%llu\n",
+		    static_cast<unsigned long long>(m_resource_misses[static_cast<size_t>(ResourceMemo::Miss::Cold)]),
+		    static_cast<unsigned long long>(m_resource_misses[static_cast<size_t>(ResourceMemo::Miss::ShaderBase)]),
+		    static_cast<unsigned long long>(m_resource_misses[static_cast<size_t>(ResourceMemo::Miss::Registers)]),
+		    static_cast<unsigned long long>(m_resource_misses[static_cast<size_t>(ResourceMemo::Miss::Workgroups)]),
+		    static_cast<unsigned long long>(m_resource_misses[static_cast<size_t>(ResourceMemo::Miss::ReadFailed)]),
+		    static_cast<unsigned long long>(m_resource_misses[static_cast<size_t>(ResourceMemo::Miss::MemoryChanged)]));
+		if (ResourceMissDiag::Enabled()) {
+			auto& d = ResourceMissDiag::Get();
+			const auto get = [](const std::atomic<uint64_t>& v) {
+				return static_cast<unsigned long long>(v.load(std::memory_order_relaxed));
+			};
+			std::printf("NHL27MISSDIAG: misses=%llu changed=1:%llu,2:%llu,3-4:%llu,5+:%llu same: images=%llu samplers=%llu "
+			            "buffers=%llu buffers_ignoring_base=%llu flat_srt=%llu spec=%llu fill=%llu "
+			            "all_but_buffer_base=%llu identical=%llu first_reg:",
+			    get(d.misses), get(d.changed[0]), get(d.changed[1]), get(d.changed[2]), get(d.changed[3]),
+			    get(d.same_images), get(d.same_samplers), get(d.same_buffers), get(d.same_buffers_masked),
+			    get(d.same_flat), get(d.same_spec), get(d.same_fill), get(d.all_but_buffer_base), get(d.identical));
+			for (size_t i = 0; i < d.first_index.size(); ++i) {
+				if (get(d.first_index[i]) != 0) std::printf(" %zu=%llu", i, get(d.first_index[i]));
+			}
+			std::printf("\n");
+		}
+		const auto reuse_trace = GetResourceReuseTraceStats();
+		if (reuse_trace.checked != 0 || reuse_trace.evictions != 0) {
+			std::printf("NHL27REUSETRACE: evictions=%llu checked=%llu register_recur=%llu distance16=%llu distance32=%llu distance64=%llu distance128=%llu\n",
+			    static_cast<unsigned long long>(reuse_trace.evictions), static_cast<unsigned long long>(reuse_trace.checked),
+			    static_cast<unsigned long long>(reuse_trace.matched), static_cast<unsigned long long>(reuse_trace.distance16),
+			    static_cast<unsigned long long>(reuse_trace.distance32), static_cast<unsigned long long>(reuse_trace.distance64),
+			    static_cast<unsigned long long>(reuse_trace.distance128));
+		}
+		const auto tape = ShaderRecompiler::IR::GetSrtTapeStats();
+		const auto filter = GetResourceHashFilterStats();
+		if (filter.eligible != 0) {
+			std::printf("NHL27RESOURCEFILTER: eligible=%llu rejected=%llu hash_match=%llu\n",
+			    static_cast<unsigned long long>(filter.eligible),
+			    static_cast<unsigned long long>(filter.rejected),
+			    static_cast<unsigned long long>(filter.matched));
+		}
+		std::printf("NHL27SRTTAPE: runs=%llu failed=%llu walker=%llu built=%llu unsupported=%llu ops=%llu cfg_roots=%llu cfg_fallback=%llu cfg_checked=%llu cfg_matched=%llu cfg_mismatch=%llu cfg_inconclusive=%llu trace_hits=%llu trace_misses=%llu trace_recorded=%llu\n",
+		    static_cast<unsigned long long>(tape.runs),
+		    static_cast<unsigned long long>(tape.failed),
+		    static_cast<unsigned long long>(tape.walker),
+		    static_cast<unsigned long long>(tape.built),
+		    static_cast<unsigned long long>(tape.unsupported),
+		    static_cast<unsigned long long>(tape.ops),
+		    static_cast<unsigned long long>(tape.cfg_runs),
+		    static_cast<unsigned long long>(tape.cfg_fallback),
+		    static_cast<unsigned long long>(tape.cfg_checked),
+		    static_cast<unsigned long long>(tape.cfg_matched),
+		    static_cast<unsigned long long>(tape.cfg_mismatch),
+		    static_cast<unsigned long long>(tape.cfg_inconclusive),
+		    static_cast<unsigned long long>(tape.cfg_trace_hits),
+		    static_cast<unsigned long long>(tape.cfg_trace_misses),
+		    static_cast<unsigned long long>(tape.cfg_trace_recorded));
+	}
+	if (m_resource_timing) {
+		std::vector<std::pair<const ProgramKey*, Program*>> measured;
+		uint64_t total_ns = 0;
+		for (auto& [key, source]: m_program_cache) {
+			total_ns += source.refresh_ns;
+			if (source.refresh_calls != 0) measured.emplace_back(&key, &source);
+		}
+		std::ranges::sort(measured, {}, [](const auto& item) {
+			return UINT64_MAX - item.second->refresh_ns;
+		});
+		std::printf("NHL27RESOURCE: window=%.2f s refresh=%.2f ms sources=%zu\n",
+		    std::chrono::duration<double>(now - m_last_stats).count(), total_ns / 1e6, measured.size());
+		for (size_t i = 0; i < std::min<size_t>(15, measured.size()); ++i) {
+			const auto& [key, source] = measured[i];
+			const auto& plan = source->resource_plan;
+			const auto batches = std::ranges::count_if(plan.srt_batch_counts, [](uint32_t count) { return count > 1; });
+			std::printf("NHL27RESOURCE: hash=%016llx stage=%u ms=%.2f n=%llu hits=%llu avg=%.2f us values=%zu srt=%zu sources=%zu flat=%zu batch_starts=%zu\n",
+			    static_cast<unsigned long long>(key->hash), static_cast<unsigned>(key->stage),
+			    source->refresh_ns / 1e6, static_cast<unsigned long long>(source->refresh_calls),
+			    static_cast<unsigned long long>(source->refresh_hits),
+			    source->refresh_ns / 1e3 / source->refresh_calls, plan.value_storage.size(),
+			    plan.srt_reads.size(), plan.descriptor_sources.size(), source->resources.flattened_srt.size(), static_cast<size_t>(batches));
+		}
+		for (const auto& item: measured) {
+			item.second->refresh_ns = item.second->refresh_calls = item.second->refresh_hits = 0;
+		}
+		// Diagnostic A/B control runs on the sole cache-owning GPU thread. Changing
+		// policy invalidates memo states and retains compiled shaders/pipelines.
+		if (!m_cache_control_file.empty()) {
+			unsigned capacity = 0;
+			std::ifstream control(m_cache_control_file);
+			if (control >> capacity && (capacity == 1 || capacity == 16)) {
+				if (capacity != m_cache_control_capacity) {
+					size_t changed = 0;
+					// The merged resource memo keeps one state per shader; capacity is informational.
+					m_cache_control_capacity = capacity;
+					std::printf("NHL27RESOURCE: cache_capacity=%u changed=%zu\n", capacity, changed);
+				}
+				unsigned batch = 0;
+				if (control >> batch && batch <= 1 && (batch != m_batch_reads || !m_batch_policy_reported)) {
+					m_batch_reads = batch != 0;
+					m_batch_policy_reported = true;
+					std::printf("NHL27RESOURCE: batch_reads=%u\n", batch);
+				}
+			}
+		}
+	}
+	m_last_stats = now;
+	std::fflush(stdout);
+}
+
+// Runtime experiment SrtBatchReads (KYTY_EXPERIMENT_FILE) switches scalar read batching inside
+// one match; compiled shaders and pipelines are kept.
+void PipelineCache::ApplyExperiments() {
+	constexpr uint32_t Bits = Common::Experiments::SrtBatchReads;
+	const uint32_t mask = static_cast<uint32_t>(Common::Experiments::Mask() & Bits);
+	if (mask == m_applied_experiments) return;
+	m_applied_experiments = mask;
+	m_batch_reads = m_env_batch_reads || (mask & Common::Experiments::SrtBatchReads) != 0;
+	std::printf("NHL27RESOURCE: experiments batch_reads=%d\n", m_batch_reads ? 1 : 0);
+}
+
+void PipelineCache::LockPrograms() {
+	if (!m_program_lock.test_and_set(std::memory_order_acquire)) {
+		return;
+	}
+	const bool stats = StageStats::Enabled();
+	const auto start = stats ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point {};
+	do {
+		while (m_program_lock.test(std::memory_order_relaxed)) {
+			Common::SpinPause();
+		}
+	} while (m_program_lock.test_and_set(std::memory_order_acquire));
+	if (stats && StageStats::ProgramLockCounter() != StageStats::CounterCount) {
+		StageStats::Add(StageStats::ProgramLockCounter(), start);
+	}
+}
+void PipelineCache::UnlockPrograms() { m_program_lock.clear(std::memory_order_release); }
+
+PipelineCache::PipelineCache(GraphicContext&                        graphics,
+                             ShaderRecompiler::IR::ImageHeapSource* image_heap,
+                             const std::filesystem::path&           shader_store)
+    : m_graphics(graphics), m_image_heap(image_heap),
       m_next_driver_cache_save(std::chrono::steady_clock::now() + DriverCacheSaveInterval) {
 	EXIT_NOT_IMPLEMENTED(!Common::Thread::IsMainThread());
-	// LoadStore takes the program lock, so it must be set before the store is read.
-	m_program_cache->program_lock = &m_program_lock;
-	InitializeDriverCache();
-	InitializeShaderRecord();
-	const char* pregen = std::getenv("KYTY_SHADER_PREGEN");
-	if (const auto title_id = PipelineCacheTitleId();
-	    !title_id.empty() && KYTY_BUILD == KYTY_BUILD_RELEASE && Config::PreGenEnabled() &&
-	    (pregen == nullptr || pregen[0] != '0')) {
-		// One store per build: the records copy the layouts of the stage input structures, and
-		// what a program key means may change between builds. A build with local changes uses the
-		// time pipelineCache.cpp (which includes those structures) was compiled.
-		// Builds whose shader translator and program cache are the same committed sources share a
-		// store (KYTY_GIT_SHADER_TREE): the records are compile inputs, recompiled by the running
-		// build and checked against its keys, and only those sources give them their meaning. A
-		// new build of the rest (most changes) then starts with the programs played before.
-		const std::string_view hash   = KYTY_GIT_HASH;
-		const std::string_view shared = KYTY_GIT_SHADER_TREE;
-		auto build = shared.empty() ? std::string(std::string_view(KYTY_GIT_REVISION).substr(0, 12))
-		                            : "s" + std::string(shared.substr(0, 12));
-		if (shared.empty() && hash.ends_with("-dirty")) {
-			build += fmt::format("-{:08x}", static_cast<uint32_t>(XXH3_64bits(
-			                                    __DATE__ __TIME__, sizeof(__DATE__ __TIME__))));
+	m_lookup_key.static_state.reserve(MaxStaticKeyWords);
+	m_ahead_key.static_state.reserve(MaxStaticKeyWords);
+	const char* timing = std::getenv("KYTY_PERF_RESOURCE_TIMING");
+	m_resource_timing  = timing != nullptr && timing[0] == '1';
+	const char* batch  = std::getenv("KYTY_SRT_BATCH_READS");
+	m_batch_reads      = Common::Experiments::Enabled(Common::Experiments::SrtBatchReads);
+	m_env_batch_reads  = batch != nullptr && batch[0] == '1';
+	if (m_resource_timing) {
+		if (const char* path = std::getenv("KYTY_RESOURCE_CACHE_CONTROL_FILE")) {
+			m_cache_control_file = path;
 		}
-		const auto directory = std::filesystem::path("_PipelineCache");
-		const auto name      = fmt::format("{}.{}.programs", title_id, build);
-		// Builds that share the directory (a debug and a release folder linked to one cache) keep
-		// their own stores; only the oldest stores beyond a few recent builds are removed.
-		constexpr size_t KeptStores = 4;
-		std::error_code  error;
-		std::vector<std::pair<std::filesystem::file_time_type, std::filesystem::path>> stores;
-		for (const auto& file: std::filesystem::directory_iterator(directory, error)) {
-			const auto other = file.path().filename().string();
-			if (other != name && other.starts_with(title_id + ".") && other.ends_with(".programs")) {
-				stores.emplace_back(file.last_write_time(error), file.path());
-			}
-		}
-		if (stores.size() >= KeptStores) {
-			std::ranges::sort(stores, std::greater {}, [](const auto& store) { return store.first; });
-			for (size_t index = KeptStores - 1; index < stores.size(); index++) {
-				std::filesystem::remove(stores[index].second, error);
-			}
-		}
-		m_program_cache->LoadStore(directory / name);
 	}
-	m_program_cache->StartWorkers(&m_program_lock);
+	m_compiler = std::make_unique<BackgroundCompiler>(*this);
+	InitializeDriverCache();
+	if (!shader_store.empty()) {
+		WarmUp(shader_store);
+	} else {
+		InitializeShaderRecord();
+		const char* pregen = std::getenv("KYTY_SHADER_PREGEN");
+		if (const auto title_id = PipelineCacheTitleId();
+		    !title_id.empty() && KYTY_BUILD == KYTY_BUILD_RELEASE && Config::PreGenEnabled() &&
+		    (pregen == nullptr || pregen[0] != '0')) {
+			const std::string_view hash   = KYTY_GIT_HASH;
+			const std::string_view shared = KYTY_GIT_SHADER_TREE;
+			auto build = shared.empty() ? std::string(std::string_view(KYTY_GIT_REVISION).substr(0, 12))
+			                            : "s" + std::string(shared.substr(0, 12));
+			if (shared.empty() && hash.ends_with("-dirty")) {
+				build += fmt::format("-{:08x}", static_cast<uint32_t>(XXH3_64bits(
+				                                    __DATE__ __TIME__, sizeof(__DATE__ __TIME__))));
+			}
+			const auto       directory  = std::filesystem::path("_PipelineCache");
+			const auto       name       = fmt::format("{}.{}.programs", title_id, build);
+			constexpr size_t KeptStores = 4;
+			std::error_code  error;
+			std::vector<std::pair<std::filesystem::file_time_type, std::filesystem::path>> stores;
+			for (const auto& file: std::filesystem::directory_iterator(directory, error)) {
+				const auto other = file.path().filename().string();
+				if (other != name && other.starts_with(title_id + ".") &&
+				    other.ends_with(".programs")) {
+					stores.emplace_back(file.last_write_time(error), file.path());
+				}
+			}
+			if (stores.size() >= KeptStores) {
+				std::ranges::sort(stores, std::greater {},
+				                  [](const auto& store) { return store.first; });
+				for (size_t index = KeptStores - 1; index < stores.size(); index++) {
+					std::filesystem::remove(stores[index].second, error);
+				}
+			}
+			m_compiler->LoadStore(directory / name);
+		}
+	}
+	m_compiler->StartWorkers();
 }
 
 PipelineCache::~PipelineCache() {
-	m_program_cache->StopWorkers();
+	if (m_compiler) {
+		m_compiler->StopWorkers();
+	}
 	Save();
 	auto destroy = [this](const auto& pipelines) {
-		for (const auto& [key, pipeline]: pipelines) {
-			(void)key;
-			m_graphics.device.destroyPipeline(pipeline->pipeline, nullptr);
-			m_graphics.device.destroyPipelineLayout(pipeline->pipeline_layout, nullptr);
-			m_graphics.device.destroyDescriptorSetLayout(pipeline->descriptor_set_layout, nullptr);
+		for (const auto& pipeline: pipelines | std::views::values) {
+			m_graphics.device.destroyPipeline(pipeline.pipeline, nullptr);
+			m_graphics.device.destroyPipelineLayout(pipeline.pipeline_layout, nullptr);
+			m_graphics.device.destroyDescriptorSetLayout(pipeline.descriptor_set_layout, nullptr);
 		}
 	};
 	destroy(m_graphics_pipelines);
 	destroy(m_compute_pipelines);
-	if (m_driver_cache != nullptr) {
-		m_graphics.device.destroyPipelineCache(m_driver_cache, nullptr);
+	for (const auto& program: m_program_cache | std::views::values) {
+		for (const auto& module: program.modules) {
+			m_graphics.device.destroyShaderModule(module.module, nullptr);
+		}
 	}
+	m_graphics.device.destroyPipelineCache(m_driver_cache, nullptr);
 }
 
 void PipelineCache::InitializeDriverCache() {
@@ -2383,33 +2246,6 @@ void PipelineCache::InitializeDriverCache() {
 	} else {
 		PipelineCacheLog("Vulkan pipeline cache: initialized empty");
 	}
-	m_save_thread = std::jthread([this](const std::stop_token& stop) {
-		constexpr auto Period = std::chrono::seconds(60);
-		auto           next   = std::chrono::steady_clock::now() + Period;
-		while (!stop.stop_requested()) {
-			std::this_thread::sleep_for(std::chrono::milliseconds(250));
-			if (std::chrono::steady_clock::now() < next) {
-				continue;
-			}
-			next = std::chrono::steady_clock::now() + Period;
-			if (m_unsaved_pipelines.exchange(0) != 0) {
-				WriteDriverCache();
-			}
-		}
-	});
-}
-
-void PipelineCache::Save() {
-	if (m_save_thread.joinable()) {
-		m_save_thread.request_stop();
-		m_save_thread.join();
-	}
-	if (m_driver_cache == nullptr) {
-		return;
-	}
-	WriteDriverCache();
-	m_graphics.device.destroyPipelineCache(m_driver_cache, nullptr);
-	m_driver_cache = nullptr;
 }
 
 void PipelineCache::CheckpointDriverCache() {
@@ -2417,20 +2253,23 @@ void PipelineCache::CheckpointDriverCache() {
 		return;
 	}
 	m_driver_cache_dirty = true;
-	if (std::chrono::steady_clock::now() >= m_next_driver_cache_save) {
+	if (const auto now = std::chrono::steady_clock::now(); now >= m_next_driver_cache_save) {
+		m_driver_cache_dirty     = false;
+		m_next_driver_cache_save = now + DriverCacheSaveInterval;
+		// The cache object is internally synchronized, so pipelines may be created meanwhile.
+		m_store.Post([this] { WriteDriverCache(); });
+	}
+}
+
+void PipelineCache::Save() {
+	m_store.Finish();
+	if (m_driver_cache_dirty) {
+		m_driver_cache_dirty = false;
 		WriteDriverCache();
 	}
 }
 
-void PipelineCache::WriteDriverCache() {
-	// Pipeline creation may continue meanwhile: the driver synchronizes the cache object.
-	Common::LockGuard lock(m_write_mutex);
-	if (m_driver_cache == nullptr || !m_driver_cache_dirty) {
-		return;
-	}
-	m_next_driver_cache_save = std::chrono::steady_clock::now() + DriverCacheSaveInterval;
-
-
+void PipelineCache::WriteDriverCache() const {
 	size_t               size = 0;
 	vk::Result           result;
 	std::vector<uint8_t> payload;
@@ -2485,7 +2324,6 @@ void PipelineCache::WriteDriverCache() {
 	PipelineCacheLog("Vulkan pipeline cache: saved {:.2f} MB to {}",
 	                 static_cast<double>(payload.size()) / 1'000'000.0,
 	                 Common::PathToString(m_driver_cache_path));
-	m_driver_cache_dirty = false;
 }
 
 void PipelineCache::InitializeShaderRecord() {
@@ -2498,166 +2336,150 @@ void PipelineCache::InitializeShaderRecord() {
 	if (title_id.empty()) {
 		return;
 	}
-	const auto path = std::filesystem::path("_PipelineCache") / (title_id + ".shaders");
+	const auto              path = std::filesystem::path("_PipelineCache") / (title_id + ".shaders");
 	PipelineRecord::Records records;
 	m_record = std::make_unique<PipelineRecord::RecordFile>();
 	if (!m_record->Open(path, records)) {
 		PipelineCacheLog("Shader warm-up: cannot write {}; new shaders are not recorded",
 		                 Common::PathToString(path));
 	}
-	m_program_cache->record = m_record.get();
 	WarmUp(records);
 }
 
-
 void PipelineCache::WarmUp(PipelineRecord::Records& records) {
-    if (records.programs.empty()) {
-        PipelineCacheLog("Shader warm-up: no records yet; recording during play");
-        return;
-    }
-    const auto start = std::chrono::steady_clock::now();
-    // KYTY_WARMUP_ONLY=<hex hash>[,...]: warm up only the pipelines using those shaders (with
-    // KYTY_DBG_PIPELINE_STATS and KYTY_EXIT_AFTER_WARMUP=1 a quick look at their host ISA).
-    std::vector<bool> wanted;
-    if (const char* only = std::getenv("KYTY_WARMUP_ONLY"); only != nullptr) {
-        std::unordered_set<uint64_t> hashes;
-        for (const char* cursor = only; *cursor != 0;) {
-            char* end = nullptr;
-            const auto hash = std::strtoull(cursor, &end, 16);
-            if (end == cursor) break;
-            hashes.insert(hash);
-            cursor = *end == ',' ? end + 1 : end;
-        }
-        wanted.assign(records.programs.size(), false);
-        const auto listed = [&](uint32_t program) {
-            return program < records.programs.size() && hashes.contains(records.programs[program].hash);
-        };
-        for (const auto& record: records.graphics) {
-            const bool ps = record.pixel_program != PipelineRecord::NoProgram;
-            if (listed(record.vertex_program) || (ps && listed(record.pixel_program))) {
-                wanted[record.vertex_program] = true;
-                if (ps) wanted[record.pixel_program] = true;
-            }
-        }
-        for (const auto& record: records.compute) {
-            if (listed(record.program)) wanted[record.program] = true;
-        }
-        // Listed programs without a recorded pipeline (pixel shaders of mesh pipelines) are
-        // translated too: their SPIR-V for KYTY_DBG_DUMP_SHADERS.
-        for (uint32_t program = 0; program < records.programs.size(); program++) {
-            if (listed(program)) wanted[program] = true;
-        }
-    }
-    // Shared ProgramCache/compiler state is serialized; do not race translation or insertion.
-    std::vector<ShaderProgram> handles(records.programs.size());
-    std::vector<ShaderRecompiler::IR::ResourceSnapshot> snapshots(records.programs.size());
-    for (size_t index = 0; index < records.programs.size(); ++index) {
-        auto& source = records.programs[index];
-        if (!wanted.empty() && !wanted[index]) continue;
-        if (source.user_data.size() > ShaderParams{}.user_data.size()) continue;
-        if (source.stage == ShaderType::Vertex && source.vertex.native_draw.Enabled() &&
-            !m_graphics.native_draw_parameters_enabled) continue;
-        if (source.stage == ShaderType::Pixel) {
-            const char* quad = std::getenv("KYTY_PIXEL_QUAD_CORRECT");
-            source.pixel.pixel_quad_correct = m_graphics.pixel_quad_supported &&
-                quad != nullptr && quad[0] == '1';
-        }
-        if (source.stage == ShaderType::Compute) {
-            source.compute.host_subgroup_size = m_graphics.SupportsComputeWave64() ? 64u : 32u;
-            source.compute.lds_storage = source.compute.lds_size_dwords * 4u >
-                m_graphics.GetPhysicalDeviceProperties().limits.maxComputeSharedMemorySize;
-        }
-        ShaderParams params;
-        params.code = source.code; params.back_code = source.back_code;
-        params.base = source.shader_base; params.hash = source.hash;
-        params.user_data_count = static_cast<uint32_t>(source.user_data.size());
-        std::copy(source.user_data.begin(), source.user_data.end(), params.user_data.begin());
-        auto cursor = source.push_data_cursor;
-        m_program_cache->replaying = &source;
-        switch (source.stage) {
-            case ShaderType::Vertex: handles[index] = m_program_cache->Get(params, source.vertex, cursor); break;
-            case ShaderType::Pixel: handles[index] = m_program_cache->Get(params, source.pixel, cursor); break;
-            case ShaderType::Compute: handles[index] = m_program_cache->Get(params, source.compute, cursor); break;
-            default: break;
-        }
-        m_program_cache->replaying = nullptr;
-        if (handles[index]) {
-            const ShaderStageRuntime* runtime = nullptr;
-            switch (source.stage) {
-                case ShaderType::Vertex: runtime = &source.vertex.stage; break;
-                case ShaderType::Pixel: runtime = &source.pixel.stage; break;
-                case ShaderType::Compute: runtime = &source.compute.stage; break;
-                default: break;
-            }
-            if (runtime != nullptr && runtime->resources != nullptr)
-                snapshots[index] = *runtime->resources;
-        }
-        if (handles[index]) m_program_cache->ordinals[handles[index].id] = static_cast<uint32_t>(index);
-    }
-    // Replay records omit runtime pointers. Rebind both parts of the stage after
-    // all permutations have been inserted, since insertion can move their programs.
-    std::unordered_map<uint64_t, ShaderStageRuntime> compiled;
-    for (const auto& [key, entry]: m_program_cache->programs)
-        for (const auto& permutation: entry.permutations)
-            compiled[permutation.handle.id] = {.program = &permutation.program,
-                                              .resources = &entry.resources};
-    size_t graphics_count = 0, compute_count = 0;
-    for (auto& record: records.graphics) {
-        const auto vertex = handles[record.vertex_program];
-        const bool ps_active = record.pixel_program != PipelineRecord::NoProgram;
-        const auto pixel = ps_active ? handles[record.pixel_program] : ShaderProgram{};
-        if (!vertex || (ps_active && !pixel)) continue;
-        GraphicsPipelineKey key;
-        key.rendering = record.rendering; key.vertex_shader_ids[0] = vertex.id;
-        key.ps_shader_id = pixel.id; key.vertex_input = record.vertex_input;
-        key.static_params = record.static_params;
-        if (m_graphics_pipelines.contains(key)) continue;
-        GraphicsPrograms programs; programs.vertex[0] = vertex; programs.pixel = pixel;
-        record.vertex.stage = compiled.at(vertex.id);
-        if (ps_active) record.pixel.stage = compiled.at(pixel.id);
-        auto pipeline = std::make_unique<Pipeline>();
-        // KYTY_DBG_WARMUP_TRACE=1: the shaders of each warm-up pipeline before it is created (to find
-        // one the driver fails on).
-        if (static const bool trace = std::getenv("KYTY_DBG_WARMUP_TRACE") != nullptr; trace) {
-            std::printf("NHL27WARMUP: graphics vs=%016llx ps=%016llx\n",
-                        static_cast<unsigned long long>(records.programs[record.vertex_program].hash),
-                        static_cast<unsigned long long>(ps_active ? records.programs[record.pixel_program].hash : 0));
-            std::fflush(stdout);
-        }
-        CreatePipelineInternal(m_graphics, *pipeline, key.rendering, key.vertex_input,
-            std::span<const ShaderVertexInputInfo>(&record.vertex, 1),
-            ps_active ? &record.pixel : nullptr, programs, key.static_params, m_driver_cache);
-        m_graphics_pipelines.emplace(std::move(key), std::move(pipeline)); ++graphics_count;
-    }
-    for (auto& record: records.compute) {
-        const auto program = handles[record.program];
-        if (!program || m_compute_pipelines.contains(program.id)) continue;
-        record.compute.stage = compiled.at(program.id);
-        record.compute.host_subgroup_size = records.programs[record.program].compute.host_subgroup_size;
-        record.compute.lds_storage = records.programs[record.program].compute.lds_storage;
-        auto pipeline = std::make_unique<Pipeline>();
-        if (static const bool trace = std::getenv("KYTY_DBG_WARMUP_TRACE") != nullptr; trace) {
-            std::printf("NHL27WARMUP: compute cs=%016llx\n",
-                        static_cast<unsigned long long>(records.programs[record.program].hash));
-            std::fflush(stdout);
-        }
-        CreatePipelineInternal(m_graphics, *pipeline, record.compute, program.module, m_driver_cache);
-        m_compute_pipelines.emplace(program.id, std::move(pipeline)); ++compute_count;
-    }
-    // A partial warm-up leaves the driver cache as it was.
-    if (m_driver_cache != nullptr && wanted.empty()) {
-        WriteDriverCache();
-    }
-    PipelineCacheLog("Shader warm-up: {} programs, {} graphics and {} compute pipelines in {:.1f}s",
-        std::ranges::count_if(handles, [](const auto& handle) { return bool(handle); }),
-        graphics_count, compute_count,
-        std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count());
-    if (const char* exit_flag = std::getenv("KYTY_EXIT_AFTER_WARMUP"); exit_flag != nullptr && exit_flag[0] == '1') {
-        std::printf("NHL27WARMUP_DONE\n");
-        std::fflush(stdout);
-        std::fflush(stderr);
-        std::_Exit(0);
-    }
+	if (records.programs.empty()) {
+		PipelineCacheLog("Shader warm-up: no records yet; recording during play");
+		return;
+	}
+	const auto        start = std::chrono::steady_clock::now();
+	std::vector<bool> wanted;
+	if (const char* only = std::getenv("KYTY_WARMUP_ONLY"); only != nullptr) {
+		std::unordered_set<uint64_t> hashes;
+		for (const char* cursor = only; *cursor != 0;) {
+			char*      end  = nullptr;
+			const auto hash = std::strtoull(cursor, &end, 16);
+			if (end == cursor) break;
+			hashes.insert(hash);
+			cursor = *end == ',' ? end + 1 : end;
+		}
+		wanted.assign(records.programs.size(), false);
+		const auto listed = [&](uint32_t program) {
+			return program < records.programs.size() && hashes.contains(records.programs[program].hash);
+		};
+		for (const auto& record: records.graphics) {
+			const bool ps = record.pixel_program != PipelineRecord::NoProgram;
+			if (listed(record.vertex_program) || (ps && listed(record.pixel_program))) {
+				wanted[record.vertex_program] = true;
+				if (ps) wanted[record.pixel_program] = true;
+			}
+		}
+		for (const auto& record: records.compute) {
+			if (listed(record.program)) wanted[record.program] = true;
+		}
+		for (uint32_t program = 0; program < records.programs.size(); program++) {
+			if (listed(program)) wanted[program] = true;
+		}
+	}
+	std::vector<uint64_t> handles(records.programs.size(), 0);
+	for (size_t index = 0; index < records.programs.size(); ++index) {
+		auto& source = records.programs[index];
+		if (!wanted.empty() && !wanted[index]) continue;
+		if (source.user_data.size() > ShaderParams {}.user_data.size()) continue;
+		if (source.stage == ShaderType::Vertex && source.vertex.native_draw.Enabled() &&
+		    !m_graphics.native_draw_parameters_enabled) {
+			continue;
+		}
+		if (source.stage == ShaderType::Pixel) {
+			const char* quad               = std::getenv("KYTY_PIXEL_QUAD_CORRECT");
+			source.pixel.pixel_quad_correct = m_graphics.pixel_quad_supported &&
+			                                  quad != nullptr && quad[0] == '1';
+		}
+		if (source.stage == ShaderType::Compute) {
+			source.compute.host_subgroup_size = m_graphics.SupportsComputeWave64() ? 64u : 32u;
+			source.compute.lds_storage =
+			    source.compute.lds_size_dwords * 4u >
+			    m_graphics.GetPhysicalDeviceProperties().limits.maxComputeSharedMemorySize;
+		}
+		ShaderParams params;
+		params.code            = source.code;
+		params.back_code       = source.back_code;
+		params.base            = source.shader_base;
+		params.hash            = source.hash;
+		params.user_data_count = static_cast<uint32_t>(source.user_data.size());
+		std::copy(source.user_data.begin(), source.user_data.end(), params.user_data.begin());
+		auto                push_data = UnpackLegacyWindow(source.push_data_cursor);
+		const ShaderModule* module    = nullptr;
+		m_replaying                   = &source;
+		switch (source.stage) {
+			case ShaderType::Vertex: module = GetProgram(params, source.vertex, push_data); break;
+			case ShaderType::Pixel: module = GetProgram(params, source.pixel, push_data); break;
+			case ShaderType::Compute: module = GetProgram(params, source.compute, push_data); break;
+			default: break;
+		}
+		m_replaying = nullptr;
+		if (module != nullptr) {
+			handles[index]               = module->id;
+			m_record_ordinals[module->id] = static_cast<uint32_t>(index);
+		}
+	}
+	const auto modules        = MapModules();
+	size_t     graphics_count = 0;
+	size_t     compute_count  = 0;
+	for (auto& record: records.graphics) {
+		const auto vertex_id = handles[record.vertex_program];
+		const bool ps_active = record.pixel_program != PipelineRecord::NoProgram;
+		const auto pixel_id  = ps_active ? handles[record.pixel_program] : uint64_t {0};
+		if (vertex_id == 0 || (ps_active && pixel_id == 0)) continue;
+		GraphicsPipelineKey key {};
+		key.stage_ids[0]  = vertex_id;
+		key.stage_ids[3]  = pixel_id;
+		key.rendering     = record.rendering;
+		key.vertex_input  = record.vertex_input;
+		key.static_params = record.static_params;
+		auto [iter, inserted] = m_graphics_pipelines.try_emplace(key);
+		if (!inserted) continue;
+		if (static const bool trace = std::getenv("KYTY_DBG_WARMUP_TRACE") != nullptr; trace) {
+			std::printf("NHL27WARMUP: graphics vs=%016llx ps=%016llx\n",
+			            static_cast<unsigned long long>(records.programs[record.vertex_program].hash),
+			            static_cast<unsigned long long>(
+			                ps_active ? records.programs[record.pixel_program].hash : 0));
+			std::fflush(stdout);
+		}
+		if (!CreateGraphicsPipeline(iter->second, key, modules)) {
+			m_graphics_pipelines.erase(iter);
+			continue;
+		}
+		++graphics_count;
+	}
+	for (auto& record: records.compute) {
+		const auto program_id = handles[record.program];
+		if (program_id == 0) continue;
+		const auto found = modules.find(program_id);
+		if (found == modules.end() || found->second == nullptr) continue;
+		auto [iter, inserted] = m_compute_pipelines.try_emplace(program_id);
+		if (!inserted) continue;
+		if (static const bool trace = std::getenv("KYTY_DBG_WARMUP_TRACE") != nullptr; trace) {
+			std::printf("NHL27WARMUP: compute cs=%016llx\n",
+			            static_cast<unsigned long long>(records.programs[record.program].hash));
+			std::fflush(stdout);
+		}
+		CreatePipelineInternal(m_graphics, iter->second, *found->second, m_driver_cache);
+		++compute_count;
+	}
+	if (m_driver_cache != nullptr && wanted.empty()) {
+		WriteDriverCache();
+	}
+	PipelineCacheLog(
+	    "Shader warm-up: {} programs, {} graphics and {} compute pipelines in {:.1f}s",
+	    std::ranges::count_if(handles, [](uint64_t id) { return id != 0; }), graphics_count,
+	    compute_count, std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count());
+	if (const char* exit_flag = std::getenv("KYTY_EXIT_AFTER_WARMUP");
+	    exit_flag != nullptr && exit_flag[0] == '1') {
+		std::printf("NHL27WARMUP_DONE\n");
+		std::fflush(stdout);
+		std::fflush(stderr);
+		std::_Exit(0);
+	}
 }
 
 void PipelineCache::RecordGraphicsPipeline(const GraphicsPipelineKey&             key,
@@ -2668,8 +2490,8 @@ void PipelineCache::RecordGraphicsPipeline(const GraphicsPipelineKey&           
 		return;
 	}
 	PipelineRecord::GraphicsPipeline record;
-	record.vertex_program = m_program_cache->Ordinal(key.vertex_shader_ids[0]);
-	record.pixel_program  = ps_input_info != nullptr ? m_program_cache->Ordinal(key.ps_shader_id)
+	record.vertex_program = RecordOrdinal(key.stage_ids[0]);
+	record.pixel_program  = ps_input_info != nullptr ? RecordOrdinal(key.stage_ids[3])
 	                                                 : PipelineRecord::NoProgram;
 	if (record.vertex_program == PipelineRecord::NoProgram ||
 	    (ps_input_info != nullptr && record.pixel_program == PipelineRecord::NoProgram)) {
@@ -2683,42 +2505,98 @@ void PipelineCache::RecordGraphicsPipeline(const GraphicsPipelineKey&           
 		record.pixel = *ps_input_info;
 	}
 	m_record->AppendGraphicsPipeline(record);
-	m_driver_cache_dirty = false;
-
 }
 
-PipelineCache::GraphicsPrograms PipelineCache::GetGraphicsPrograms(
-    const HW::VertexShaderInfo& vertex_regs, const HW::PixelShaderInfo& pixel_regs,
-    const HW::ShaderRegisters& sh, const HW::Context& context, const HW::UserConfig& user_config,
-    std::span<const Prospero::ColorComponentMapping, 8> target_export_mapping, bool pixel_active,
-    std::array<ShaderVertexInputInfo, 3>& vertex_info, ShaderPixelInputInfo& pixel_info, const NativeDrawShaderInfo& native_draw, ProgramResolution* ahead) {
+void PipelineCache::GetGraphicsPrograms(const CommandBuffer& command, DrawRenderState& state) {
+	GetGraphicsPrograms(command.GetRegisters(), command.GetUserConfig(), command.GetShaders(), state,
+	                    nullptr);
+}
+
+void PipelineCache::GetGraphicsPrograms(const HW::Context& context,
+                                        const HW::UserConfig& user_config,
+                                        const HW::Shader& shaders, DrawRenderState& state,
+                                        ProgramResolution* ahead) {
 	FrameBreakdown::Timer prep_timer(FrameBreakdown::g_counters.prep_graphics_programs_ns,
 	                                 FrameBreakdown::DetailEnabled());
+	const auto& sh                  = context.GetShaderRegisters();
+	const auto& vertex_regs         = shaders.GetVs();
+	const auto& pixel_regs          = shaders.GetPs();
+	auto&       vertex_info         = state.vertex_info;
+	auto&       pixel_info          = state.ps_input_info;
+	const bool  object_primitive_id = context.HasObjectPrimitiveIdOutput();
+	const auto  write_mask          = context.GetRenderTargetMask() & sh.m_cbShaderMask;
+	uint32_t    color_output_mask   = object_primitive_id ? 1u << 7u : 0;
+	for (uint32_t index = 0; index < RENDER_COLOR_ATTACHMENTS_MAX; index++) {
+		const auto slot = ShaderPixelExportTarget(sh.m_cbShaderMask, index);
+		if (slot >= RENDER_COLOR_ATTACHMENTS_MAX) {
+			break;
+		}
+		if (sh.target_output_mode[index] != 0 && render_target_mask_slot(write_mask, slot) != 0) {
+			color_output_mask |= 1u << slot;
+		}
+	}
+	const auto& db = sh.db_shader_control;
+	// Without color outputs, a pixel shader still runs for its depth or coverage side effects.
+	const bool pixel_active =
+	    pixel_regs.ps_regs.data_addr != 0 &&
+	    (color_output_mask != 0 || db.shader_kill_enable || db.shader_z_export_enable ||
+	     db.shader_mask_export_enable || db.shader_dual_export_enable ||
+	     db.shader_execute_on_noop || sh.AlphaToMask());
+	state.ps_active = pixel_active;
+	state.mrt_mask  = 0;
 	const bool tess_active = user_config.GetPrimType() == Prospero::PrimitiveType::kPatch;
 	if (ahead != nullptr && tess_active) {
 		ahead->reads.Fail();
-		return {};
+		return;
 	}
 	// Ahead of execution, the vertex fetch tables are read through the resolution's log.
 	const ShaderGuestReaderScope reader(ahead != nullptr ? ReadAheadShaderState : nullptr,
 	                                    ahead != nullptr ? &ahead->reads : nullptr);
 	std::array<ShaderParams, 3> vertex_params;
 	if (tess_active) {
+		// Guest geometry shaders run as host mesh shaders, which cannot follow tessellation.
+		if ((context.GetShaderStages() & 0x20u) != 0) {
+			static std::atomic_bool warned = false;
+			if (!warned.exchange(true, std::memory_order_relaxed)) {
+				Log::WriteToConsoleAndLog(
+				    "Warning: dropping tessellation draws with a geometry shader.\n");
+			}
+			return;
+		}
 		vertex_params = PrepareTessellationPrograms(vertex_regs, context, vertex_info);
+		// Reflection decodes both programs; the key also covers the VGT fields in tess.
+		const uint64_t layout_key[] = {vertex_params[0].hash, vertex_params[1].hash,
+		                               uint64_t {sh.m_vgtLsHsConfig & 0xfff00u} << 32u |
+		                                   sh.m_vgtTfParam};
+		const auto [layout, inserted] = m_tess_layouts.try_emplace(
+		    XXH3_64bits(layout_key, sizeof(layout_key)), vertex_info[0].tess);
+		if (inserted) {
+			ShaderRecompiler::AnalyzeTessellationPrograms(vertex_params[0].code,
+			                                              vertex_params[1].code, layout->second);
+			StoreLayout(layout->first, layout->second);
+		}
+		for (auto& stage: vertex_info) {
+			stage.tess = layout->second;
+		}
 	} else {
 		vertex_params[0] = PrepareProgram(vertex_regs, context, user_config, vertex_info[0]);
 	}
-	if (vertex_info[0].logical_stage == ShaderType::Vertex) vertex_info[0].native_draw = native_draw;
+	if (vertex_info[0].logical_stage == ShaderType::Vertex) {
+		vertex_info[0].native_draw = state.native_draw;
+	}
 	if (ahead != nullptr && ahead->reads.Failed()) {
-		return {};
+		return;
 	}
 	const bool mesh_active = vertex_info[0].logical_stage == ShaderType::Mesh;
-	const bool object_primitive_id = context.HasObjectPrimitiveIdOutput();
+	if (!tess_active && !mesh_active) {
+		vertex_info[0].indirect_offsets = state.indirect_offsets;
+		vertex_info[0].indirect_draw    = state.indirect_draw;
+	}
 	if (object_primitive_id) {
-		// CxObjectIdMode: register source plus a 32-bit pipelined primitive-ID addition.
-		EXIT_NOT_IMPLEMENTED(sh.m_paClObjprimIdCntl != 2u || mesh_active || tess_active ||
-		                     !pixel_active || (sh.m_vgtDrawPayloadCntl & 8u) == 0 ||
-		                     user_config.GetPrimType() != Prospero::PrimitiveType::kTriList);
+		// PA_CL_OBJPRIM_ID_CNTL = 2: VGT_OBJECT_ID plus the pipelined 32-bit primitive ID.
+		EXIT_NOT_IMPLEMENTED(sh.m_paClObjprimIdCntl != 2u || !pixel_active ||
+		                     (sh.m_vgtDrawPayloadCntl & 8u) == 0 ||
+		                     (!mesh_active && user_config.GetPrimType() != Prospero::PrimitiveType::kTriList));
 		const auto& target = context.GetRenderTarget(7);
 		EXIT_NOT_IMPLEMENTED(Prospero::ResolveRenderTargetFormat(target.info.format,
 		                                                       target.info.channel_type)
@@ -2727,6 +2605,7 @@ PipelineCache::GraphicsPrograms PipelineCache::GetGraphicsPrograms(
 	if (mesh_active) {
 		EXIT_NOT_IMPLEMENTED(!m_graphics.mesh_shader_enabled);
 		auto& mesh              = vertex_info[0].mesh;
+		mesh.output_primitive_id = object_primitive_id;
 		mesh.host_subgroup_size = m_graphics.subgroup_size;
 		const auto& limits      = m_graphics.mesh_shader_properties;
 		const auto  logical_threads =
@@ -2738,12 +2617,38 @@ PipelineCache::GraphicsPrograms PipelineCache::GetGraphicsPrograms(
 		    mesh.max_vertices > limits.maxMeshOutputVertices ||
 		    mesh.max_primitives > limits.maxMeshOutputPrimitives ||
 		    mesh.lds_size_dwords * sizeof(uint32_t) > limits.maxMeshSharedMemorySize) {
-			EXIT("mesh shader exceeds host limits: threads=%u vertices=%u primitives=%u LDS=%u\n",
-			     host_threads, mesh.max_vertices, mesh.max_primitives, mesh.lds_size_dwords);
+			static std::atomic_bool warned = false;
+			if (!warned.exchange(true, std::memory_order_relaxed)) {
+				Log::WriteToConsoleAndLog(fmt::format(
+				    "Warning: dropping mesh draws the host does not support (shader 0x{:016x}).\n",
+				    vertex_params[0].hash));
+			}
+			return;
+		}
+		// A task shader launches each record's groups and passes its draw parameters in a
+		// payload beside the LDS, the allocation pair and the Layer array; without room for
+		// it, the CPU reads the records.
+		if (state.indirect_draw &&
+		    (mesh.lds_size_dwords + 2u + mesh.max_vertices +
+		     ShaderRecompiler::IR::PushData::MeshTaskPayloadDwordCount) * sizeof(uint32_t) <=
+		        limits.maxMeshPayloadAndSharedMemorySize) {
+			vertex_info[0].indirect_offsets = state.indirect_offsets;
+			vertex_info[0].indirect_draw    = true;
 		}
 	}
 	ShaderParams pixel_params;
 	if (pixel_active) {
+		std::array<Prospero::ColorComponentMapping, RENDER_COLOR_ATTACHMENTS_MAX>
+		    target_export_mapping {};
+		for (uint32_t slot = 0; slot < RENDER_COLOR_ATTACHMENTS_MAX; slot++) {
+			const auto& rt = context.GetRenderTarget(slot);
+			if ((color_output_mask & (1u << slot)) != 0 && rt.base.addr != 0) {
+				target_export_mapping[slot] =
+				    TextureGetRenderTargetFormat(m_graphics, rt.info.format, rt.info.channel_type,
+				                                 rt.info.channel_order)
+				        .export_mapping;
+			}
+		}
 		pixel_params      = PrepareProgram(pixel_regs, sh, target_export_mapping, pixel_info);
 		static const bool quad_enabled = [] {
 			const char* flag = std::getenv("KYTY_PIXEL_QUAD_CORRECT");
@@ -2757,6 +2662,11 @@ PipelineCache::GraphicsPrograms PipelineCache::GetGraphicsPrograms(
 			const auto& rt = context.GetRenderTarget(slot);
 			const auto target_mask = render_target_mask_slot(context.GetRenderTargetMask(), slot);
 			if (rt.base.addr == 0 || target_mask == 0u) continue;
+			if (rt.info.channel_type == Prospero::ChannelType::kUInt) {
+				pixel_info.target_uint_mask |= 1u << export_index;
+			} else if (rt.info.channel_type == Prospero::ChannelType::kSInt) {
+				pixel_info.target_sint_mask |= 1u << export_index;
+			}
 			const auto format = Prospero::ResolveRenderTargetFormat(rt.info.format, rt.info.channel_type);
 			if (format.buffer_format != Prospero::BufferFormat::k11_11_10UNorm) continue;
 			const auto mapping = pixel_info.target_export_mapping[export_index];
@@ -2789,9 +2699,11 @@ PipelineCache::GraphicsPrograms PipelineCache::GetGraphicsPrograms(
 		     (blend.separate_alpha_blend && (BlendFactorIsDualSource(blend.alpha_srcblend) ||
 		                                     BlendFactorIsDualSource(blend.alpha_destblend))));
 		if (pixel_info.dual_source_blending) {
-			// MRT1 supplies the second blend source for target 0.
+			// MRT1 supplies the second blend source for target 0; blended targets are not integer.
 			pixel_info.target_output_mode[1]    = pixel_info.target_output_mode[0];
 			pixel_info.target_export_mapping[1] = pixel_info.target_export_mapping[0];
+			pixel_info.target_uint_mask &= ~2u;
+			pixel_info.target_sint_mask &= ~2u;
 		} else if (blend.enable && !context.GetRenderTarget(0).info.blend_bypass &&
 		           pixel_info.target_output_mode[0] != 0 && pixel_info.target_output_mode[0] != 7 &&
 		           std::all_of(std::begin(pixel_info.target_output_mode) + 1,
@@ -2839,94 +2751,120 @@ PipelineCache::GraphicsPrograms PipelineCache::GetGraphicsPrograms(
 		                     Prospero::IsRectList(user_config.GetPrimType()));
 		last_stage.user_clip_planes = clip_control.user_clip_planes;
 	}
-	uint32_t          push_data_cursor_stage =
-	    mesh_active ? ShaderRecompiler::IR::PushData::MeshDrawDwordCount : 0;
-	GraphicsPrograms       result;
-	if (ahead != nullptr && Common::Experiments::EnvEnabled(Common::Experiments::EnvBit::ProgramLockSplit)) {
+	auto push_data = ShaderRecompiler::IR::PushData::GraphicsWindow(
+	    mesh_active, object_primitive_id, last_stage.user_clip_planes);
+	const auto populate_mrt_mask = [&](const ShaderModule& pixel_module) {
+		for (const auto& output: pixel_module.info.info.outputs) {
+			if (output.kind == ShaderRecompiler::IR::StageOutputKind::Mrt ||
+			    output.kind == ShaderRecompiler::IR::StageOutputKind::ObjectPrimitiveId) {
+				state.mrt_mask |= 1u << output.location;
+			}
+		}
+		state.mrt_mask &= color_output_mask;
+	};
+	const auto clear_stages = [&] {
+		for (auto& stage: vertex_info) {
+			stage.stage = {};
+		}
+		pixel_info.stage = {};
+		state.mrt_mask   = 0;
+	};
+	if (ahead != nullptr &&
+	    Common::Experiments::EnvEnabled(Common::Experiments::EnvBit::ProgramLockSplit)) {
+		const ShaderModule* pixel_module = nullptr;
 		if (pixel_active) {
-			result.pixel = m_program_cache->GetAheadUnlocked(pixel_params, pixel_info,
-			                                                 push_data_cursor_stage, *ahead);
+			pixel_module = GetProgramAheadUnlocked(pixel_params, pixel_info, push_data, *ahead);
 		}
 		if (!ahead->reads.Failed()) {
-			result.vertex[0] = m_program_cache->GetAheadUnlocked(vertex_params[0], vertex_info[0],
-			                                                     push_data_cursor_stage, *ahead);
+			(void)GetProgramAheadUnlocked(vertex_params[0], vertex_info[0], push_data, *ahead);
 		}
-		return ahead->reads.Failed() ? GraphicsPrograms {} : result;
+		if (ahead->reads.Failed()) {
+			clear_stages();
+		} else if (pixel_module != nullptr) {
+			populate_mrt_mask(*pixel_module);
+		}
+		return;
 	}
 	const ProgramLockGuard lock(m_program_lock);
 	if (ahead != nullptr) {
+		const ShaderModule* pixel_module = nullptr;
 		if (pixel_active) {
-			result.pixel =
-			    m_program_cache->GetAhead(pixel_params, pixel_info, push_data_cursor_stage, *ahead);
+			pixel_module = GetProgramAhead(pixel_params, pixel_info, push_data, *ahead);
 		}
 		if (!ahead->reads.Failed()) {
-			result.vertex[0] = m_program_cache->GetAhead(vertex_params[0], vertex_info[0],
-			                                             push_data_cursor_stage, *ahead);
+			(void)GetProgramAhead(vertex_params[0], vertex_info[0], push_data, *ahead);
 		}
-		return ahead->reads.Failed() ? GraphicsPrograms {} : result;
+		if (ahead->reads.Failed()) {
+			clear_stages();
+		} else if (pixel_module != nullptr) {
+			populate_mrt_mask(*pixel_module);
+		}
+		return;
 	}
-	bool build_failed = false;
-	uint32_t push_data_cursor = ShaderRecompiler::IR::PushData::GraphicsDrawDwords(
-	    mesh_active, object_primitive_id, last_stage.user_clip_planes);
-
+	bool                build_failed = false;
+	const ShaderModule* pixel_module = nullptr;
 	if (pixel_active) {
-		result.pixel = m_program_cache->Get(pixel_params, pixel_info, push_data_cursor);
-		build_failed |= !result.pixel;
+		pixel_module = GetProgram(pixel_params, pixel_info, push_data, true);
+		build_failed |= pixel_module == nullptr;
 	}
 	for (uint32_t i = 0; i < (tess_active ? 3u : 1u); i++) {
-		result.vertex[i] = m_program_cache->Get(vertex_params[i], vertex_info[i], push_data_cursor);
-		build_failed |= !result.vertex[i];
+		const auto* vertex_module = GetProgram(vertex_params[i], vertex_info[i], push_data, true);
+		build_failed |= vertex_module == nullptr;
 	}
-	// NHL debugging: an empty vertex[0] tells the draw path to skip the draw.
-	return build_failed ? GraphicsPrograms {} : result;
+	if (build_failed) {
+		// NHL debugging / native-draw fallback: empty vertex_info[0].stage tells the draw path.
+		clear_stages();
+		return;
+	}
+	if (pixel_module != nullptr) {
+		populate_mrt_mask(*pixel_module);
+	}
 }
 
-ShaderProgram PipelineCache::GetComputeProgram(const HW::ComputeShaderInfo& regs,
-                                               const HW::ShaderRegisters&   sh,
-                                               ShaderComputeInputInfo&      input_info,
-                                               ProgramResolution*          ahead) {
+const ShaderModule* PipelineCache::GetComputeProgram(const HW::ComputeShaderInfo& regs,
+                                                     ShaderComputeInputInfo&      input_info) {
 	FrameBreakdown::Timer prep_timer(FrameBreakdown::g_counters.prep_compute_program_ns,
 	                                 FrameBreakdown::DetailEnabled());
-	const ShaderGuestReaderScope reader(ahead != nullptr ? ReadAheadShaderState : nullptr,
-	                                    ahead != nullptr ? &ahead->reads : nullptr);
 	input_info.host_subgroup_size = m_graphics.SupportsComputeWave64() ? 64u : 32u;
-	const auto        params      = PrepareProgram(regs, sh, input_info);
-	// A shader the guest never registered (see PrepareProgram): the dispatch is skipped.
+	const auto params             = PrepareProgram(regs, input_info);
 	if (params.code.empty()) {
-		return {};
+		return nullptr;
 	}
-	if (ahead != nullptr && ahead->reads.Failed()) {
-		return {};
-	}
-	input_info.lds_storage = input_info.lds_size_dwords * 4u >
+	input_info.lds_storage =
+	    input_info.lds_size_dwords * 4u >
 	    m_graphics.GetPhysicalDeviceProperties().limits.maxComputeSharedMemorySize;
-	uint32_t          push_data_cursor = 0;
-	const ProgramLockGuard lock(m_program_lock);
-	if (ahead != nullptr) {
-		return m_program_cache->GetAhead(params, input_info, push_data_cursor, *ahead);
-	}
-	return m_program_cache->Get(params, input_info, push_data_cursor);
+	ShaderRecompiler::IR::PushData::Window push_data;
+	const ProgramLockGuard                 lock(m_program_lock);
+	const auto*                            module = GetProgram(params, input_info, push_data, true);
+	// HW_ID2 reads are translated with the graphics compute queue's values.
+	EXIT_NOT_IMPLEMENTED(module != nullptr && input_info.async_compute &&
+	                     module->info.info.reads_queue_id);
+	return module;
 }
 
-ShaderProgram PipelineCache::GetComputeProgramAhead(const HW::ComputeShaderInfo& regs,
-                                                    const HW::ShaderRegisters& sh,
-                                                    ShaderComputeInputInfo& input_info, ProgramResolution& ahead) {
+const ShaderModule* PipelineCache::GetComputeProgramAhead(const HW::ComputeShaderInfo& regs,
+                                                          ShaderComputeInputInfo&      input_info,
+                                                          ProgramResolution&           ahead) {
 	input_info.host_subgroup_size = m_graphics.SupportsComputeWave64() ? 64u : 32u;
 	const ShaderGuestReaderScope reader(ReadAheadShaderState, &ahead.reads);
-	const auto params = PrepareProgram(regs, sh, input_info);
+	const auto                   params = PrepareProgram(regs, input_info);
 	if (params.code.empty() || ahead.reads.Failed()) {
-		return {};
+		return nullptr;
 	}
-	input_info.lds_storage = input_info.lds_size_dwords * 4u >
+	input_info.lds_storage =
+	    input_info.lds_size_dwords * 4u >
 	    m_graphics.GetPhysicalDeviceProperties().limits.maxComputeSharedMemorySize;
-	uint32_t               push_data_cursor = 0;
-	const ProgramLockGuard lock(m_program_lock);
-	auto program = m_program_cache->GetAhead(params, input_info, push_data_cursor, ahead);
-	return ahead.reads.Failed() ? ShaderProgram {} : program;
-}
-
-bool PipelineStaticParameters::operator==(const PipelineStaticParameters& other) const noexcept {
-	return std::memcmp(this, &other, sizeof(*this)) == 0;
+	ShaderRecompiler::IR::PushData::Window push_data;
+	const ProgramLockGuard                 lock(m_program_lock);
+	const auto* module = GetProgramAhead(params, input_info, push_data, ahead);
+	if (ahead.reads.Failed() || module == nullptr) {
+		return nullptr;
+	}
+	if (input_info.async_compute && module->info.info.reads_queue_id) {
+		ahead.reads.Fail();
+		return nullptr;
+	}
+	return module;
 }
 
 static bool PipelineMemoVerifyEnabled() {
@@ -2937,41 +2875,47 @@ static bool PipelineMemoVerifyEnabled() {
 	return enabled;
 }
 
-PipelineCache::Pipeline& PipelineCache::GetGraphicsPipeline(
-    std::span<const RenderColorInfo> colors, const RenderDepthInfo& depth,
-    std::span<const ShaderVertexInputInfo> vertex_info, CommandBuffer& command,
-    const ShaderPixelInputInfo* ps_input_info, vk::PrimitiveTopology topology,
-    bool primitive_restart_enable, const GraphicsPrograms& programs) {
-	const auto& vs_input_info  = vertex_info.front();
-	const auto& vertex_program = programs.vertex[0];
-	const auto& pixel_program  = programs.pixel;
+PipelineCache::Pipeline& PipelineCache::GetGraphicsPipeline(const CommandBuffer&   command,
+                                                            const DrawRenderState& state,
+                                                            const DrawTargets&     targets) {
+	const auto* colors        = targets.colors;
+	const auto& depth         = targets.depth;
+	const auto  vertex_info   = state.VertexStages();
+	const auto& ps_input_info = state.ps_input_info;
+	const auto& vs_input_info = vertex_info.front();
 	KYTY_PROFILER_BLOCK("PipelineCache::CreatePipeline(Gfx)", profiler::colors::DeepOrangeA200);
 
-	EXIT_IF(colors.size() > RENDER_COLOR_ATTACHMENTS_MAX);
-	EXIT_IF(!vertex_program);
-	const bool ps_active = ps_input_info != nullptr;
-	EXIT_IF(ps_active && !pixel_program);
-	const auto color_count = static_cast<uint32_t>(colors.size());
+	const bool ps_active    = state.ps_active;
+	const bool tessellation = vertex_info.size() == 3;
+	std::array<const ShaderModule*, 4> stages {};
+	for (uint32_t i = 0; i < vertex_info.size(); i++) {
+		stages[i] = vertex_info[i].stage.module;
+	}
+	if (ps_active) {
+		stages[3] = ps_input_info.stage.module;
+	}
+	const bool mesh        = stages[0]->info.stage == ShaderType::Mesh;
+	const auto color_count = targets.color_count;
 
 	auto&             ctx = command.GetRegisters();
 
 	const HW::ModeControl& mc = ctx.GetModeControl();
 
-	const auto vs_id = vertex_program.id;
-	const auto ps_id = ps_active ? pixel_program.id : 0;
+	const auto vs_id = stages[0]->id;
+	const auto ps_id = ps_active ? stages[3]->id : uint64_t {0};
 
 	FrameBreakdown::Timer key_timer(FrameBreakdown::g_pl.key_ns, FrameBreakdown::Verbose());
 	// Copied from a default key: initializing its members one by one (the vertex input arrays alone
 	// are 64 entries) was 1.9% of the execution thread.
 	static const GraphicsPipelineKey default_key {};
 	GraphicsPipelineKey              key = default_key;
-	for (uint32_t i = 0; i < programs.vertex.size(); i++) {
-		key.vertex_shader_ids[i] = programs.vertex[i].id;
+	for (uint32_t i = 0; i < stages.size(); i++) {
+		if (stages[i] != nullptr) {
+			key.stage_ids[i] = stages[i]->id;
+		}
 	}
-	key.ps_shader_id            = ps_id;
-	auto& static_params         = key.static_params;
-	auto& rendering             = key.rendering;
-	rendering.color_count       = 0;
+	auto&    static_params      = key.static_params;
+	auto&    rendering          = key.rendering;
 	uint32_t attachment_samples = 0;
 	for (uint32_t i = 0; i < color_count; i++) {
 		const auto slot = colors[i].target_slot;
@@ -2993,8 +2937,8 @@ PipelineCache::Pipeline& PipelineCache::GetGraphicsPipeline(
 		const auto& rt                        = ctx.GetRenderTarget(colors[i].target_slot);
 		const auto& bc                        = ctx.GetBlendControl(colors[i].target_slot);
 		auto alpha_source = ShaderAlphaBlendSource::None;
-		if (slot == 0 && ps_input_info != nullptr) {
-			alpha_source = ps_input_info->alpha_blend_source;
+		if (slot == 0 && ps_active) {
+			alpha_source = ps_input_info.alpha_blend_source;
 		}
 		static_params.blend_enable[slot] = bc.enable && !rt.info.blend_bypass;
 		if (static_params.blend_enable[slot] && alpha_source == ShaderAlphaBlendSource::None &&
@@ -3041,7 +2985,7 @@ PipelineCache::Pipeline& PipelineCache::GetGraphicsPipeline(
 	const bool with_depth =
 	    depth.desc.view_info.format != vk::Format::eUndefined && static_cast<bool>(depth.image_id);
 	if (with_depth) {
-		const auto aspects       = ImageViewOps::DepthAspectMask(depth.desc.view_info.format);
+		const auto aspects       = depth.desc.view_info.aspect;
 		rendering.depth_format   = aspects & vk::ImageAspectFlagBits::eDepth
 		                               ? depth.desc.view_info.format
 		                               : vk::Format::eUndefined;
@@ -3064,34 +3008,27 @@ PipelineCache::Pipeline& PipelineCache::GetGraphicsPipeline(
 	EXIT_IF(attachment_samples == 0 ||
 	        vulkan_sample_count(attachment_samples) == vk::SampleCountFlagBits {});
 
-	if (ps_active && depth.depth_test_enable && ps_input_info->ps_execute_on_noop) {
-		static std::atomic<uint32_t> log_count {0};
-		if (log_count.fetch_add(1, std::memory_order_relaxed) < 16) {
-			LOGF("Pipeline: temporary: accepting EXEC_ON_NOOP with depth test enabled\n");
-		}
-	}
-
 	const auto& clip_control               = ctx.GetClipControl();
 	static_params.negative_one_to_one      = !clip_control.dx_clip_space;
 	static_params.depth_clip_enable        = clip_control.IsZClipEnabled();
-	static_params.topology                 = topology;
-	static_params.primitive_restart_enable = primitive_restart_enable;
+	static_params.topology                 = state.topology;
+	static_params.primitive_restart_enable = state.primitive_restart_enable;
 	static_params.samples                  = attachment_samples;
 	static_params.sample_shading_enable =
-	    ps_active && attachment_samples > 1 && ps_input_info->ps_sample_shading;
-	if (static_params.sample_shading_enable && !m_graphics.sample_rate_shading_enabled) {
-		EXIT("Pipeline: sample-rate shading is required but unsupported by the host\n");
-	}
+	    ps_active && attachment_samples > 1 && ps_input_info.ps_sample_shading;
 	static_params.alpha_to_coverage_enable = ps_active && ctx.GetShaderRegisters().AlphaToMask();
 	const bool rect_list = Prospero::IsRectList(command.GetUserConfig().GetPrimType());
-	static_params.cull_back  = !rect_list && mc.cull_back;
-	static_params.cull_front = !rect_list && mc.cull_front;
-	static_params.face       = mc.face;
 	static_params.provoking_vtx_last = mc.provoking_vtx_last;
 	static_params.polygon_mode =
-	    ResolvePolygonMode(mc, static_params.cull_front, static_params.cull_back);
+	    ResolvePolygonMode(mc, !rect_list && mc.cull_front, !rect_list && mc.cull_back);
+	if (tessellation) {
+		static_params.patch_control_points = vs_input_info.tess.input_control_points;
+	} else if (!mesh && static_params.topology == vk::PrimitiveTopology::ePatchList) {
+		// Rectangle lists expand through generated tessellation stages.
+		static_params.patch_control_points = 3;
+	}
 
-	if (vs_input_info.stage.program->stage != ShaderType::Mesh) {
+	if (!mesh) {
 		EXIT_IF(vs_input_info.buffers_num < 0 ||
 		        vs_input_info.buffers_num > ShaderVertexInputInfo::RES_MAX ||
 		        vs_input_info.resources_num < 0 ||
@@ -3110,122 +3047,110 @@ PipelineCache::Pipeline& PipelineCache::GetGraphicsPipeline(
 			    .offset = static_cast<uint32_t>(vs_input_info.resources[attribute].Base48() -
 			                                    vs_input_info.buffers[binding].addr),
 			    .binding = static_cast<uint8_t>(binding),
+			    .format  = vs_input_info.resources[attribute].RawFormat(),
 			};
 		}
 	}
 
 	key_timer.Stop();
+	const bool memo_on = Common::RuntimeFlags::Current().pipeline_memo;
 	{
 		FrameBreakdown::Timer lookup_timer(FrameBreakdown::g_pl.lookup_ns, FrameBreakdown::Verbose());
 		FrameBreakdown::VAdd(FrameBreakdown::g_pl.lookups);
-		// A key equal to the previous call's key maps to the previous call's pipeline (the map never changes an
-		// existing entry), so the hash + lookup can be skipped. The compare also feeds the key_repeat counter.
-		const bool memo_on = Common::RuntimeFlags::Current().pipeline_memo;
-		if (m_last_pipeline != nullptr && (memo_on || FrameBreakdown::Verbose()) && key == m_last_key) {
+		if (m_last_pipeline != nullptr && (memo_on || FrameBreakdown::Verbose()) &&
+		    key == m_last_key) {
 			FrameBreakdown::VAdd(FrameBreakdown::g_pl.key_repeats);
 			if (memo_on) {
 				static uint32_t verify_tick = 0;
 				if (PipelineMemoVerifyEnabled() && (++verify_tick & 63u) == 0) {
 					const auto full = m_graphics_pipelines.find(key);
 					FrameBreakdown::VAdd(FrameBreakdown::g_pl.memo_verify);
-					if (full == m_graphics_pipelines.end() || full->second.get() != m_last_pipeline) {
+					if (full == m_graphics_pipelines.end() || &full->second != m_last_pipeline) {
 						FrameBreakdown::VAdd(FrameBreakdown::g_pl.memo_mismatch);
-						std::fprintf(stderr, "NHL27PIPELINE memo mismatch: graphics key (vs=%" PRIu64 " ps=%" PRIu64 ")\n",
-						             vs_id, ps_id);
+						std::fprintf(
+						    stderr,
+						    "NHL27PIPELINE memo mismatch: graphics key (vs=%" PRIu64 " ps=%" PRIu64
+						    ")\n",
+						    vs_id, ps_id);
 						std::fflush(stderr);
 						if (full != m_graphics_pipelines.end()) {
-							m_last_pipeline = full->second.get();
+							m_last_pipeline = &full->second;
 						}
 					}
 				}
 				return *m_last_pipeline;
 			}
 		}
-		if (auto iter = m_graphics_pipelines.find(key); iter != m_graphics_pipelines.end()) {
-			if (memo_on || FrameBreakdown::Verbose()) {
-				m_last_key      = key;
-				m_last_pipeline = iter->second.get();
-			}
-			return *iter->second;
+	}
+	auto [iter, inserted] = m_graphics_pipelines.try_emplace(key);
+	auto& pipeline        = iter->second;
+	if (!inserted) {
+		if (memo_on || FrameBreakdown::Verbose()) {
+			m_last_key      = key;
+			m_last_pipeline = &pipeline;
 		}
+		return pipeline;
 	}
 
 	if (graphics_debug_dump_enabled()) {
 		ShaderDbgDumpInputInfo(vs_input_info);
 		if (ps_active) {
-			ShaderDbgDumpInputInfo(*ps_input_info);
+			ShaderDbgDumpInputInfo(ps_input_info);
 		}
-		LOGF("PipelineTrace: shader modules VS=%" PRIu64 " module=%p PS=%" PRIu64 " module=%p\n",
-		     vs_id, static_cast<void*>(vertex_program.module), ps_id,
-		     static_cast<void*>(pixel_program.module));
 	}
 
-	auto cached = std::make_unique<Pipeline>();
-	LogPipelineTrace("CreatePipelineInternal begin", vs_id, ps_id);
 	{
 		Common::DebugCounters::ScopedTimer timer(Common::DebugCounters::Counter::PipelinesCreated,
 		                                         Common::DebugCounters::Counter::PipelineCreateNs,
 		                                         Common::DebugCounters::Peak::PipelineCreateNs);
-		CreatePipelineInternal(m_graphics, *cached, rendering, key.vertex_input, vertex_info,
-		                       ps_input_info, programs, static_params, m_driver_cache);
+		CreatePipelineInternal(m_graphics, pipeline, key, stages, m_driver_cache);
 	}
-	LogPipelineTrace("CreatePipelineInternal done", vs_id, ps_id);
-	m_unsaved_pipelines.fetch_add(1, std::memory_order_relaxed);
-
-	EXIT_NOT_IMPLEMENTED(cached->pipeline == nullptr);
-	EXIT_NOT_IMPLEMENTED(cached->pipeline_layout == nullptr);
-
-	RecordGraphicsPipeline(key, vertex_info, ps_input_info);
-	auto [iter, inserted] = m_graphics_pipelines.emplace(std::move(key), std::move(cached));
-	EXIT_IF(!inserted);
+	if (memo_on || FrameBreakdown::Verbose()) {
+		m_last_key      = key;
+		m_last_pipeline = &pipeline;
+	}
+	StorePipeline(key);
+	RecordGraphicsPipeline(key, vertex_info, ps_active ? &ps_input_info : nullptr);
 	CheckpointDriverCache();
 
-	return *iter->second;
+	return pipeline;
 }
 
-PipelineCache::Pipeline&
-PipelineCache::GetComputePipeline(const ShaderComputeInputInfo& input_info,
-                                  const ShaderProgram&          compute_program) {
+PipelineCache::Pipeline& PipelineCache::GetComputePipeline(const ShaderComputeInputInfo& input_info) {
 	KYTY_PROFILER_BLOCK("PipelineCache::CreatePipeline(Compute)", profiler::colors::RedA100);
 
-	EXIT_IF(!compute_program);
+	const auto& module = *input_info.stage.module;
 
 	FrameBreakdown::VAdd(FrameBreakdown::g_pl.cs_lookups);
-	if (m_last_compute_id == compute_program.id) {
+	if (m_last_compute_id == module.id) {
 		FrameBreakdown::VAdd(FrameBreakdown::g_pl.cs_repeats);
 	}
-	m_last_compute_id = compute_program.id;
-	if (auto iter = m_compute_pipelines.find(compute_program.id);
-	    iter != m_compute_pipelines.end()) {
-		return *iter->second;
+	m_last_compute_id = module.id;
+
+	auto [iter, inserted] = m_compute_pipelines.try_emplace(module.id);
+	auto& pipeline        = iter->second;
+	if (!inserted) {
+		return pipeline;
 	}
 
 	if (graphics_debug_dump_enabled()) {
 		ShaderDbgDumpInputInfo(input_info);
 	}
 
-	auto cached = std::make_unique<Pipeline>();
 	{
 		Common::DebugCounters::ScopedTimer timer(Common::DebugCounters::Counter::PipelinesCreated,
 		                                         Common::DebugCounters::Counter::PipelineCreateNs,
 		                                         Common::DebugCounters::Peak::PipelineCreateNs);
-		CreatePipelineInternal(m_graphics, *cached, input_info, compute_program.module,
-		                       m_driver_cache);
+		CreatePipelineInternal(m_graphics, pipeline, module, m_driver_cache);
 	}
-	m_unsaved_pipelines.fetch_add(1, std::memory_order_relaxed);
-
-
-	EXIT_NOT_IMPLEMENTED(cached->pipeline == nullptr);
-	EXIT_NOT_IMPLEMENTED(cached->pipeline_layout == nullptr);
-
-if (m_record != nullptr && m_record->IsOpen() && m_program_cache->replaying == nullptr) {
-        const auto ordinal = m_program_cache->Ordinal(compute_program.id);
-        if (ordinal != PipelineRecord::NoProgram) m_record->AppendComputePipeline({ordinal, input_info});
-    }
-    auto [iter, inserted] = m_compute_pipelines.emplace(compute_program.id, std::move(cached));
-	EXIT_IF(!inserted);
+	if (m_record != nullptr && m_record->IsOpen() && m_replaying == nullptr) {
+		const auto ordinal = RecordOrdinal(module.id);
+		if (ordinal != PipelineRecord::NoProgram) {
+			m_record->AppendComputePipeline({ordinal, input_info});
+		}
+	}
 	CheckpointDriverCache();
 
-	return *iter->second;
+	return pipeline;
 }
 } // namespace Libs::Graphics

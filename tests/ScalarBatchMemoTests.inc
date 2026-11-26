@@ -54,7 +54,7 @@ void TestScalarBatchMemoCaptureHitAndFlagFlip() {
     memory.component_index = i;
     plan.memory_info.push_back(memory);
     auto& read = plan.value_storage.emplace_back(ValueOpcode::LoadAddressU32);
-    read.SetFlags(MemoryFlags{.index = i, .pc = 0x40u});
+    read.SetFlags(MemoryFlags{.index = i, .pc = first->Flags<MemoryFlags>().pc});
     read.SetArg(0, Value(handle)); read.SetArg(1, Value(0u));
     read.SetArg(2, Value(0u)); read.SetArg(3, Value(true));
     plan.srt_reads.push_back({Value(&read), i});

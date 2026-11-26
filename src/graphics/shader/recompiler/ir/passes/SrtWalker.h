@@ -3,6 +3,7 @@
 
 #include "graphics/shader/recompiler/ir/ShaderIR.h"
 
+#include <algorithm>
 #include <array>
 #include <span>
 #include <utility>
@@ -14,12 +15,12 @@ class Value;
 struct ResourceSpecializationCache;
 struct ResourceDelta;
 
-using SrtMemoryReader = bool (*)(void* userdata, uint64_t address, std::span<uint32_t> values);
+using SrtMemoryReader     = bool (*)(void* userdata, uint64_t address, std::span<uint32_t> values);
 using SrtUserDataObserver = void (*)(void* userdata, uint32_t index);
 
-// Optional per-evaluation diagnostics; no global atomics on the recording/replay path.
 // Image descriptors at base + first + k * step, k < count, within size bytes that a sampled
-// root selects by GPU-computed byte offset. The 1.5 passes never request a resident heap.
+// root selects by GPU-computed byte offset. The host keeps them resident instead of
+// materializing them.
 struct ImageHeapRequest {
 	uint64_t             base  = 0;
 	uint64_t             size  = 0;
@@ -44,13 +45,14 @@ protected:
 	~ImageHeapSource() = default;
 };
 
+// Optional per-evaluation diagnostics; no global atomics on the recording/replay path.
 struct SrtEvaluationCounts {
-	uint64_t recursive_ops = 0;
-	uint64_t tape_ops = 0;
+	uint64_t recursive_ops      = 0;
+	uint64_t tape_ops           = 0;
 	uint64_t cfg_schedule_steps = 0;
 	uint64_t scalar_batch_words = 0;
 	uint64_t cfg_gather_eligible = 0;
-	uint64_t cfg_gather_hits = 0;
+	uint64_t cfg_gather_hits    = 0;
 };
 
 // Optional per-phase CPU timing of MaterializeResources (diagnostics and replay benchmarks).
@@ -73,18 +75,18 @@ struct SrtRuntime {
 	// Independent from userdata, which belongs to the memory-reader callbacks.
 	SrtUserDataObserver       observe_user_data = nullptr;
 	void*                     user_data_observer_userdata = nullptr;
-	SrtEvaluationCounts* evaluation_counts = nullptr;
+	SrtEvaluationCounts*      evaluation_counts = nullptr;
 	// Optional completed-span capabilities: false performs no reads, transfers,
 	// faults or observations; true is equivalent to successful ordered reads of
 	// every requested DWORD in that reader domain. These share reader userdata.
-	SrtMemoryReader try_read_memory_span = nullptr;
-	SrtMemoryReader try_read_specialization_span = nullptr;
+	SrtMemoryReader           try_read_memory_span = nullptr;
+	SrtMemoryReader           try_read_specialization_span = nullptr;
 	// Owned by the immutable shader-plan entry. Derived metadata only; never skips reads.
 	ResourceSpecializationCache* specialization_cache = nullptr;
 	// KYTY_SRT_COMPILED: false for frozen/recorded readers whose request granularity matters.
-	bool allow_compiled = true;
+	bool                      allow_compiled = true;
 	// Owned by the immutable shader-plan entry (KYTY_SRT_COMPILED): per-program previous outputs.
-	ResourceDelta* delta = nullptr;
+	ResourceDelta*            delta = nullptr;
 	uint64_t                  indirect_args_address = 0;
 	ImageHeapSource*          image_heap            = nullptr;
 };
@@ -111,9 +113,70 @@ void SetDirectSrtReadsOverride(int value);
 
 bool ValidateRuntimeValue(const ResourcePlan& program, Value value,
                           RuntimeValueType type = RuntimeValueType::Any);
-void CompileSrtWalker(ResourcePlan& program);
+// Uniform across a compute wave, including values derived from its workgroup ID.
+// This does not imply that the host can evaluate the value.
+bool ValidateWaveUniformValue(const ResourcePlan& program, Value value);
+// Compiles the plan's x86 walker. Without values it walks the plan's resources; otherwise it
+// only evaluates the values, with every block reachable.
+void CompileSrtWalker(ResourcePlan& plan, std::span<const Value> values = {});
+// Compiles the resource-refresh fast path only when the experiment is enabled.
+void CompileResourceSrtWalker(ResourcePlan& plan);
 // Uses the strict reader for values that affect shader specialization.
 SrtRuntime CleanRuntime(SrtRuntime runtime);
+// Runs the walker. flat receives the scalar reads of reachable blocks and reads, when non-null,
+// one DWORD range per guest load. False when a reachable read is unknown.
+bool WalkSrt(const ResourcePlan& plan, const SrtRuntime& runtime, std::vector<uint32_t>& flat,
+             std::vector<std::pair<uint64_t, uint64_t>>* reads);
+// Results of the last walk; false when unknown.
+bool WalkedValue(const ResourcePlan& plan, Value value, uint32_t& result);
+bool WalkedDescriptor(const ResourcePlan& plan, uint32_t source, DescriptorValue& result);
+bool WalkedActive(const ResourcePlan& plan, uint32_t source);
+bool WalkedImageActive(const ResourcePlan& plan, uint32_t image);
+// Length of the guest load at rip if it belongs to the walker running on this thread, else 0.
+// The exception handler completes such a load from the backing, else as a zero read.
+uint32_t SrtWalkerLoadLength(uint64_t rip);
+
+// Nonnegative affine coefficients: element zero is constant, remaining elements are
+// caller-selected leaves. Runtime range proofs must additionally exclude U32 wrap.
+template <size_t Size>
+std::optional<std::array<uint64_t, Size>> AffineIndex(
+    Value value, const auto& resolve, const auto& leaf, uint32_t depth = 0) {
+	value = resolve(value);
+	if (depth > 32u || value.GetType() != Type::U32) return {};
+	std::array<uint64_t, Size> result {};
+	if (value.IsImmediate()) {
+		result[0] = value.U32();
+		return result;
+	}
+	if (const auto index = leaf(value)) {
+		result[*index] = 1u;
+		return result;
+	}
+	const auto* inst = value.TryInstruction();
+	if (inst == nullptr) return {};
+	const auto op = inst->GetOpcode();
+	if (op != ValueOpcode::IAdd32 && op != ValueOpcode::IMul32 &&
+	    op != ValueOpcode::ShiftLeftLogical32) return {};
+	auto left = AffineIndex<Size>(inst->Arg(0), resolve, leaf, depth + 1u);
+	auto right = AffineIndex<Size>(inst->Arg(1), resolve, leaf, depth + 1u);
+	if (!left || !right) return {};
+	const auto constant = [](const auto& coefficients) {
+		return std::ranges::all_of(std::span(coefficients).subspan(1u),
+		                          [](uint64_t coefficient) { return coefficient == 0u; });
+	};
+	if (op == ValueOpcode::IMul32 && !constant(*right)) std::swap(left, right);
+	if (op != ValueOpcode::IAdd32 && !constant(*right)) return {};
+	if (op == ValueOpcode::ShiftLeftLogical32) {
+		if ((*right)[0] >= 32u) return {};
+		(*right)[0] = uint64_t {1} << (*right)[0];
+	}
+	for (size_t index = 0; index < Size; ++index) {
+		(*left)[index] = op == ValueOpcode::IAdd32
+		    ? (*left)[index] + (*right)[index] : (*left)[index] * (*right)[0];
+		if ((*left)[index] > UINT32_MAX) return {};
+	}
+	return left;
+}
 
 // KYTY_SRT_TAPE counters (GPU thread; relaxed atomics).
 struct SrtTapeStats {
@@ -176,7 +239,7 @@ void SrtCompiledCountDesc(uint64_t reuse, uint64_t eval, uint64_t skipped);
 void SrtCompiledCountMask(bool first, bool images, bool samplers, bool buffer_fmt, bool buffer_addr,
                           bool buffer_size, bool flat, bool user_data);
 void SrtCompiledCountVerify(bool mismatch);
-const char*  SrtTapeRejectName(size_t reason);
+const char* SrtTapeRejectName(size_t reason);
 
 // One memoized evaluation session shared by the entire shader resource refresh.
 class SrtWalker {
@@ -192,10 +255,14 @@ public:
 	bool EvaluateDescriptor(uint32_t source, DescriptorValue& result);
 	// Refreshes reachable scalar reads and active descriptor sources in one walk.
 	bool RefreshFlatBuffer(std::vector<uint32_t>& flat);
+	bool IsSourceActive(uint32_t source) const;
+	bool IsImageActive(uint32_t image) const;
 
 private:
 	static ResourcePlan::EvaluationContext& AcquireContext(const ResourcePlan& program);
 	static float Float32(uint64_t bits);
+	void InitActiveImages();
+	void ActivateImages(const ResourceBlock& block);
 	bool EvaluateWide(Value value, uint64_t& result);
 	bool Arg(const Inst& inst, size_t index, uint64_t& result);
 	bool EvaluatePhi(const Inst& inst, uint64_t& result);
@@ -231,36 +298,38 @@ private:
 	                       std::vector<uint64_t>& values, bool cfg);
 
 	const ResourcePlan&              m_program;
-	SrtRuntime                      m_runtime;
+	SrtRuntime                       m_runtime;
 	std::span<const uint8_t>         m_clean_flat_slots;
-	SrtWalker*                      m_clean_evaluator = nullptr;
-	Value                           m_active_mask;
+	SrtWalker*                       m_clean_evaluator = nullptr;
+	Value                            m_active_mask;
 	// Set once a direct refresh filled the flat buffer; descriptor words copy it directly.
-	const std::vector<uint32_t>*    m_direct_flat = nullptr;
+	const std::vector<uint32_t>*     m_direct_flat = nullptr;
 	// When set, only these flat slots were filled by the direct refresh.
-	const std::vector<uint8_t>*     m_direct_filled = nullptr;
-	bool                            m_skip_tape = false;
-	bool                            m_cfg_verifying = false;
-	bool                            m_cfg_tape_enabled = false;
-	bool                            m_cfg_schedule_enabled = false;
-	bool                            m_scalar_batch_enabled = false;
-	bool                            m_cfg_gather_enabled = false;
-	bool                            m_cfg_trace_enabled = false;
-	bool                            m_source_reuse_enabled = false;
-	bool                            m_compiled_enabled = false;
+	const std::vector<uint8_t>*      m_direct_filled = nullptr;
+	bool                             m_skip_tape = false;
+	bool                             m_cfg_verifying = false;
+	bool                             m_cfg_tape_enabled = false;
+	bool                             m_cfg_schedule_enabled = false;
+	bool                             m_scalar_batch_enabled = false;
+	bool                             m_cfg_gather_enabled = false;
+	bool                             m_cfg_trace_enabled = false;
+	bool                             m_source_reuse_enabled = false;
+	bool                             m_compiled_enabled = false;
 	// Set while a CFG refresh records its trace; cleared by anything the replay cannot reproduce.
-	bool                            m_cfg_trace_recording = false;
+	bool                             m_cfg_trace_recording = false;
 	// 0 = not ready, 1 = marked by the recording DFS / trace replay, >= 2 = compiled Gather step id + 2.
-	std::vector<uint32_t>           m_cfg_gather_ready_sources;
+	std::vector<uint32_t>            m_cfg_gather_ready_sources;
+	// Per-image activity for plans with control flow; empty when all images are active.
+	std::vector<uint8_t>             m_active_images;
 	// Set by a compiled refresh that completed, cleared at the start of the next RefreshFlatBuffer:
 	// the evaluator mode (-1 none, 0 ordinary without clean partner, 1 ordinary with clean partner,
 	// 2 the clean partner of a mode-1 walker), the tape that refresh executed and the CFG program.
-	int                             m_served_mode = -1;
-	const ResourcePlan::SrtTape*    m_served_tape = nullptr;
-	ResourcePlan::CompiledSrt*      m_served_cfg  = nullptr;
-	uint64_t                        m_memo_skipped = 0;
-	uint64_t                        m_desc_reuse = 0, m_desc_eval = 0;
-	uint64_t                        m_cycle_count = 0;
+	int                              m_served_mode = -1;
+	const ResourcePlan::SrtTape*     m_served_tape = nullptr;
+	ResourcePlan::CompiledSrt*       m_served_cfg  = nullptr;
+	uint64_t                         m_memo_skipped = 0;
+	uint64_t                         m_desc_reuse = 0, m_desc_eval = 0;
+	uint64_t                         m_cycle_count = 0;
 	ResourcePlan::EvaluationContext& m_context;
 };
 

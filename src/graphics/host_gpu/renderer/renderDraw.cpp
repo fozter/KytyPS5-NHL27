@@ -75,12 +75,12 @@ std::pair<int32_t, uint32_t> ResolveDrawOffsets(uint32_t index_offset,
 	                                           const ShaderVertexInputInfo& vs_input_info) {
 	auto     vertex_offset   = static_cast<int32_t>(index_offset);
 	uint32_t instance_offset = 0;
-	if (!vs_input_info.fetch_embedded) {
+	if (!vs_input_info.has_dynamic_vertex_fetch) {
 		return {vertex_offset, instance_offset};
 	}
 
 	EXIT_IF(!vs_input_info.stage);
-	const auto& program   = *vs_input_info.stage.program;
+	const auto& program   = vs_input_info.stage.module->info;
 	const auto& resources = *vs_input_info.stage.resources;
 	if (index_offset == 0 &&
 	    program.info.vertex_offset_sgpr >= static_cast<int32_t>(program.user_data_base)) {
@@ -130,9 +130,8 @@ static const char* RenderColorTypeName(const RenderColorInfo& color) {
 	return color.image_id ? "RenderTexture" : "NoColorOutput";
 }
 
-static void LogFramebufferSkip(const char* draw_name, const RenderColorInfo& color,
-                               const RenderDepthInfo& depth, const CommandBuffer& buffer,
-                               uint32_t index_count, uint32_t flags) {
+static void LogFramebufferSkip(const char* draw_name, const RenderDepthInfo& depth,
+                               const CommandBuffer& buffer, uint32_t index_count, uint32_t flags) {
 	const auto& ctx  = buffer.GetRegisters();
 	const auto& ucfg = buffer.GetUserConfig();
 	if (!graphics_debug_dump_enabled()) {
@@ -144,16 +143,13 @@ static void LogFramebufferSkip(const char* draw_name, const RenderColorInfo& col
 		return;
 	}
 
-	LOGF(
-	    "DrawFramebufferSkip[%u]: %s color=%s color_addr=0x%010" PRIx64 " color_size=0x%016" PRIx64
-	    " color_image=%s depth_format=%s depth_image=%s depth_vaddr_num=%d target_mask=0x%08" PRIx32
-	    " prim=%u index_count=%u flags=0x%08" PRIx32 "\n",
-	    log_id, draw_name, RenderColorTypeName(color), color.desc.info.data.address,
-	    color.desc.info.data.size, color.image_id ? "yes" : "no",
-	    vk::to_string(depth.desc.view_info.format).c_str(), depth.image_id ? "yes" : "no",
-	    static_cast<int>(!depth.desc.info.data.Empty()) +
-	        static_cast<int>(depth.desc.info.HasStencil()),
-	    ctx.GetRenderTargetMask(), static_cast<uint32_t>(ucfg.GetPrimType()), index_count, flags);
+	LOGF("DrawFramebufferSkip[%u]: %s depth_format=%s depth_image=%s depth_vaddr_num=%d "
+	     "target_mask=0x%08" PRIx32 " prim=%u index_count=%u flags=0x%08" PRIx32 "\n",
+	     log_id, draw_name, vk::to_string(depth.desc.view_info.format).c_str(),
+	     depth.image_id ? "yes" : "no",
+	     static_cast<int>(!depth.desc.info.data.Empty()) +
+	         static_cast<int>(depth.desc.info.HasStencil()),
+	     ctx.GetRenderTargetMask(), static_cast<uint32_t>(ucfg.GetPrimType()), index_count, flags);
 }
 
 static void LogMrtState(const char* draw_name, const CommandBuffer& buffer,
@@ -220,7 +216,7 @@ static void LogDrawTargetState(const char* draw_name, const RenderColorInfo& col
 	const auto& dc             = ctx.GetDepthControl();
 	const auto& vp             = ctx.GetScreenViewport();
 	const auto& vp0            = vp.viewports[0];
-	const auto& ps_resources   = ps_input_info.stage.program->info;
+	const auto& ps_resources   = ps_input_info.stage.module->info.info;
 	const auto  sampled_images = std::count_if(
 	    ps_resources.images.begin(), ps_resources.images.end(), [](const auto& image) {
 		    return image.resource_class == ShaderRecompiler::IR::ImageResourceClass::Sampled;
@@ -344,7 +340,7 @@ static void UpdateGraphicsDynamicState(const CommandBuffer& buffer, DynamicState
 	const auto& ctx = buffer.GetRegisters();
 	const auto&        vp  = ctx.GetScreenViewport();
 	const vk::Extent2D framebuffer_extent {rendering.width, rendering.height};
-	const auto& outputs = vs_input_info.stage.program->info.outputs;
+	const auto& outputs = vs_input_info.stage.module->info.info.outputs;
 	const bool  indexed_viewports =
 	    std::any_of(outputs.begin(), outputs.end(), [](const auto& output) {
 		    return output.kind == ShaderRecompiler::IR::StageOutputKind::ViewportIndex;
@@ -427,6 +423,20 @@ static void UpdateGraphicsDynamicState(const CommandBuffer& buffer, DynamicState
 		dynamic_state.SetDepthBias(constant_factor, poly_offset.clamp, slope_factor);
 	}
 
+	// Rect lists are drawn without culling.
+	vk::CullModeFlags cull_mode {};
+	if (!Prospero::IsRectList(buffer.GetUserConfig().GetPrimType())) {
+		if (mode.cull_front) {
+			cull_mode |= vk::CullModeFlagBits::eFront;
+		}
+		if (mode.cull_back) {
+			cull_mode |= vk::CullModeFlagBits::eBack;
+		}
+	}
+	dynamic_state.SetCullMode(cull_mode);
+	dynamic_state.SetFrontFace(mode.face ? vk::FrontFace::eClockwise
+	                                     : vk::FrontFace::eCounterClockwise);
+
 	dynamic_state.SetStencilTestEnabled(depth.stencil_test_enable);
 	if (depth.stencil_test_enable) {
 		const auto& front = depth.stencil_front;
@@ -437,17 +447,6 @@ static void UpdateGraphicsDynamicState(const CommandBuffer& buffer, DynamicState
 		dynamic_state.SetStencilWriteMasks(front.writeMask, back.writeMask);
 		dynamic_state.SetStencilReferences(front.reference, back.reference);
 	}
-
-#if defined(__APPLE__)
-	// MoltenVK has no VK_EXT_color_write_enable; the pipeline is created without the
-	// eColorWriteEnableEXT dynamic state and relies on the static colorWriteMask instead.
-#else
-	vk::Bool32 enable[RENDER_COLOR_ATTACHMENTS_MAX] = {};
-	for (uint32_t slot = 0; slot < rendering.num_color_attachments; slot++) {
-		enable[slot] = rendering.color_attachments[slot].image_view != nullptr;
-	}
-	dynamic_state.SetColorWriteEnables(std::span {enable}.first(rendering.num_color_attachments));
-#endif
 }
 
 static bool DrawHasValidVertexShader(const HW::Shader& sh_ctx) {
@@ -456,30 +455,6 @@ static bool DrawHasValidVertexShader(const HW::Shader& sh_ctx) {
 	return vs.es_regs.data_addr != 0;
 }
 
-static bool PixelShaderHasDepthOrCoverageSideEffects(const HW::ShaderRegisters& sh_regs) {
-	const auto& db = sh_regs.db_shader_control;
-	return db.shader_kill_enable || db.shader_z_export_enable || db.shader_mask_export_enable ||
-	       db.shader_dual_export_enable || db.shader_execute_on_noop || sh_regs.AlphaToMask();
-}
-
-// RenderExecutor::AcquireDrawRenderState() restores each member: keep it in sync.
-struct DrawRenderState {
-	std::span<const ShaderVertexInputInfo> VertexStages() const {
-		return {vertex_info.data(), programs.VertexStageCount()};
-	}
-
-	RenderDepthInfo       depth_info;
-	RenderColorInfo       color_info[RENDER_COLOR_ATTACHMENTS_MAX] = {};
-	uint32_t              color_count                              = 0;
-	bool                  ps_active                                = true;
-	std::array<ShaderVertexInputInfo, 3> vertex_info;
-	ShaderPixelInputInfo  ps_input_info;
-	PipelineCache::GraphicsPrograms programs;
-	// The targets of the draw: color_info and depth_info, or those of the render target memo
-	// when the draw reuses the targets of the draw before.
-	RenderColorInfo* colors = color_info;
-	RenderDepthInfo* depth  = &depth_info;
-};
 static_assert(std::is_trivially_destructible_v<DrawRenderState>);
 
 struct RenderExecutor::DrawRenderStorage {
@@ -493,9 +468,6 @@ static void ValueInitialize(T& object) {
 	::new (static_cast<void*>(std::addressof(object))) T {};
 }
 
-// A draw state is 36 KB, 30 KB of it the input infos of the three vertex stages, and
-// value-initializing one on the stack took ~0.6 us per draw. Reuse one state and restore its
-// value-initialized contents, skipping the tessellation stages when no draw wrote them.
 // A resolution ahead of execution (see ResolveDrawAhead): the draw state with its shader
 // programs, the storage their stages point to, and whether the execution thread still uses it.
 struct RenderExecutor::ResolvedDraw {
@@ -504,11 +476,6 @@ struct RenderExecutor::ResolvedDraw {
 	std::atomic_bool  busy {false};
 };
 
-// A resolver that gets this far ahead of the execution thread waits for the oldest resolution to be
-// released. Each resolution is about 38 KB: 320 of them (12 MB) did not stay in cache or in the TLB's
-// reach, and the execution thread read them cold (paused in-boot A/B, 48 per draw resolver instead of
-// 160: draw -1.2%, dispatch -1.9%). In play the resolvers need the slack: at 48 the execution thread
-// waited for them (idle 163 vs 94 ms/s, about -6% fps); 96 did not (idle 171 vs 212 ms/s).
 struct RenderExecutor::ResolvedDrawRing {
 	static constexpr size_t Size = 192;
 
@@ -521,7 +488,6 @@ void RenderExecutor::PrefetchResolvedDraw(const ResolvedDraw* resolved, int step
 	if (step != 0) {
 		return;
 	}
-	// The parts of the draw state the execution thread reads first (the state is 36 KB).
 	const auto lines = [](const void* data, size_t bytes) {
 		const auto* p = static_cast<const char*>(data);
 		for (size_t at = 0; at < bytes; at += 64) {
@@ -529,9 +495,6 @@ void RenderExecutor::PrefetchResolvedDraw(const ResolvedDraw* resolved, int step
 		}
 	};
 	const auto& state = resolved->storage.state;
-	lines(&state.programs, sizeof(state.programs));
-	lines(&state.depth_info, sizeof(state.depth_info));
-	lines(&state.color_info[0], std::min(sizeof(state.color_info), size_t {1024}));
 	lines(&state.vertex_info[0], std::min(sizeof(state.vertex_info[0]), size_t {1024}));
 	lines(&state.ps_input_info, std::min(sizeof(state.ps_input_info), size_t {512}));
 }
@@ -540,28 +503,12 @@ void RenderExecutor::ReleaseResolvedDraw(ResolvedDraw* resolved) noexcept {
 	resolved->busy.store(false, std::memory_order_release);
 }
 
-// The render targets the last draw acquired. Nearly every draw renders to the targets of the
-// draw before it, with the same target registers, and acquiring them again repeats the same
-// lookups (image discovery, color metadata, attachment views, HTile state) with the same results.
-// A draw reuses them while nothing those lookups depend on can have changed:
-//  - only draws executed since the targets were acquired: any other operation and any
-//    submission invalidate them, so no guest-visible effect let the guest write in between;
-//  - the target registers and the slice offset are the same;
-//  - no image was registered or unregistered, and each target image (and stencil association)
-//    still has the tracking, dirty and ownership state the acquisition left it in;
-//  - no work wrote cached buffers since, and no page of the color/HTile metadata became CPU
-//    dirty. The guest writes metadata through the GPU; a CPU write between two draws would need
-//    the GPU to wait for it (WAIT_REG_MEM), and the first operation after a wait invalidates the
-//    targets too.
-// Draws with depth or stencil clears are not reused. Image layout transitions, attachment
-// layouts and binding state are still set by every draw.
 struct RenderExecutor::RenderTargetMemo {
 	struct MetadataEpoch {
 		GuestRange range;
 		uint64_t   epoch = 0;
 	};
 
-	// Registers ResolveRenderColorTarget() and ResolveRenderDepthTarget() read.
 	uint64_t                                                   context_id   = 0;
 	uint32_t                                                   mrt_mask     = 0;
 	uint32_t                                                   slice_offset = 0;
@@ -573,15 +520,11 @@ struct RenderExecutor::RenderTargetMemo {
 	uint8_t                                                    stencil_clear = 0;
 	bool                                                       depth_wanted  = false;
 
-	// A draw captured its registers and is acquiring its targets.
-	bool pending = false;
-	// The outputs below are the targets of the last draw.
+	bool                                                           pending              = false;
 	bool                                                           valid                = false;
 	uint64_t                                                       tick                 = 0;
 	uint64_t                                                       image_set_epoch      = 0;
 	uint64_t                                                       gpu_write_generation = 0;
-	// The image and CPU-dirty epochs when the images and metadata below were last found current:
-	// while neither moved, they still are (no image state or page changed since).
 	bool                                                           verified             = false;
 	uint64_t                                                       verified_texture_epoch = 0;
 	uint64_t                                                       verified_cpu_epoch     = 0;
@@ -653,19 +596,18 @@ bool RenderExecutor::RenderTargetMemoCurrent() {
 	    memo.gpu_write_generation != m_context.GetBufferCache().GpuWriteGeneration()) {
 		return false;
 	}
-	// Read before the checks: a change during them moves an epoch, and the next call checks again.
 	const auto texture_epoch = g_texture_epoch.load(std::memory_order_acquire);
 	const auto cpu_epoch     = RegionManager::CpuDirtyEpoch();
-	// KYTY_RT_MEMO_VERIFY=1 checks the images and metadata anyway and exits if they changed.
 	static const bool verify = std::getenv("KYTY_RT_MEMO_VERIFY") != nullptr;
-	const bool        unchanged =
-	    memo.verified && memo.verified_texture_epoch == texture_epoch && memo.verified_cpu_epoch == cpu_epoch;
+	const bool unchanged = memo.verified && memo.verified_texture_epoch == texture_epoch &&
+	                       memo.verified_cpu_epoch == cpu_epoch;
 	if (unchanged && !verify) {
 		return true;
 	}
 	const auto stale = [&](const char* what) {
 		if (unchanged) {
-			EXIT("render target memo: %s changed with the image and CPU-dirty epochs unchanged\n", what);
+			EXIT("render target memo: %s changed with the image and CPU-dirty epochs unchanged\n",
+			     what);
 		}
 		return false;
 	};
@@ -691,7 +633,7 @@ bool RenderExecutor::RenderTargetMemoCurrent() {
 }
 
 bool RenderExecutor::TryReuseRenderTargets(const HW::Context& hw, uint32_t mrt_mask,
-                                           uint32_t slice_offset, DrawRenderState& state) {
+                                           uint32_t slice_offset, DrawTargets& targets) {
 	if (m_render_target_memo == nullptr || !m_render_target_memo->valid) {
 		return false;
 	}
@@ -699,12 +641,7 @@ bool RenderExecutor::TryReuseRenderTargets(const HW::Context& hw, uint32_t mrt_m
 	if (memo.mrt_mask != mrt_mask || memo.slice_offset != slice_offset) {
 		return false;
 	}
-	// Operations with the same context snapshot have the same registers.
 	if (m_context_id == 0 || memo.context_id != m_context_id) {
-		// The depth bounds only set dynamic state: draws that differ in them (a deferred light
-		// each) reuse the targets and take the bounds below.
-		// Neither do the depth and stencil test controls, as long as the draw still wants a
-		// depth/stencil target: they are refreshed below (layouts follow per draw).
 		const float depth_clear = hw.GetDepthClearValue();
 		if (memo.target_mask != hw.GetRenderTargetMask() ||
 		    !SameBytes(memo.depth, hw.GetDepthRenderTarget()) ||
@@ -725,19 +662,17 @@ bool RenderExecutor::TryReuseRenderTargets(const HW::Context& hw, uint32_t mrt_m
 	if (!RenderTargetMemoCurrent()) {
 		return false;
 	}
-	// The draw uses the memo's targets in place: only a draw that acquires its targets itself
-	// stores new ones.
-	if (memo.depth_info.image_id) {
-		ApplyDepthStencilTestState(hw, memo.depth_info);
+	targets.color_count = memo.color_count;
+	std::copy_n(memo.colors.begin(), memo.color_count, targets.colors);
+	targets.depth = memo.depth_info;
+	if (targets.depth.image_id) {
+		ApplyDepthStencilTestState(hw, targets.depth);
 	}
-	state.color_count = memo.color_count;
-	state.colors      = memo.colors.data();
-	state.depth       = &memo.depth_info;
-	for (uint32_t i = 0; i < memo.color_count; i++) {
-		BindRenderTarget(memo.colors[i].image_id);
+	for (uint32_t i = 0; i < targets.color_count; i++) {
+		BindRenderTarget(targets.colors[i].image_id);
 	}
-	if (memo.depth_info.image_id) {
-		BindRenderTarget(memo.depth_info.image_id);
+	if (targets.depth.image_id) {
+		BindRenderTarget(targets.depth.image_id);
 	}
 	return true;
 }
@@ -747,7 +682,6 @@ void RenderExecutor::StoreRenderTargetMemo(const RenderColorInfo* colors, uint32
                                            vk::ImageView depth_view, ImageId stencil) {
 	auto& memo   = *m_render_target_memo;
 	memo.pending = false;
-	// Clears consume their state; the next draw acquires its targets itself.
 	if (depth.depth_clear_enable || depth.load_clear_aspects || depth.stencil_clear_enable) {
 		return;
 	}
@@ -794,61 +728,60 @@ void RenderExecutor::StoreRenderTargetMemo(const RenderColorInfo* colors, uint32
 	memo.valid                = true;
 }
 
-// A vertex input info is 9.6 KB, nearly all of it three arrays of RES_MAX entries that its
-// writers fill from the front and its readers read only up to resources_num and buffers_num:
-// restore the entries its last use filled and the members after the arrays (value-initializing
-// all of it for every draw resolution wrote 1.5 GB/s; resolve thread -9% busy in play).
 static void ResetVertexInputInfo(ShaderVertexInputInfo& info) {
 	static_assert(std::is_trivially_copyable_v<ShaderVertexInputInfo>);
 	static const ShaderVertexInputInfo defaults {};
-	const auto resources = static_cast<size_t>(std::clamp(info.resources_num, 0, ShaderVertexInputInfo::RES_MAX));
-	const auto buffers   = static_cast<size_t>(std::clamp(info.buffers_num, 0, ShaderVertexInputInfo::RES_MAX));
+	const auto resources =
+	    static_cast<size_t>(std::clamp(info.resources_num, 0, ShaderVertexInputInfo::RES_MAX));
+	const auto buffers =
+	    static_cast<size_t>(std::clamp(info.buffers_num, 0, ShaderVertexInputInfo::RES_MAX));
 	std::copy_n(defaults.resources, resources, info.resources);
 	std::copy_n(defaults.resources_dst, resources, info.resources_dst);
 	std::copy_n(defaults.buffers, buffers, info.buffers);
-	info.native_draw = defaults.native_draw;
+	info.native_draw    = defaults.native_draw;
 	constexpr auto tail = offsetof(ShaderVertexInputInfo, stage);
-	static_assert(tail >= offsetof(ShaderVertexInputInfo, buffers) + sizeof(ShaderVertexInputInfo::buffers));
-	std::memcpy(reinterpret_cast<uint8_t*>(&info) + tail, reinterpret_cast<const uint8_t*>(&defaults) + tail,
+	static_assert(tail >=
+	              offsetof(ShaderVertexInputInfo, buffers) + sizeof(ShaderVertexInputInfo::buffers));
+	std::memcpy(reinterpret_cast<uint8_t*>(&info) + tail,
+	            reinterpret_cast<const uint8_t*>(&defaults) + tail,
 	            sizeof(ShaderVertexInputInfo) - tail);
 }
 
 static void ResetDrawRenderState(DrawRenderState& state, bool tessellation_stages) {
-	ValueInitialize(state.depth_info);
-	// Only the first color_count targets are read, and resolving a target resets it first; the
-	// first one is also logged for draws without targets.
-	ValueInitialize(state.color_info[0]);
-	state.color_count = 0;
-	state.ps_active   = true;
+	state.mrt_mask                 = 0;
+	state.topology                 = vk::PrimitiveTopology::ePointList;
+	state.primitive_restart_enable = false;
+	state.ps_active                = false;
 	ResetVertexInputInfo(state.vertex_info[0]);
 	if (tessellation_stages) {
 		ResetVertexInputInfo(state.vertex_info[1]);
 		ResetVertexInputInfo(state.vertex_info[2]);
+	} else {
+		state.vertex_info[1].stage = {};
+		state.vertex_info[2].stage = {};
 	}
 	ValueInitialize(state.ps_input_info);
-	ValueInitialize(state.programs);
-	state.colors = state.color_info;
-	state.depth  = &state.depth_info;
+	state.indirect_offsets = {};
+	state.indirect_draw    = false;
+	state.native_draw      = {};
 }
 
 DrawRenderState& RenderExecutor::AcquireDrawRenderState(bool tessellation, bool& shaders_resolved) {
-	// The operations before this draw executed: the resolution holds when the guest memory it
-	// read still has the same bytes.
 	auto* resolved = std::exchange(m_resolved_draw, nullptr);
 	if (resolved == nullptr || tessellation) {
 		GuestReadLog::NoteNoResolution();
 	}
-	shaders_resolved =
-	    resolved != nullptr && !tessellation && resolved->programs.reads.StillValid();
-	// KYTY_DBG_CP_READS=1: how many draws use the resolve thread's read-ahead (NHL27AHEAD, 2 s).
+	shaders_resolved = resolved != nullptr && !tessellation && resolved->programs.reads.StillValid();
 	if (Libs::Graphics::CpReadDebugEnabled()) {
 		static uint64_t counts[3] {};
 		static auto     last = std::chrono::steady_clock::now();
 		counts[resolved == nullptr ? 0 : shaders_resolved ? 1 : 2]++;
-		if ((counts[0] + counts[1] + counts[2]) % 1024 == 0 && std::chrono::steady_clock::now() - last > std::chrono::seconds(2)) {
+		if ((counts[0] + counts[1] + counts[2]) % 1024 == 0 &&
+		    std::chrono::steady_clock::now() - last > std::chrono::seconds(2)) {
 			last = std::chrono::steady_clock::now();
 			std::printf("NHL27AHEAD: draws resolved ahead=%llu stale=%llu not resolved=%llu\n",
-			            static_cast<unsigned long long>(counts[1]), static_cast<unsigned long long>(counts[2]),
+			            static_cast<unsigned long long>(counts[1]),
+			            static_cast<unsigned long long>(counts[2]),
 			            static_cast<unsigned long long>(counts[0]));
 			std::fflush(stdout);
 			counts[0] = counts[1] = counts[2] = 0;
@@ -858,8 +791,7 @@ DrawRenderState& RenderExecutor::AcquireDrawRenderState(bool tessellation, bool&
 		return resolved->storage.state;
 	}
 	if (m_draw_state == nullptr) {
-		m_draw_state = {new DrawRenderStorage {},
-		                [](DrawRenderStorage* storage) { delete storage; }};
+		m_draw_state = {new DrawRenderStorage {}, [](DrawRenderStorage* storage) { delete storage; }};
 	} else {
 		ResetDrawRenderState(m_draw_state->state, m_draw_state->tessellation_stages_written);
 	}
@@ -868,21 +800,36 @@ DrawRenderState& RenderExecutor::AcquireDrawRenderState(bool tessellation, bool&
 }
 
 struct DrawCallInfo {
-	CommandBufferDebugOp debug_op       = CommandBufferDebugOp::DrawIndex;
-	uint32_t             index_count    = 0;
-	uint32_t             instance_count = 0;
-	uint32_t             first_instance = 0;
-	const NativeIndirectDraw* native_source = nullptr;
+	bool                      indexed        = true;
+	uint32_t                  index_count    = 0;
+	uint32_t                  instance_count = 0;
+	uint32_t                  first_instance = 0;
+	const NativeIndirectDraw* native_source  = nullptr;
 
-	[[nodiscard]] bool IsIndexed() const { return debug_op == CommandBufferDebugOp::DrawIndex; }
-	[[nodiscard]] const char* Name() const { return IsIndexed() ? "DrawIndex" : "DrawIndexAuto"; }
+	[[nodiscard]] bool                 IsIndexed() const { return indexed; }
+	[[nodiscard]] CommandBufferDebugOp DebugOp() const {
+		return indexed ? CommandBufferDebugOp::DrawIndex : CommandBufferDebugOp::DrawIndexAuto;
+	}
+	[[nodiscard]] const char* Name() const { return indexed ? "DrawIndex" : "DrawIndexAuto"; }
 };
+
+static void LogDrawPhase(const char* draw_name, const char* phase) {
+	if (graphics_debug_dump_enabled()) {
+		LOGF("DrawPhase: %s %s\n", draw_name, phase);
+	}
+}
+
+static void SetDrawDebugPhase(CommandBuffer& buffer, uint64_t submit_id, const DrawCallInfo& draw,
+                              uint32_t phase) {
+	buffer.SetDebugInfo(static_cast<uint32_t>(draw.DebugOp()), submit_id, draw.index_count,
+	                    draw.instance_count, draw.first_instance, phase, 0);
+}
 
 // Debug: KYTY_DBG_LOG_SMALL_TEX=1 logs, once per unique (vs, ps) pair:
 //  NHL27TEX1x1:  the PS binds at least one <=1x1 image (any render target size)
 //  NHL27TEXFS:   no 1x1 image, rt0 >= 1920 wide, 3/4 vertices or 3/6 indices (max 300)
 //  NHL27TEXENV:  rt0 square with side 32..1024 (environment/cube capture candidates, max 300)
-static void DbgLogSmallTextureDraw(const PreparedBindings* ps, const DrawRenderState& state,
+static void DbgLogSmallTextureDraw(const PreparedBindings* ps, const DrawTargets& targets,
                                    const DrawCallInfo& draw, uint64_t vs_hash, uint64_t ps_hash) {
 	static const bool enabled = [] {
 		const char* value = std::getenv("KYTY_DBG_LOG_SMALL_TEX");
@@ -907,8 +854,8 @@ static void DbgLogSmallTextureDraw(const PreparedBindings* ps, const DrawRenderS
 		}
 	}
 
-	const bool     rt0_valid = state.color_count != 0;
-	const auto&    rt0_info  = state.colors[0];
+	const bool     rt0_valid = targets.color_count != 0;
+	const auto&    rt0_info  = targets.colors[0];
 	const auto     rt0       = rt0_info.Extent();
 	const uint32_t rt0_w     = rt0_valid ? rt0.width : 0;
 	const uint32_t rt0_h     = rt0_valid ? rt0.height : 0;
@@ -1089,7 +1036,6 @@ RenderState RenderExecutor::AcquireRenderTargets(CommandBuffer& buffer, RenderCo
 	if (depth.image_id) {
 		static const bool log_shadow = std::getenv("KYTY_DBG_LOG_SHADOW") != nullptr;
 		if (log_shadow && color_count == 0) {
-			// DIAGNOSTIC: depth-only (shadow-map style) passes, logged once per unique state.
 			static std::mutex                           mtx;
 			static std::vector<std::array<uint64_t, 4>> seen;
 			const auto& dex = depth.desc.info.extent;
@@ -1117,26 +1063,25 @@ RenderState RenderExecutor::AcquireRenderTargets(CommandBuffer& buffer, RenderCo
 		if (owner == nullptr || !owner->registered || owner->binding.needs_rebind) {
 			EXIT("depth target changed after render-state discovery\n");
 		}
-		// A reused acquisition had no depth clear and no HTile clear to consume.
+		const auto aspects    = depth.desc.view_info.aspect;
 		const auto image_view =
 		    memo != nullptr ? memo->depth_view
 		                    : cache.FindDepthTarget(depth.image_id, depth.desc, &stencil_id);
 		depth_view = image_view;
 		if (memo == nullptr) {
-			const auto& metadata = depth.desc.info.metadata;
-			if (metadata.kind == ImageMetadataKind::Htile && depth.depth_clear_enable &&
-			    !cache.ClearMeta(metadata.range.address)) {
-				EXIT("failed to acquire HTile metadata for a depth clear\n");
-			}
-			const bool meta_clear =
+			const auto& metadata   = depth.desc.info.metadata;
+			const bool  meta_clear =
 			    metadata.kind == ImageMetadataKind::Htile &&
 			    cache.IsMetaCleared(metadata.range.address, depth.desc.view_info.base_layer);
 			depth.load_clear_aspects = {};
-			if (depth.depth_clear_enable || meta_clear)
+			if (depth.depth_clear_enable ||
+			    (meta_clear && (aspects & vk::ImageAspectFlagBits::eDepth))) {
 				depth.load_clear_aspects |= vk::ImageAspectFlagBits::eDepth;
+			}
 			// Apply pending clears to compressed stencil as well as depth.
-			if (depth.stencil_clear_enable || (meta_clear && metadata.stencil_compressed))
+			if (depth.stencil_clear_enable || (meta_clear && metadata.stencil_compressed)) {
 				depth.load_clear_aspects |= vk::ImageAspectFlagBits::eStencil;
+			}
 			if (meta_clear &&
 			    !cache.TouchMeta(metadata.range.address, depth.desc.view_info.base_layer, false)) {
 				EXIT("failed to consume HTile clear state\n");
@@ -1192,7 +1137,6 @@ RenderState RenderExecutor::AcquireRenderTargets(CommandBuffer& buffer, RenderCo
 		state.width               = std::min(state.width, depth.desc.info.extent.width);
 		state.height              = std::min(state.height, depth.desc.info.extent.height);
 		state.num_layers          = std::min(state.num_layers, view.layer_count);
-		const auto aspects        = ImageViewOps::DepthAspectMask(depth.desc.view_info.format);
 		auto&      attachment     = state.depth_stencil_attachment;
 		attachment.image_view     = image_view;
 		attachment.image_layout   = layout;
@@ -1223,23 +1167,6 @@ RenderState RenderExecutor::AcquireRenderTargets(CommandBuffer& buffer, RenderCo
 	return state;
 }
 
-static uint32_t DrawColorOutputMask(const HW::Context& ctx) {
-	const auto& sh_regs     = ctx.GetShaderRegisters();
-	const auto  write_mask  = ctx.GetRenderTargetMask() & sh_regs.m_cbShaderMask;
-	uint32_t    output_mask = ctx.HasObjectPrimitiveIdOutput() ? 1u << 7u : 0;
-	for (uint32_t index = 0; index < RENDER_COLOR_ATTACHMENTS_MAX; index++) {
-		const auto slot = ShaderPixelExportTarget(sh_regs.m_cbShaderMask, index);
-		if (slot >= RENDER_COLOR_ATTACHMENTS_MAX) {
-			break;
-		}
-		if (sh_regs.target_output_mode[index] != 0 &&
-		    render_target_mask_slot(write_mask, slot) != 0) {
-			output_mask |= 1u << slot;
-		}
-	}
-	return output_mask;
-}
-
 enum class CbColorMode : uint8_t {
 	Disable            = 0,
 	Normal             = 1,
@@ -1249,8 +1176,7 @@ enum class CbColorMode : uint8_t {
 	DccDecompress      = 6,
 };
 
-bool RenderExecutor::ConsumeMetadataColorOperation(CommandBuffer& buffer,
-                                                   uint32_t render_target_slice_offset) {
+bool RenderExecutor::ConsumeMetadataColorOperation(CommandBuffer& buffer) {
 	const auto& ctx  = buffer.GetRegisters();
 	const auto  mode = ctx.GetColorControl().mode;
 	// KYTY_FCE_MATERIALIZE=1, off by default: NHL 27 test Oct 22 (together with KYTY_NAN_CLAMP)
@@ -1263,7 +1189,7 @@ bool RenderExecutor::ConsumeMetadataColorOperation(CommandBuffer& buffer,
 		// FCE can precede sampling the target with no ordinary draw to it in between. Resolve the
 		// target so its pending clear is written into the expanded image first (upstream 31b7be9f).
 		RenderColorInfo target {};
-		ResolveRenderColorTarget(buffer, target, render_target_slice_offset, 0, true);
+		ResolveRenderColorTarget(buffer, target, 0, true);
 		static std::atomic<uint32_t> fce_count {0};
 		if (fce_count.fetch_add(1, std::memory_order_relaxed) == 0) {
 			Log::WriteToConsoleAndLog("NHL27FCE: first eliminate-fast-clear draw materialized\n");
@@ -1291,11 +1217,24 @@ struct DrawEmitInfo {
 };
 
 struct DrawIndexBufferSource {
-	uint64_t      address   = 0;
-	const void*   host_data = nullptr;
-	uint64_t      size      = 0;
-	vk::IndexType type      = vk::IndexType::eUint16;
-	uint32_t      guest_element_size = 0;
+	uint64_t    address            = 0;
+	const void* host_data          = nullptr;
+	uint64_t    size               = 0;
+	uint32_t    guest_element_size = 0;
+};
+
+// The task shader's inputs for an indirect mesh draw: Params in gpu_mesh_indirect.task.
+struct MeshTaskParams {
+	vk::DeviceAddress records        = 0;
+	vk::DeviceAddress index_address  = 0;
+	uint32_t          stride         = 0;
+	uint32_t          index_size     = 0;
+	uint32_t          index_limit    = 0;
+	uint32_t          primitive_size = 0;
+	uint32_t          group_step     = 0;
+	uint32_t          max_groups     = 0;
+	uint32_t          max_instances  = 0;
+	uint32_t          max_total      = 0;
 };
 
 struct PreparedIndexBuffer {
@@ -1333,7 +1272,7 @@ struct VertexBufferRange {
 	uint64_t requested_end;
 	uint64_t acquired_end;
 	Buffer*  buffer;
-	uint64_t buffer_offset;
+	uint64_t offset;
 
 	[[nodiscard]] uint64_t RequestedSize() const { return requested_end - base_address; }
 };
@@ -1341,15 +1280,15 @@ struct VertexBufferRange {
 struct PreparedVertexBuffers {
 	static constexpr uint32_t MaxBuffers = ShaderVertexInputInfo::RES_MAX;
 
-	// Entries [0, count) are set.
+	// Filled only up to count.
 	std::array<vk::Buffer, MaxBuffers>     buffers;
 	std::array<vk::DeviceSize, MaxBuffers> offsets;
 	std::array<vk::DeviceSize, MaxBuffers> sizes;
 	uint32_t                               count = 0;
 };
 
-static PreparedVertexBuffers AcquireVertexBuffers(CommandBuffer&               buffer,
-                                                  const ShaderVertexInputInfo& vs_input_info) {
+static void AcquireVertexBuffers(CommandBuffer& buffer, const ShaderVertexInputInfo& vs_input_info,
+                                 PreparedVertexBuffers& prepared) {
 	EXIT_IF(vs_input_info.buffers_num < 0 ||
 	        vs_input_info.buffers_num > ShaderVertexInputInfo::RES_MAX);
 
@@ -1368,7 +1307,7 @@ static PreparedVertexBuffers AcquireVertexBuffers(CommandBuffer&               b
 			EXIT("invalid vertex buffer range: addr=0x%016" PRIx64 " size=0x%016" PRIx64 "\n",
 			     vertex.addr, size);
 		}
-		ranges[range_count++] = {vertex.addr, vertex.addr + size, 0, nullptr, 0};
+		ranges[range_count++] = {.base_address = vertex.addr, .requested_end = vertex.addr + size};
 	}
 
 	std::sort(ranges.begin(), ranges.begin() + range_count,
@@ -1376,33 +1315,29 @@ static PreparedVertexBuffers AcquireVertexBuffers(CommandBuffer&               b
 		          return left.base_address < right.base_address;
 	          });
 
-	// Merge overlapping or touching ranges before acquiring host buffers.
-	std::array<VertexBufferRange, ShaderVertexInputInfo::RES_MAX> merged_ranges;
-	uint32_t                                                      merged_count = 0;
+	// Merge overlapping or touching ranges in place before acquiring host buffers.
+	uint32_t merged_count = 0;
 	for (uint32_t i = 0; i < range_count; i++) {
 		const auto& range = ranges[i];
-		if (merged_count != 0 &&
-		    merged_ranges[merged_count - 1].requested_end >= range.base_address) {
-			merged_ranges[merged_count - 1].requested_end =
-			    std::max(merged_ranges[merged_count - 1].requested_end, range.requested_end);
+		if (merged_count != 0 && ranges[merged_count - 1].requested_end >= range.base_address) {
+			auto& merged         = ranges[merged_count - 1];
+			merged.requested_end = std::max(merged.requested_end, range.requested_end);
 			continue;
 		}
-		merged_ranges[merged_count++] = {range.base_address, range.requested_end, 0, nullptr, 0};
+		ranges[merged_count++] = range;
 	}
+	const auto merged_ranges = std::span(ranges).first(merged_count);
 
 	auto& cache = buffer.GetContext().GetBufferCache();
-	for (uint32_t i = 0; i < merged_count; i++) {
-		auto& range = merged_ranges[i];
+	for (auto& range: merged_ranges) {
 		// PPSA20298
 		const auto size =
 		    Libs::LibKernel::Memory::ClampRangeSize(range.base_address, range.RequestedSize());
 		range.acquired_end = range.base_address + size;
-		std::tie(range.buffer, range.buffer_offset) =
-		    cache.ObtainBuffer(range.base_address, size, false);
+		std::tie(range.buffer, range.offset) = cache.ObtainBuffer(range.base_address, size, false);
 	}
 
 	// Rebuild slot bindings, offsetting non-empty slots into their acquired merged range.
-	PreparedVertexBuffers prepared;
 	prepared.count         = static_cast<uint32_t>(vs_input_info.buffers_num);
 	vk::Buffer null_buffer = nullptr;
 	for (int i = 0; i < vs_input_info.buffers_num; i++) {
@@ -1418,28 +1353,18 @@ static PreparedVertexBuffers AcquireVertexBuffers(CommandBuffer&               b
 			continue;
 		}
 
-		const auto range = std::find_if(merged_ranges.begin(), merged_ranges.begin() + merged_count,
-		                                [&](const VertexBufferRange& value) {
-			                                return vertex.addr >= value.base_address &&
-			                                       vertex.addr < value.acquired_end;
-		                                });
-		if (range == merged_ranges.begin() + merged_count) {
+		const auto range = std::ranges::find_if(merged_ranges, [&](const VertexBufferRange& value) {
+			return vertex.addr >= value.base_address && vertex.addr < value.acquired_end;
+		});
+		if (range == merged_ranges.end()) {
 			EXIT("vertex buffer address is outside the acquired range: addr=0x%016" PRIx64 "\n",
 			     vertex.addr);
 		}
 
 		prepared.buffers[i] = range->buffer->Handle();
-		prepared.offsets[i] = range->buffer_offset + vertex.addr - range->base_address;
+		prepared.offsets[i] = range->offset + vertex.addr - range->base_address;
 		prepared.sizes[i]   = std::min(size, range->acquired_end - vertex.addr);
 	}
-
-	return prepared;
-}
-
-static void SetDrawDebugPhase(CommandBuffer& buffer, uint64_t submit_id, const DrawCallInfo& draw,
-                              uint32_t phase) {
-	buffer.SetDebugInfo(static_cast<uint32_t>(draw.debug_op), submit_id, phase, draw.index_count, 0,
-	                    draw.instance_count, draw.first_instance);
 }
 
 static bool GetDrawTopology(const HW::UserConfig& ucfg, vk::PrimitiveTopology& topology) {
@@ -1527,61 +1452,6 @@ static bool ResolvePrimitiveRestart(const CommandBuffer& buffer,
 	return false;
 }
 
-static void RefreshShaderPrograms(PipelineCache& pipeline_cache, const HW::Context& ctx,
-                                  const HW::Shader& sh_ctx, const HW::UserConfig& user_config,
-                                  uint32_t color_output_mask, DrawRenderState& state,
-	                                  ProgramResolution* ahead, const NativeDrawShaderInfo& native_draw = {}) {
-	const auto& vertex_shader_info = sh_ctx.GetVs();
-	const auto& pixel_shader_info  = sh_ctx.GetPs();
-	const auto& shader_regs        = ctx.GetShaderRegisters();
-
-	state.programs      = {};
-	state.ps_input_info = {};
-	std::array<Prospero::ColorComponentMapping, RENDER_COLOR_ATTACHMENTS_MAX>
-	    target_export_mapping {};
-	for (uint32_t slot = 0; slot < RENDER_COLOR_ATTACHMENTS_MAX; slot++) {
-		const auto& rt = ctx.GetRenderTarget(slot);
-		if ((color_output_mask & (1u << slot)) != 0 && rt.base.addr != 0) {
-			target_export_mapping[slot] =
-			    TextureGetRenderTargetFormat(rt.info.format, rt.info.channel_type,
-			                                 rt.info.channel_order)
-			        .export_mapping;
-		}
-	}
-	state.programs = pipeline_cache.GetGraphicsPrograms(
-	    vertex_shader_info, pixel_shader_info, shader_regs, ctx, user_config, target_export_mapping,
-	    state.ps_active, state.vertex_info, state.ps_input_info, native_draw, ahead);
-}
-
-static void RefreshShaders(CommandBuffer& buffer, const DrawCallInfo& draw,
-                           uint32_t color_output_mask, DrawRenderState& state) {
-	auto& pipeline_cache = buffer.GetContext().GetPipelineCache();
-	buffer.GetContext().GetImageHeap().BeginDraw();
-
-	if (draw.IsIndexed()) {
-		LogDrawPhase(draw.Name(), "GetGraphicsPrograms");
-	}
-	NativeDrawShaderInfo native_draw;
-	if (draw.native_source != nullptr) {
-		native_draw.indexed = draw.native_source->indexed;
-		for (uint32_t field = 0; field < 3; ++field) {
-			const auto location = draw.native_source->shader_regs[field];
-			if (location != Pm4::SH_NOP) native_draw.registers[field] =
-			    8u + location - Pm4::SPI_SHADER_USER_DATA_GS_0;
-		}
-	}
-	RefreshShaderPrograms(buffer.GetContext().GetPipelineCache(), buffer.GetRegisters(),
-	                      buffer.GetShaders(), buffer.GetUserConfig(), color_output_mask, state,
-	                      nullptr, native_draw);
-}
-
-static bool PixelShaderActive(const HW::Context& ctx, const HW::Shader& shaders,
-                              uint32_t color_output_mask) {
-	return shaders.GetPs().ps_regs.data_addr != 0 &&
-	       (color_output_mask != 0 ||
-	        PixelShaderHasDepthOrCoverageSideEffects(ctx.GetShaderRegisters()));
-}
-
 RenderExecutor::ResolvedDraw* RenderExecutor::ResolveDrawAhead(const HW::Context&    context,
                                                                const HW::UserConfig& user_config,
                                                                const HW::Shader&     shaders,
@@ -1589,7 +1459,6 @@ RenderExecutor::ResolvedDraw* RenderExecutor::ResolveDrawAhead(const HW::Context
 	if (user_config.GetPrimType() == Prospero::PrimitiveType::kPatch) {
 		return nullptr;
 	}
-	// As for dispatches: shaders the guest has not registered yet are looked up in order.
 	const auto& vs = shaders.GetVs();
 	if (!ShaderMapContains({vs.es_regs.data_addr, vs.gs_regs.data_addr, vs.ls_regs.data_addr,
 	                        vs.hs_regs.data_addr, shaders.GetPs().ps_regs.data_addr})) {
@@ -1603,31 +1472,24 @@ RenderExecutor::ResolvedDraw* RenderExecutor::ResolveDrawAhead(const HW::Context
 	}
 	auto& ring = *ring_storage;
 	auto& draw = ring.draws[ring.next];
-	// The execution thread releases resolutions in order.
 	for (Common::SpinWait wait; draw.busy.load(std::memory_order_acquire);) {
 		if (!wait.Spin()) {
 			std::this_thread::yield();
 		}
 	}
-	// Experiment DrawResolver: each of the two rings holds half as many resolutions, as many in
-	// total as one ring without it (the resolutions are large, and more of them did not stay in
-	// cache).
 	const size_t size = Common::Experiments::Enabled(Common::Experiments::DrawResolver)
 	                        ? ResolvedDrawRing::Size / 2
 	                        : ResolvedDrawRing::Size;
-	ring.next = (ring.next + 1) % size;
+	ring.next   = (ring.next + 1) % size;
 	auto& state = draw.storage.state;
 	ResetDrawRenderState(state, false);
 	draw.programs.Reset();
-	const auto color_output_mask = DrawColorOutputMask(context);
-	state.ps_active              = PixelShaderActive(context, shaders, color_output_mask);
-	RefreshShaderPrograms(m_context.GetPipelineCache(), context, shaders, user_config,
-	                      color_output_mask, state, &draw.programs);
+	m_context.GetPipelineCache().GetGraphicsPrograms(context, user_config, shaders, state,
+	                                                 &draw.programs);
 	GuestReadLog::NoteResolved(draw.programs.reads);
-	if (draw.programs.reads.Failed()) {
+	if (draw.programs.reads.Failed() || state.vertex_info[0].stage.module == nullptr) {
 		return nullptr;
 	}
-	// Published to the execution thread with the operation that carries it.
 	draw.busy.store(true, std::memory_order_relaxed);
 	return &draw;
 }
@@ -1636,14 +1498,31 @@ bool RenderExecutor::PrepareDrawRenderState(CommandBuffer& buffer, bool shaders_
                                             const DrawCallInfo& draw,
                                             uint32_t            render_target_slice_offset,
                                             DrawRenderState&    state) {
-	const auto color_output_mask = DrawColorOutputMask(buffer.GetRegisters());
 	FrameBreakdown::DrawPrepBegin();
 	if (!shaders_resolved) {
-		state.ps_active =
-		    PixelShaderActive(buffer.GetRegisters(), buffer.GetShaders(), color_output_mask);
-		RefreshShaders(buffer, draw, color_output_mask, state);
+		m_context.GetImageHeap().BeginDraw();
+		if (draw.IsIndexed()) {
+			LogDrawPhase(draw.Name(), "GetGraphicsPrograms");
+		}
+		state.native_draw = {};
+		if (draw.native_source != nullptr) {
+			state.native_draw.indexed = draw.native_source->indexed;
+			for (uint32_t field = 0; field < 3; ++field) {
+				const auto location = draw.native_source->shader_regs[field];
+				if (location != Pm4::SH_NOP) {
+					state.native_draw.registers[field] =
+					    8u + location - Pm4::SPI_SHADER_USER_DATA_GS_0;
+				}
+			}
+		}
+		m_context.GetPipelineCache().GetGraphicsPrograms(buffer, state);
 	}
-	if (!state.programs.vertex[0]) return false;
+	// Vertex programs the host cannot run (or that failed CFG build / native plan check) are skipped.
+	if (state.vertex_info[0].stage.module == nullptr) {
+		return false;
+	}
+	// An empty screen scissor rasterizes nothing in any viewport, so only vertex-stage buffer
+	// writes would remain (PPSA02110 ends mip reductions with a 0x0 pass past the last level).
 	const auto& vp = buffer.GetRegisters().GetScreenViewport();
 	if ((vp.screen_scissor_right <= vp.screen_scissor_left ||
 	     vp.screen_scissor_bottom <= vp.screen_scissor_top) &&
@@ -1651,56 +1530,47 @@ bool RenderExecutor::PrepareDrawRenderState(CommandBuffer& buffer, bool shaders_
 	                         &ShaderVertexInputInfo::stage)) {
 		return false;
 	}
-	uint32_t mrt_mask = 0;
-	if (state.ps_active) {
-		for (const auto& output: state.ps_input_info.stage.program->info.outputs) {
-			if (output.kind == ShaderRecompiler::IR::StageOutputKind::Mrt ||
-			    output.kind == ShaderRecompiler::IR::StageOutputKind::ObjectPrimitiveId) {
-				mrt_mask |= 1u << output.location;
-			}
-		}
-	}
-	mrt_mask &= color_output_mask;
 	ExecRegions::InDraw(ExecRegions::StateMasks);
-	m_render_targets_reused =
-	    TryReuseRenderTargets(buffer.GetRegisters(), mrt_mask, render_target_slice_offset, state);
+	auto& targets           = m_targets;
+	m_render_targets_reused = TryReuseRenderTargets(buffer.GetRegisters(), state.mrt_mask,
+	                                                render_target_slice_offset, targets);
 	if (!m_render_targets_reused) {
-		state.colors = state.color_info;
-		state.depth  = &state.depth_info;
-		CaptureRenderTargetKey(buffer.GetRegisters(), mrt_mask, render_target_slice_offset);
+		targets.color_count = 0;
+		targets.depth       = {};
+		CaptureRenderTargetKey(buffer.GetRegisters(), state.mrt_mask, render_target_slice_offset);
 		if (draw.IsIndexed()) {
 			LogDrawPhase(draw.Name(), "ResolveRenderColorTarget");
 		}
 		for (uint32_t slot = 0; slot < RENDER_COLOR_ATTACHMENTS_MAX; slot++) {
-			if ((mrt_mask & (1u << slot)) != 0) {
-				ResolveRenderColorTarget(buffer, state.color_info[state.color_count],
-				                         render_target_slice_offset, slot);
-				if (state.color_info[state.color_count].image_id) {
-					state.color_count++;
+			if ((state.mrt_mask & (1u << slot)) != 0) {
+				ResolveRenderColorTarget(buffer, targets.colors[targets.color_count], slot);
+				if (targets.colors[targets.color_count].image_id) {
+					targets.color_count++;
 				}
 			}
 		}
 		if (draw.IsIndexed()) {
 			LogDrawPhase(draw.Name(), "ResolveRenderDepthTarget");
 		}
-		ResolveRenderDepthTarget(buffer, state.depth_info);
+		ResolveRenderDepthTarget(buffer, targets.depth);
 	}
 	// TODO(PPSA09243): Vulkan passes take one sample count. Where PS5 attachments mix counts,
 	// keep those matching the raster count instead of resolving multisampled shadows.
-	const auto colors       = std::span {state.color_info, state.color_count};
-	const auto pass_samples = state.depth_info.image_id ? state.depth_info.desc.info.samples
-	                                                    : state.color_info[0].desc.info.samples;
+	const auto colors       = std::span {targets.colors, targets.color_count};
+	const auto pass_samples = targets.depth.image_id ? targets.depth.desc.info.samples
+	                                                 : targets.colors[0].desc.info.samples;
 	if (std::ranges::any_of(colors, [&](const RenderColorInfo& color) {
 		    return color.desc.info.samples != pass_samples;
 	    })) {
+		InvalidateRenderTargetMemo();
 		const auto raster =
 		    render_sample_count(buffer.GetRegisters().GetAaConfig().msaa_num_samples);
 		const auto dropped = std::ranges::remove_if(colors, [&](const RenderColorInfo& color) {
 			return color.desc.info.samples != raster;
 		});
-		state.color_count -= static_cast<uint32_t>(dropped.size());
-		if (state.depth_info.image_id && state.depth_info.desc.info.samples != raster) {
-			state.depth_info = {};
+		targets.color_count -= static_cast<uint32_t>(dropped.size());
+		if (targets.depth.image_id && targets.depth.desc.info.samples != raster) {
+			targets.depth = {};
 		}
 		static std::atomic_bool logged = false;
 		if (!logged.exchange(true, std::memory_order_relaxed)) {
@@ -1709,9 +1579,8 @@ bool RenderExecutor::PrepareDrawRenderState(CommandBuffer& buffer, bool shaders_
 		}
 	}
 
-
-	if (state.color_count == 0 && !state.depth->image_id && !state.ps_active) {
-		LogFramebufferSkip(draw.Name(), state.colors[0], *state.depth, buffer, draw.index_count, 0);
+	if (targets.color_count == 0 && !targets.depth.image_id && !state.ps_active) {
+		LogFramebufferSkip(draw.Name(), targets.depth, buffer, draw.index_count, 0);
 		return false;
 	}
 
@@ -1724,7 +1593,8 @@ static PreparedIndexBuffer PrepareIndexBuffer(CommandBuffer&               buffe
 	if (source.size == 0) {
 		return prepared;
 	}
-	prepared.type = source.type;
+	prepared.type =
+	    source.guest_element_size == 4 ? vk::IndexType::eUint32 : vk::IndexType::eUint16;
 	if (source.host_data != nullptr) {
 		auto& stream = buffer.GetContext().GetBufferCache().GetUtilityBuffer(MemoryUsage::Stream);
 		prepared.offset = stream.Copy(source.host_data, source.size, 16);
@@ -1740,9 +1610,6 @@ static PreparedIndexBuffer PrepareIndexBuffer(CommandBuffer&               buffe
 
 static void CommitVertexBuffers(CommandRecorder              vk_buffer,
                                 const PreparedVertexBuffers& prepared) {
-	for (uint32_t i = 0; i < prepared.count; i++) {
-		EXIT_IF(prepared.buffers[i] == nullptr);
-	}
 	if (prepared.count != 0) {
 		// Guest descriptor bounds must survive allocation merging in the cache.
 		vk_buffer.bindVertexBuffers2(0, prepared.count, prepared.buffers.data(),
@@ -1758,22 +1625,25 @@ static void CommitIndexBuffer(CommandRecorder vk_buffer, const PreparedIndexBuff
 }
 
 static void LogDrawStateIfNeeded(const CommandBuffer& buffer, const DrawCallInfo& draw,
-	                             const DrawRenderState& state, uint32_t index_type_and_size,
-                                 const void* index_addr) {
+                                 const DrawRenderState& state, const DrawTargets& targets,
+                                 uint32_t index_type_and_size, const void* index_addr) {
 	if (!graphics_debug_dump_enabled()) {
 		return;
 	}
 
-	if (!draw.IsIndexed() && !Prospero::IsRectList(buffer.GetUserConfig().GetPrimType())) {
+	if (!draw.indexed && !Prospero::IsRectList(buffer.GetUserConfig().GetPrimType())) {
 		return;
 	}
 
+	static const RenderColorInfo none {};
+
+	const auto& color = targets.color_count != 0 ? targets.colors[0] : none;
 	if (state.ps_active) {
-		LogDrawTargetState(draw.Name(), state.colors[0], *state.depth, buffer, state.ps_input_info,
+		LogDrawTargetState(draw.Name(), color, targets.depth, buffer, state.ps_input_info,
 		                   draw.index_count, 0);
 	}
-	LogDrawInputState(buffer, state.colors[0], state.vertex_info[0], index_type_and_size,
-	                  draw.index_count, index_addr);
+	LogDrawInputState(buffer, color, state.vertex_info[0], index_type_and_size, draw.index_count,
+	                  index_addr);
 }
 
 static void EmitDrawPrimitives(const HW::UserConfig& ucfg, CommandRecorder vk_buffer,
@@ -1789,7 +1659,7 @@ static void EmitDrawPrimitives(const HW::UserConfig& ucfg, CommandRecorder vk_bu
 		case Prospero::PrimitiveType::kPolygon:
 		case Prospero::PrimitiveType::kRectListLegacy:
 		case Prospero::PrimitiveType::kPatch:
-			if (draw.IsIndexed()) {
+			if (draw.indexed) {
 				vk_buffer.drawIndexed(draw.index_count, draw.instance_count, 0, emit.vertex_offset,
 				                      emit.first_instance);
 			} else {
@@ -1800,7 +1670,7 @@ static void EmitDrawPrimitives(const HW::UserConfig& ucfg, CommandRecorder vk_bu
 		case Prospero::PrimitiveType::kQuadListLegacy:
 			EXIT_NOT_IMPLEMENTED((draw.index_count & 0x3u) != 0);
 			for (uint32_t i = 0; i < draw.index_count; i += 4) {
-				if (draw.IsIndexed()) {
+				if (draw.indexed) {
 					vk_buffer.drawIndexed(4, draw.instance_count, i, emit.vertex_offset,
 					                      emit.first_instance);
 				} else {
@@ -1823,32 +1693,29 @@ struct GfxBindState {
 };
 
 bool RenderExecutor::CopyDepthToColor(CommandBuffer& buffer, const DrawCallInfo& draw,
-                                       const DrawEmitInfo& emit, DrawRenderState& state) {
+                                      const DrawEmitInfo& emit, const DrawRenderState& state) {
 	if (!buffer.GetRegisters().GetRenderControl().copy_depth_to_color) {
 		return false;
 	}
 	auto& ucfg = buffer.GetUserConfig();
 	const auto& hw = buffer.GetRegisters();
-	auto& depth = state.depth_info;
-	auto& color = state.color_info[0];
-	EXIT_NOT_IMPLEMENTED(!m_context.GetGraphics().maintenance8_enabled ||
-
-	                     !Prospero::IsRectList(ucfg.GetPrimType()) ||
-	                     draw.IsIndexed() || draw.index_count != 3 || draw.instance_count != 1 ||
-	                     emit.vertex_offset != 0 || emit.first_instance != 0 ||
-	                     state.color_count != 1 || color.target_slot != 0 || !depth.image_id ||
-	                     color.desc.info.samples != 1 ||
-	                     depth.desc.info.extent.width != color.Extent().width ||
-	                     depth.desc.info.extent.height != color.Extent().height ||
-	                     depth.desc.view_info.layer_count != 1 ||
-	                     color.desc.view_info.layer_count != 1 ||
-	                     hw.GetBlendControl(0).enable || state.ps_input_info.ps_pixel_kill_enable ||
-	                     state.ps_input_info.ps_depth_export_enable ||
-	                     state.ps_input_info.ps_sample_mask_export_enable);
+	auto&       depth = m_targets.depth;
+	auto&       color = m_targets.colors[0];
+	EXIT_NOT_IMPLEMENTED(
+	    !m_context.GetGraphics().maintenance8_enabled ||
+	    !Prospero::IsRectList(ucfg.GetPrimType()) || draw.indexed || draw.index_count != 3 ||
+	    draw.instance_count != 1 || emit.vertex_offset != 0 || emit.first_instance != 0 ||
+	    m_targets.color_count != 1 || color.target_slot != 0 || !depth.image_id ||
+	    color.desc.info.samples != 1 || depth.desc.info.extent.width != color.Extent().width ||
+	    depth.desc.info.extent.height != color.Extent().height ||
+	    depth.desc.view_info.layer_count != 1 || color.desc.view_info.layer_count != 1 ||
+	    hw.GetBlendControl(0).enable || state.ps_input_info.ps_pixel_kill_enable ||
+	    state.ps_input_info.ps_depth_export_enable ||
+	    state.ps_input_info.ps_sample_mask_export_enable);
 	vk::ImageAspectFlags feedback;
 	const auto rendering = AcquireRenderTargets(buffer, &color, 1, depth, feedback);
 	if (depth.load_clear_aspects) {
-		m_context.GetCommandScheduler().BeginRendering(rendering);
+		buffer.BeginRendering(rendering);
 	}
 	auto& cache = m_context.GetTextureCache();
 	auto& source = cache.GetImage(depth.image_id);
@@ -1866,7 +1733,7 @@ bool RenderExecutor::CopyDepthToColor(CommandBuffer& buffer, const DrawCallInfo&
 		     color.desc.view_info.base_layer, 1}, {rect.left, rect.top, 0},
 		    {static_cast<uint32_t>(rect.right - rect.left),
 		     static_cast<uint32_t>(rect.bottom - rect.top), 1}};
-		m_context.GetCommandScheduler().EndRendering();
+		buffer.EndRendering();
 		const auto command = buffer.Handle();
 		source.Transit(vk::ImageLayout::eTransferSrcOptimal, vk::AccessFlagBits2::eTransferRead,
 		               {}, command);
@@ -1880,37 +1747,43 @@ bool RenderExecutor::CopyDepthToColor(CommandBuffer& buffer, const DrawCallInfo&
 }
 
 void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buffer,
-                                         const DrawCallInfo& draw, DrawRenderState& state,
-                                         vk::PrimitiveTopology topology, const DrawEmitInfo& emit,
-                                         const DrawIndexBufferSource& index_source,
-	                                     bool primitive_restart_enable) {
+                                         const DrawCallInfo& draw, const DrawRenderState& state,
+                                         const DrawEmitInfo&          emit,
+                                         const DrawIndexBufferSource& index_source) {
 	BufferCache::PerfTimerScope phase_timer(BufferCache::PerfTimer::DrawExecute);
-	auto& ucfg = buffer.GetUserConfig();
+	auto&      ucfg                     = buffer.GetUserConfig();
+	const bool primitive_restart_enable = state.primitive_restart_enable;
 	if (CopyDepthToColor(buffer, draw, emit, state)) {
 		return;
 	}
-	const auto vertex_stages = state.VertexStages();
-	const bool mesh_active = state.vertex_info[0].stage.program->stage == ShaderType::Mesh;
-	uint32_t   mesh_groups = 0;
+	const auto  vertex_stages = state.VertexStages();
+	const bool  mesh_active   = state.vertex_info[0].stage.module->info.stage == ShaderType::Mesh;
+	const bool  mesh_task     = state.vertex_info[0].stage.module->mesh_task;
+	const auto& mesh          = state.vertex_info[0].mesh;
+	const auto& limits        = m_context.GetGraphics().mesh_shader_properties;
+	uint32_t    mesh_groups   = 0;
 	if (mesh_active) {
-		const auto& mesh = state.vertex_info[0].mesh;
-		EXIT_NOT_IMPLEMENTED(mesh.fast_launch && (draw.IsIndexed() || primitive_restart_enable));
+		EXIT_NOT_IMPLEMENTED(mesh.fast_launch && (draw.indexed || primitive_restart_enable));
 		static std::atomic_bool restart_warned = false;
 		if (primitive_restart_enable && !restart_warned.exchange(true, std::memory_order_relaxed)) {
 			std::printf("Warning: primitive restart is not implemented for mesh shaders; "
 			            "continuing draw (primitive=%u indexed=%u)\n",
-			            static_cast<uint32_t>(ucfg.GetPrimType()), draw.IsIndexed());
+			            static_cast<uint32_t>(ucfg.GetPrimType()), draw.indexed);
 		}
 		if (mesh.primitives_per_group == 0) {
 			EXIT("unsupported mesh draw: primitive=%u indexed=%u restart=%u\n",
-			     static_cast<uint32_t>(ucfg.GetPrimType()), draw.IsIndexed(), primitive_restart_enable);
+			     static_cast<uint32_t>(ucfg.GetPrimType()), draw.indexed, primitive_restart_enable);
 		}
+	}
+	if (mesh_task) {
+		EXIT_NOT_IMPLEMENTED(emit.indirect.count > std::min(limits.maxTaskWorkGroupCount[0],
+		                                                    limits.maxTaskWorkGroupTotalCount));
+	} else if (mesh_active) {
 		const auto primitives = mesh.InputPrimitiveCount(draw.index_count);
 		if (primitives == 0 || draw.instance_count == 0) {
 			return;
 		}
-		mesh_groups        = (primitives - 1u) / mesh.primitives_per_group + 1u;
-		const auto& limits = m_context.GetGraphics().mesh_shader_properties;
+		mesh_groups = (primitives - 1u) / mesh.primitives_per_group + 1u;
 		if (mesh_groups > limits.maxMeshWorkGroupCount[0] ||
 		    draw.instance_count > limits.maxMeshWorkGroupCount[1] ||
 		    static_cast<uint64_t>(mesh_groups) * draw.instance_count >
@@ -1920,31 +1793,34 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
 		}
 	}
 
-	if (mesh_active && draw.IsIndexed()) {
+	// Mesh shaders read the original guest indices in whole DWORDs by device address. Their buffer
+	// exists before the descriptors bind, so creating it merges no buffer this draw binds.
+	uint64_t index_begin = 0;
+	uint64_t index_end   = 0;
+	if (mesh_active && draw.indexed) {
 		FrameBreakdown::Timer buffers_timer(FrameBreakdown::g_counters.dp_buffers_ns);
 		FrameBreakdown::Timer vertex_index_timer(FrameBreakdown::g_counters.dp_vertex_index_ns);
-		// Register the original guest indices for shader reads; PrepareGraphicsBindings
-		// synchronizes registered BDA ranges before any draw commands are committed.
-		(void)m_context.GetBufferCache().FindBuffer(
-		    index_source.address, static_cast<uint64_t>(draw.index_count) *
-		                              index_source.guest_element_size);
+		const auto size = static_cast<uint64_t>(draw.index_count) * index_source.guest_element_size;
+		index_begin     = index_source.address & ~uint64_t {3};
+		index_end       = (index_source.address + size + 3u) & ~uint64_t {3};
+		(void)m_context.GetBufferCache().FindBuffer(index_begin, index_end - index_begin);
 	}
 	LogDrawPhase(draw.Name(), "PrepareBindings");
 	// KYTY_DBG_EXEC_REGIONS: how much a draw repeats the draw before it.
 	if (ExecRegions::Enabled()) {
 		struct Last {
-			uint64_t                                           context = 0;
-			std::array<const void*, 5>                         programs {};
+			uint64_t                                                          context = 0;
+			std::array<const void*, 5>                                        programs {};
 			std::array<std::vector<ShaderRecompiler::IR::DescriptorValue>, 5> images, samplers, buffers;
-			std::array<std::vector<uint32_t>, 5>               user;
+			std::array<std::vector<uint32_t>, 5>                              user;
 		};
-		static Last last;
+		static Last                              last;
 		std::array<const ShaderStageRuntime*, 5> runtimes {};
 		for (uint32_t i = 0; i < vertex_stages.size() && i < 4; i++) runtimes[i] = &state.vertex_info[i].stage;
 		if (state.ps_active) runtimes[4] = &state.ps_input_info.stage;
 		bool same_programs = true, same_textures = true, same_buffers = true, same_user = true;
 		for (uint32_t i = 0; i < 5; i++) {
-			const void* program = runtimes[i] != nullptr ? runtimes[i]->program : nullptr;
+			const void* program = runtimes[i] != nullptr ? runtimes[i]->module : nullptr;
 			same_programs &= program == last.programs[i];
 			last.programs[i] = program;
 			if (runtimes[i] == nullptr) continue;
@@ -1979,63 +1855,73 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
 		descriptor_stages[stage_count++] = &bindings.vertex[i];
 	}
 	if (state.ps_active) {
-		if (!bindings.pixel) bindings.pixel.emplace();
-		PrepareBindings(state.ps_input_info.stage, *bindings.pixel);
-		descriptor_stages[stage_count++] = &*bindings.pixel;
+		PrepareBindings(state.ps_input_info.stage, bindings.pixel);
+		descriptor_stages[stage_count++] = &bindings.pixel;
 	}
 	if (repeats) DrawRepeats::DrawEnd();
 	const auto stages = std::span {descriptor_stages.data(), stage_count};
-	if (emit.indirect_stage != nullptr && state.vertex_info[0].stage.program->info.native_draw &&
+	if (emit.indirect_stage != nullptr && state.vertex_info[0].stage.module->info.info.native_draw &&
 	    emit.indirect_stage->snapshot->HasDeviceAddress()) {
-		const auto dword = state.vertex_info[0].stage.program->bindings.native_draw_dword;
+		const auto dword   = state.vertex_info[0].stage.module->info.bindings.native_draw_dword;
 		const auto address = emit.indirect_stage->snapshot->BufferDeviceAddress();
-		bindings.vertex[0].shader_data[dword] = static_cast<uint32_t>(address);
+		bindings.vertex[0].shader_data[dword]     = static_cast<uint32_t>(address);
 		bindings.vertex[0].shader_data[dword + 1] = static_cast<uint32_t>(address >> 32u);
 		bindings.vertex[0].shader_data[dword + 2] = emit.indirect_stage->stride;
 	}
-	// Discover indirect ranges before finalizing descriptors and vertex buffer handles.
 	if (emit.indirect_stage != nullptr) {
 		FrameBreakdown::Timer buffers_timer(FrameBreakdown::g_counters.dp_buffers_ns);
 		FrameBreakdown::Timer indirect_timer(FrameBreakdown::g_counters.dp_indirect_ns);
 		auto& source = *emit.indirect_stage;
-		auto& cache = m_context.GetBufferCache();
+		auto& cache  = m_context.GetBufferCache();
 		(void)cache.FindBuffer(source.args_addr, source.ArgsSize());
 		if (source.count_addr != 0) (void)cache.FindBuffer(source.count_addr, sizeof(uint32_t));
 	}
 	section.Stop();
 	ExecRegions::To(ExecRegions::DrawStages);
 	BufferCache::PerfTimerScope resolve_section(BufferCache::PerfTimer::DrawBindResolve);
-	PrepareGraphicsBindings(stages, std::span {state.colors, state.color_count});
+	PrepareGraphicsBindings(stages, m_targets);
 	ExecRegions::To(ExecRegions::DrawBuffers);
 	resolve_section.Stop();
 	BufferCache::PerfTimerScope vertex_section(BufferCache::PerfTimer::DrawVertex);
-	PreparedVertexBuffers vertex_bindings;
-	PreparedIndexBuffer   index_binding;
+	PreparedVertexBuffers       vertex_bindings;
+	PreparedIndexBuffer         index_binding;
+	vk::DeviceAddress           mesh_indices = 0;
 	if (!mesh_active) {
 		FrameBreakdown::Timer buffers_timer(FrameBreakdown::g_counters.dp_buffers_ns);
 		FrameBreakdown::Timer vertex_index_timer(FrameBreakdown::g_counters.dp_vertex_index_ns);
 		LogDrawPhase(draw.Name(), "PrepareVertexBuffers");
-		vertex_bindings = AcquireVertexBuffers(buffer, state.vertex_info[0]);
-		index_binding   = PrepareIndexBuffer(buffer, index_source);
+		AcquireVertexBuffers(buffer, state.vertex_info[0], vertex_bindings);
+		index_binding = PrepareIndexBuffer(buffer, index_source);
+	} else if (draw.indexed) {
+		FrameBreakdown::Timer buffers_timer(FrameBreakdown::g_counters.dp_buffers_ns);
+		FrameBreakdown::Timer vertex_index_timer(FrameBreakdown::g_counters.dp_vertex_index_ns);
+		const auto [indices, offset] =
+		    m_context.GetBufferCache().ObtainBuffer(index_begin, index_end - index_begin, false);
+		mesh_indices = indices->BufferDeviceAddress() + offset + (index_source.address & 3u);
 	}
-	// Upstream's DrawIndirectArgs records are never produced here: indirect draws take
-	// emit.indirect_stage (NativeIndirectDraw).
-	EXIT_IF(emit.indirect.address != 0);
+	std::pair<Buffer*, uint64_t> args_buffer {};
+	if (emit.indirect.address != 0) {
+		const auto size = static_cast<uint64_t>(emit.indirect.count - 1) * emit.indirect.stride +
+		                  (draw.indexed ? sizeof(vk::DrawIndexedIndirectCommand)
+		                                : sizeof(vk::DrawIndirectCommand));
+		args_buffer = m_context.GetBufferCache().ObtainBuffer(emit.indirect.address, size, false);
+		EXIT_IF((args_buffer.second & 3u) != 0);
+	}
 	if (draw.IsIndexed()) {
 		LogDrawPhase(draw.Name(), "CreatePipeline");
 	}
 	if (emit.indirect_stage != nullptr) {
 		FrameBreakdown::Timer buffers_timer(FrameBreakdown::g_counters.dp_buffers_ns);
 		FrameBreakdown::Timer indirect_timer(FrameBreakdown::g_counters.dp_indirect_ns);
-		auto& source = *emit.indirect_stage;
-		auto& cache = m_context.GetBufferCache();
+		auto&      source              = *emit.indirect_stage;
+		auto&      cache               = m_context.GetBufferCache();
 		const auto [args, args_offset] = cache.ObtainBuffer(source.args_addr, source.ArgsSize(), false);
-		Buffer* count = nullptr;
-		uint64_t count_offset = 0;
+		Buffer*  count                 = nullptr;
+		uint64_t count_offset          = 0;
 		if (source.count_addr != 0) {
 			const auto obtained = cache.ObtainBuffer(source.count_addr, sizeof(uint32_t), false);
-			count = obtained.first;
-			count_offset = obtained.second;
+			count               = obtained.first;
+			count_offset        = obtained.second;
 		}
 		const auto vk_copy = buffer.Handle();
 		buffer.EndRendering();
@@ -2043,36 +1929,39 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
 		ready.srcAccessMask = vk::AccessFlagBits::eMemoryWrite;
 		ready.dstAccessMask = vk::AccessFlagBits::eTransferRead;
 		vk_copy.pipelineBarrier(vk::PipelineStageFlagBits::eAllCommands,
-		                        vk::PipelineStageFlagBits::eTransfer, {}, 1, &ready, 0, nullptr, 0, nullptr);
+		                        vk::PipelineStageFlagBits::eTransfer, {}, 1, &ready, 0, nullptr, 0,
+		                        nullptr);
 		vk::BufferCopy copy {args_offset, 0, source.ArgsSize()};
 		vk_copy.copyBuffer(args->Handle(), source.snapshot->Handle(), 1, &copy);
 		if (count != nullptr) {
 			copy = vk::BufferCopy {count_offset, source.ArgsSize(), sizeof(uint32_t)};
 			vk_copy.copyBuffer(count->Handle(), source.snapshot->Handle(), 1, &copy);
 		} else {
-			vk_copy.updateBuffer(source.snapshot->Handle(), source.ArgsSize(), sizeof(uint32_t), &source.max_count);
+			vk_copy.updateBuffer(source.snapshot->Handle(), source.ArgsSize(), sizeof(uint32_t),
+			                     &source.max_count);
 		}
 		if (source.indexed) {
-			if (!m_native_indirect_prep) m_native_indirect_prep = std::make_shared<NativeIndirectPrep>(m_context.GetGraphics());
+			if (!m_native_indirect_prep) {
+				m_native_indirect_prep = std::make_shared<NativeIndirectPrep>(m_context.GetGraphics());
+			}
 			m_native_indirect_prep->Record(buffer, source);
 		}
 		vk::MemoryBarrier copied {};
 		copied.srcAccessMask = vk::AccessFlagBits::eTransferWrite | vk::AccessFlagBits::eShaderWrite;
-		copied.dstAccessMask = vk::AccessFlagBits::eIndirectCommandRead | vk::AccessFlagBits::eHostRead | vk::AccessFlagBits::eShaderRead;
-		vk_copy.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer | vk::PipelineStageFlagBits::eComputeShader,
-		                        vk::PipelineStageFlagBits::eDrawIndirect | vk::PipelineStageFlagBits::eHost | vk::PipelineStageFlagBits::eVertexShader,
+		copied.dstAccessMask = vk::AccessFlagBits::eIndirectCommandRead |
+		                       vk::AccessFlagBits::eHostRead | vk::AccessFlagBits::eShaderRead;
+		vk_copy.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer |
+		                            vk::PipelineStageFlagBits::eComputeShader,
+		                        vk::PipelineStageFlagBits::eDrawIndirect |
+		                            vk::PipelineStageFlagBits::eHost |
+		                            vk::PipelineStageFlagBits::eVertexShader,
 		                        {}, 1, &copied, 0, nullptr, 0, nullptr);
 	}
 	vertex_section.Stop();
 	ExecRegions::To(ExecRegions::DrawVertex);
-	BufferCache::PerfTimerScope pipeline_section(BufferCache::PerfTimer::DrawPipeline);
-	// Pipeline bucket: paused around CommitBindings (its own bucket) and stopped after the draw.
+	BufferCache::PerfTimerScope          pipeline_section(BufferCache::PerfTimer::DrawPipeline);
 	std::optional<FrameBreakdown::Timer> pipeline_timer;
 	pipeline_timer.emplace(FrameBreakdown::g_counters.dp_pipeline_ns);
-	// A draw with the register snapshot (context id), programs, topology, attachment formats and no
-	// fixed-function vertex input of the draw before it gets that draw's pipeline: every input of
-	// the pipeline key is the same (GetGraphicsPipeline builds a key of several hundred bytes and
-	// compares it). KYTY_PIPELINE_FRONT_VERIFY=1 looks the pipeline up anyway and compares.
 	struct PipelineFront {
 		uint64_t                 context_id = 0;
 		std::array<uint64_t, 4>  programs {};
@@ -2085,32 +1974,37 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
 	const auto&          front_vs     = vertex_stages.front();
 	uint64_t             attachments  = 0;
 	{
-		const auto mix = [&attachments](uint64_t value) { attachments = (attachments ^ value) * 0x100000001b3ull; };
-		mix(state.color_count);
-		for (uint32_t i = 0; i < state.color_count; i++) {
-			const auto& color = state.colors[i];
+		const auto mix = [&attachments](uint64_t value) {
+			attachments = (attachments ^ value) * 0x100000001b3ull;
+		};
+		mix(m_targets.color_count);
+		for (uint32_t i = 0; i < m_targets.color_count; i++) {
+			const auto& color = m_targets.colors[i];
 			mix((uint64_t {color.target_slot} << 48u) | (uint64_t {color.export_mapping.packed} << 40u) |
-			    (uint64_t {color.desc.info.samples} << 32u) | static_cast<uint64_t>(color.desc.view_info.format));
+			    (uint64_t {color.desc.info.samples} << 32u) |
+			    static_cast<uint64_t>(color.desc.view_info.format));
 			mix(static_cast<uint64_t>(color.desc.info.guest_format));
 		}
-		mix((static_cast<uint64_t>(state.depth->image_id ? 1 : 0) << 63u) |
-		    (uint64_t {state.depth->depth_test_enable} << 62u) | (uint64_t {state.depth->desc.info.samples} << 32u) |
-		    static_cast<uint64_t>(state.depth->desc.view_info.format));
+		mix((static_cast<uint64_t>(m_targets.depth.image_id ? 1 : 0) << 63u) |
+		    (uint64_t {static_cast<uint32_t>(m_targets.depth.desc.view_info.aspect)} << 56u) |
+		    (uint64_t {m_targets.depth.desc.info.samples} << 32u) |
+		    static_cast<uint64_t>(m_targets.depth.desc.view_info.format));
 	}
-	const std::array<uint64_t, 4> front_programs {state.programs.vertex[0].id, state.programs.vertex[1].id,
-	                                              state.programs.vertex[2].id,
-	                                              state.ps_active ? state.programs.pixel.id : ~uint64_t {0}};
-	const uint32_t                front_topology = static_cast<uint32_t>(topology) | (primitive_restart_enable ? 0x100u : 0u);
-	const bool front_hit = m_context_id != 0 && front.pipeline != nullptr && front.context_id == m_context_id &&
-	                       front.programs == front_programs && front.attachments == attachments &&
-	                       front.topology == front_topology && front_vs.buffers_num == 0 &&
-	                       front_vs.resources_num == 0;
-	auto& pipeline = front_hit && !front_verify
-	                     ? *front.pipeline
-	                     : m_context.GetPipelineCache().GetGraphicsPipeline(
-	                           std::span {state.colors, state.color_count}, *state.depth, vertex_stages, buffer,
-	                           state.ps_active ? &state.ps_input_info : nullptr, topology, primitive_restart_enable,
-	                           state.programs);
+	const std::array<uint64_t, 4> front_programs {
+	    state.vertex_info[0].stage.module->id,
+	    vertex_stages.size() > 1 ? state.vertex_info[1].stage.module->id : uint64_t {0},
+	    vertex_stages.size() > 2 ? state.vertex_info[2].stage.module->id : uint64_t {0},
+	    state.ps_active ? state.ps_input_info.stage.module->id : ~uint64_t {0}};
+	const uint32_t front_topology =
+	    static_cast<uint32_t>(state.topology) | (primitive_restart_enable ? 0x100u : 0u);
+	const bool front_hit = m_context_id != 0 && front.pipeline != nullptr &&
+	                       front.context_id == m_context_id && front.programs == front_programs &&
+	                       front.attachments == attachments && front.topology == front_topology &&
+	                       front_vs.buffers_num == 0 && front_vs.resources_num == 0;
+	auto& pipeline =
+	    front_hit && !front_verify
+	        ? *front.pipeline
+	        : m_context.GetPipelineCache().GetGraphicsPipeline(buffer, state, m_targets);
 	if (front_hit && front_verify && &pipeline != front.pipeline) {
 		EXIT("pipeline front: draw with the last draw's context, programs and attachments needs another pipeline\n");
 	}
@@ -2118,25 +2012,42 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
 	pipeline_section.Stop();
 	ExecRegions::To(ExecRegions::DrawPipeline);
 	BufferCache::PerfTimerScope attachments_section(BufferCache::PerfTimer::DrawAttachments);
-	vk::ImageAspectFlags feedback_aspects;
+	vk::ImageAspectFlags        feedback_aspects;
 	FrameBreakdown::Timer targets_timer(FrameBreakdown::g_pl.targets_ns, FrameBreakdown::Verbose());
-	const auto rendering =
-	    AcquireRenderTargets(buffer, state.colors, state.color_count, *state.depth,
-	                         feedback_aspects, stages);
+	const auto rendering = AcquireRenderTargets(buffer, m_targets.colors, m_targets.color_count,
+	                                            m_targets.depth, feedback_aspects, stages);
 	attachments_section.Stop();
-	// The attachments and their layouts, and whether the draw binds a storage image: the layouts
-	// its textures take depend on them (see CommitBindings()).
 	{
-		uint64_t signature = m_bound_storage ? 0x9e3779b97f4a7c15ull : 0x2545f4914f6cdd1dull;
-		const auto mix = [&signature](uint64_t value) { signature = (signature ^ value) * 0x100000001b3ull; };
+		uint64_t   signature = m_bound_storage ? 0x9e3779b97f4a7c15ull : 0x2545f4914f6cdd1dull;
+		const auto mix = [&signature](uint64_t value) {
+			signature = (signature ^ value) * 0x100000001b3ull;
+		};
 		for (uint32_t i = 0; i < rendering.num_color_attachments; i++) {
 			const auto& attachment = rendering.color_attachments[i];
 			mix(reinterpret_cast<uint64_t>(static_cast<VkImageView>(attachment.image_view)));
 			mix(static_cast<uint64_t>(attachment.image_layout));
 		}
-		mix(reinterpret_cast<uint64_t>(static_cast<VkImageView>(rendering.depth_stencil_attachment.image_view)));
+		mix(reinterpret_cast<uint64_t>(
+		    static_cast<VkImageView>(rendering.depth_stencil_attachment.image_view)));
 		mix(static_cast<uint64_t>(rendering.depth_stencil_attachment.image_layout));
 		m_lean_targets = signature;
+	}
+	vk::DeviceAddress task_params = 0;
+	if (mesh_task) {
+		const MeshTaskParams params {
+		    .records        = args_buffer.first->BufferDeviceAddress() + args_buffer.second,
+		    .index_address  = mesh_indices,
+		    .stride         = emit.indirect.stride,
+		    .index_size     = index_source.guest_element_size,
+		    .index_limit    = draw.index_count,
+		    .primitive_size = mesh.InputPrimitiveSize(),
+		    .group_step     = mesh.primitives_per_group * mesh.InputPrimitiveStep(),
+		    .max_groups     = limits.maxMeshWorkGroupCount[0],
+		    .max_instances  = limits.maxMeshWorkGroupCount[1],
+		    .max_total      = limits.maxMeshWorkGroupTotalCount,
+		};
+		auto& stream = m_context.GetBufferCache().GetUtilityBuffer(MemoryUsage::Stream);
+		task_params  = stream.BufferDeviceAddress() + stream.Copy(&params, sizeof(params), 8);
 	}
 	ExecRegions::To(ExecRegions::DrawTargets);
 	BufferCache::PerfTimerScope commit_section(BufferCache::PerfTimer::DrawCommit);
@@ -2166,51 +2077,41 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
 	pipeline_timer.emplace(FrameBreakdown::g_counters.dp_pipeline_ns);
 	std::optional<FrameBreakdown::Timer> vcommit2_timer;
 	vcommit2_timer.emplace(FrameBreakdown::g_pl.vcommit_ns, FrameBreakdown::Verbose());
-	if (mesh_active) {
-		const uint32_t draw_data[] {
-		    draw.index_count,
-		    draw.IsIndexed() ? static_cast<uint32_t>(emit.vertex_offset) : emit.first_vertex,
-		    emit.first_instance, index_source.guest_element_size,
-		    static_cast<uint32_t>(index_source.address),
-		    static_cast<uint32_t>(index_source.address >> 32u)};
-		static_assert(std::size(draw_data) == ShaderRecompiler::IR::PushData::MeshDrawDwordCount);
-		InvalidateRedundantBinds();
-		vk_buffer.pushConstants(pipeline.pipeline_layout,
-		                        vk::ShaderStageFlagBits::eMeshEXT |
-		                            vk::ShaderStageFlagBits::eFragment,
-		                        0, sizeof(draw_data), draw_data);
-	} else {
+	if (!mesh_active) {
 		CommitIndexBuffer(vk_buffer, index_binding);
 	}
 	vcommit2_timer.reset();
 	using ShaderRecompiler::IR::PushData;
-	const auto draw_stages =
-	    vk::ShaderStageFlagBits::eFragment |
-	    (mesh_active ? vk::ShaderStageFlagBits::eMeshEXT : vk::ShaderStageFlagBits::eVertex);
-	const auto draw_dwords =
-	    PushData::GraphicsDrawDwords(mesh_active, state.ps_input_info.object_primitive_id);
-	if (draw_dwords != 0) {
+	if (mesh_active) {
 		std::array<uint32_t, PushData::MeshDrawDwordCount> draw_data {};
-		if (mesh_active) {
+		if (mesh_task) {
+			draw_data[0] = static_cast<uint32_t>(task_params);
+			draw_data[1] = static_cast<uint32_t>(task_params >> 32u);
+		} else {
 			draw_data = {draw.index_count,
 			             static_cast<uint32_t>(emit.vertex_offset),
-			             emit.first_instance,
 			             index_source.guest_element_size,
-			             static_cast<uint32_t>(index_source.address),
-			             static_cast<uint32_t>(index_source.address >> 32u)};
-		} else {
-			draw_data[0] = buffer.GetUserConfig().GetObjectId();
+			             static_cast<uint32_t>(mesh_indices),
+			             static_cast<uint32_t>(mesh_indices >> 32u)};
 		}
-		vk_buffer.pushConstants(pipeline.pipeline_layout, draw_stages, 0,
-		                        draw_dwords * sizeof(uint32_t), draw_data.data());
+		InvalidateRedundantBinds();
+		vk_buffer.pushConstants(pipeline.pipeline_layout, pipeline.push_stages, 0,
+		                        sizeof(draw_data), draw_data.data());
+	}
+	if (state.ps_input_info.object_primitive_id) {
+		const auto object_id = buffer.GetUserConfig().GetObjectId();
+		InvalidateRedundantBinds();
+		vk_buffer.pushConstants(pipeline.pipeline_layout, pipeline.push_stages,
+		                        PushData::ObjectIdDword * sizeof(uint32_t), sizeof(object_id),
+		                        &object_id);
 	}
 	if (const auto planes = vertex_stages.back().user_clip_planes; planes != 0) {
-		vk_buffer.pushConstants(pipeline.pipeline_layout, draw_stages,
+		InvalidateRedundantBinds();
+		vk_buffer.pushConstants(pipeline.pipeline_layout, pipeline.push_stages,
 		                        PushData::UserClipPlaneDword * sizeof(uint32_t),
 		                        std::bit_width(planes) * 4u * sizeof(uint32_t),
 		                        buffer.GetRegisters().GetUserClipPlanes().data());
 	}
-
 
 	// KYTY_PIPELINE_MEMO. The pipeline bound by this path is remembered together with the recording it was bound
 	// in: (VkCommandBuffer, scheduler tick, graphics epoch). The tick advances on every submit, so a recycled
@@ -2249,12 +2150,12 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
 		static const void* dynamic_program = nullptr;
 		static uint64_t    dynamic_targets = 0;
 		static const bool  dynamic_verify  = std::getenv("KYTY_DYNAMIC_STATE_VERIFY") != nullptr;
-		const void*        last_program    = vertex_stages.back().stage.program;
+		const void*        last_program    = vertex_stages.back().stage.module;
 		const bool         dynamic_same    = m_context_id != 0 && m_context_id == dynamic_context &&
 		                          last_program == dynamic_program && m_lean_targets == dynamic_targets;
 		if (!dynamic_same || dynamic_verify) {
 			const auto dirty_before = dynamic_state.dirty_state;
-			UpdateGraphicsDynamicState(buffer, dynamic_state, vertex_stages.back(), *state.depth,
+			UpdateGraphicsDynamicState(buffer, dynamic_state, vertex_stages.back(), m_targets.depth,
 			                           rendering);
 			if (dynamic_same &&
 			    std::memcmp(&dirty_before, &dynamic_state.dirty_state, sizeof(dirty_before)) != 0) {
@@ -2281,17 +2182,16 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
 	}
 	if (shader_write_stages) {
 		// As for dispatches, buffer writes wait for earlier accesses to the memory.
-		m_context.GetCommandScheduler().EndRendering();
+		buffer.EndRendering();
 		ShaderWriteHazardBarrier(vk_buffer, shader_write_stages);
 	}
-
 	LogDrawPhase(draw.Name(), "BeginRendering");
 	if (!draw.IsIndexed()) {
 		SetDrawDebugPhase(buffer, submit_id, draw, 0x400u);
 	}
 	{
 		FrameBreakdown::Timer begin_timer(FrameBreakdown::g_pl.begin_ns, FrameBreakdown::Verbose());
-		m_context.GetCommandScheduler().BeginRendering(rendering);
+		buffer.BeginRendering(rendering);
 	}
 	if (same_bound && pipeline_memo) {
 		FrameBreakdown::VAdd(FrameBreakdown::g_pl.binds_skipped);
@@ -2307,28 +2207,29 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
 	}
 	const uint64_t crumb_vs = vertex_stages.empty() || !state.vertex_info[0].stage
 	                              ? 0
-	                              : state.vertex_info[0].stage.program->shader_hash;
+	                              : state.vertex_info[0].stage.module->info.shader_hash;
 	const uint64_t crumb_ps =
-	    state.ps_active && state.ps_input_info.stage ? state.ps_input_info.stage.program->shader_hash
-	                                                 : 0;
+	    state.ps_active && state.ps_input_info.stage
+	        ? state.ps_input_info.stage.module->info.shader_hash
+	        : 0;
 	const uint64_t crumb_info = (static_cast<uint64_t>(draw.index_count) << 32u) |
 	                            draw.instance_count;
 	// KYTY_IDLE_TRACE side-file info: first colour target (format << 32 | width << 16 | height).
 	uint64_t crumb_aux = 0;
-	if (state.color_count != 0) {
-		const auto& rt0 = state.colors[0];
+	if (m_targets.color_count != 0) {
+		const auto& rt0 = m_targets.colors[0];
 		const auto  ext = rt0.Extent();
 		crumb_aux = (static_cast<uint64_t>(rt0.desc.info.pixel_format) << 32u) |
 		            (static_cast<uint64_t>(ext.width & 0xffffu) << 16u) | (ext.height & 0xffffu);
 	}
-	DbgLogSmallTextureDraw(state.ps_active ? &*bindings.pixel : nullptr, state, draw, crumb_vs,
+	DbgLogSmallTextureDraw(state.ps_active ? &bindings.pixel : nullptr, m_targets, draw, crumb_vs,
 	                       crumb_ps);
 	// Debugging: KYTY_DBG_SKIP_PS=<hex hash>[,<hex hash>...] skips matching pixel shaders.
 	static const std::vector<uint64_t> skip_ps = [] {
 		std::vector<uint64_t> list;
-		const char* value = std::getenv("KYTY_DBG_SKIP_PS");
+		const char*           value = std::getenv("KYTY_DBG_SKIP_PS");
 		while (value != nullptr && *value != '\0') {
-			char* end = nullptr;
+			char*      end  = nullptr;
 			const auto hash = std::strtoull(value, &end, 16);
 			if (end == value) break;
 			if (hash != 0) list.push_back(hash);
@@ -2337,7 +2238,7 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
 		return list;
 	}();
 	const auto skipped_shader = std::find(skip_ps.begin(), skip_ps.end(), crumb_ps);
-	const bool skip_draw = skipped_shader != skip_ps.end();
+	const bool skip_draw      = skipped_shader != skip_ps.end();
 	if (skip_draw) {
 		static std::vector<std::atomic<uint32_t>> skipped(skip_ps.size());
 		if (skipped[static_cast<size_t>(skipped_shader - skip_ps.begin())].fetch_add(1) < 8) {
@@ -2353,24 +2254,38 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
 		const auto crumb =
 		    BreadcrumbBegin(m_context.GetGraphics(), vk_buffer, mesh_active ? "draw-mesh" : "draw",
 		                    crumb_vs, crumb_ps, crumb_info, crumb_aux);
-		if (mesh_active) {
+		auto&         occlusion_queries = m_context.GetOcclusionQueries();
+		const int32_t occlusion_query   = occlusion_queries.Begin(vk_buffer);
+		if (mesh_task) {
+			vk_buffer.drawMeshTasksEXT(emit.indirect.count, 1, 1);
+		} else if (mesh_active) {
 			vk_buffer.drawMeshTasksEXT(mesh_groups, draw.instance_count, 1);
-		} else {
-			if (emit.indirect_stage != nullptr) {
-				const auto& source = *emit.indirect_stage;
-				if (source.indexed && source.count_addr != 0) {
-					vk_buffer.drawIndexedIndirectCount(source.snapshot->Handle(), 0, source.snapshot->Handle(), source.ArgsSize(), source.max_count, source.stride);
-				} else if (source.indexed) {
-					vk_buffer.drawIndexedIndirect(source.snapshot->Handle(), 0, source.max_count, source.stride);
-				} else if (source.count_addr != 0) {
-					vk_buffer.drawIndirectCount(source.snapshot->Handle(), 0, source.snapshot->Handle(), source.ArgsSize(), source.max_count, source.stride);
-				} else {
-					vk_buffer.drawIndirect(source.snapshot->Handle(), 0, source.max_count, source.stride);
-				}
+		} else if (emit.indirect_stage != nullptr) {
+			const auto& source = *emit.indirect_stage;
+			if (source.indexed && source.count_addr != 0) {
+				vk_buffer.drawIndexedIndirectCount(source.snapshot->Handle(), 0,
+				                                   source.snapshot->Handle(), source.ArgsSize(),
+				                                   source.max_count, source.stride);
+			} else if (source.indexed) {
+				vk_buffer.drawIndexedIndirect(source.snapshot->Handle(), 0, source.max_count,
+				                              source.stride);
+			} else if (source.count_addr != 0) {
+				vk_buffer.drawIndirectCount(source.snapshot->Handle(), 0, source.snapshot->Handle(),
+				                            source.ArgsSize(), source.max_count, source.stride);
 			} else {
-				EmitDrawPrimitives(ucfg, vk_buffer, draw, emit);
+				vk_buffer.drawIndirect(source.snapshot->Handle(), 0, source.max_count,
+				                       source.stride);
 			}
+		} else if (args_buffer.first == nullptr) {
+			EmitDrawPrimitives(ucfg, vk_buffer, draw, emit);
+		} else if (draw.indexed) {
+			vk_buffer.drawIndexedIndirect(args_buffer.first->Handle(), args_buffer.second,
+			                              emit.indirect.count, emit.indirect.stride);
+		} else {
+			vk_buffer.drawIndirect(args_buffer.first->Handle(), args_buffer.second,
+			                       emit.indirect.count, emit.indirect.stride);
 		}
+		occlusion_queries.End(vk_buffer, occlusion_query);
 		BreadcrumbEnd(m_context.GetGraphics(), vk_buffer, crumb);
 		FrameBreakdown::DrawEmitted();
 	}
@@ -2378,31 +2293,31 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
 	pipeline_timer.reset();
 
 	if (FrameDump::TraceEnabled()) {
-		for (uint32_t i = 0; i < state.color_count && i < RENDER_COLOR_ATTACHMENTS_MAX; i++) {
-			const auto& d = state.colors[i].desc.info.data;
+		for (uint32_t i = 0; i < m_targets.color_count && i < RENDER_COLOR_ATTACHMENTS_MAX; i++) {
+			const auto& d = m_targets.colors[i].desc.info.data;
 			FrameDump::TraceWrite("draw-rt", d.address, d.address + d.size, "draw", crumb_ps);
 		}
 	}
 	if (FrameDump::Active()) {
 		FrameDump::TargetRef color_refs[RENDER_COLOR_ATTACHMENTS_MAX];
-		for (uint32_t i = 0; i < state.color_count && i < RENDER_COLOR_ATTACHMENTS_MAX; i++) {
-			const auto& c = state.colors[i];
+		for (uint32_t i = 0; i < m_targets.color_count && i < RENDER_COLOR_ATTACHMENTS_MAX; i++) {
+			const auto& c = m_targets.colors[i];
 			auto&       r = color_refs[i];
-			r.view      = rendering.color_attachments[c.target_slot].image_view;
-			r.layout    = rendering.color_attachments[c.target_slot].image_layout;
-			r.image_id  = c.image_id;
-			r.slot      = c.target_slot;
-			r.desc      = &c.desc;
-			r.mip       = c.guest_mip_level;
-			r.layer     = c.guest_array_layer;
-			r.extent    = c.Extent();
+			r.view        = rendering.color_attachments[c.target_slot].image_view;
+			r.layout      = rendering.color_attachments[c.target_slot].image_layout;
+			r.image_id    = c.image_id;
+			r.slot        = c.target_slot;
+			r.desc        = &c.desc;
+			r.mip         = c.guest_mip_level;
+			r.layer       = c.guest_array_layer;
+			r.extent      = c.Extent();
 		}
 		FrameDump::TargetRef depth_ref;
-		if (state.depth->image_id) {
+		if (m_targets.depth.image_id) {
 			depth_ref.view     = rendering.depth_stencil_attachment.image_view;
 			depth_ref.layout   = rendering.depth_stencil_attachment.image_layout;
-			depth_ref.image_id = state.depth->image_id;
-			depth_ref.desc     = &state.depth->desc;
+			depth_ref.image_id = m_targets.depth.image_id;
+			depth_ref.desc     = &m_targets.depth.desc;
 		}
 		FrameDump::DrawLog log;
 		log.vs_hash       = crumb_vs;
@@ -2411,48 +2326,52 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
 		log.instances     = draw.instance_count;
 		log.indexed       = draw.IsIndexed();
 		log.mesh          = mesh_active;
-		log.indirect      = emit.indirect_stage != nullptr;
+		log.indirect      = emit.indirect_stage != nullptr || args_buffer.first != nullptr;
 		log.ps_active     = state.ps_active;
-		log.depth_test    = state.depth->depth_test_enable;
-		log.depth_write   = state.depth->depth_write_enable;
-		log.depth_compare = state.depth->depth_compare_op;
+		log.depth_test    = m_targets.depth.depth_test_enable;
+		log.depth_write   = m_targets.depth.depth_write_enable;
+		log.depth_compare = m_targets.depth.depth_compare_op;
 		log.colors        = std::span<const FrameDump::TargetRef>(
-            color_refs, std::min<uint32_t>(state.color_count, RENDER_COLOR_ATTACHMENTS_MAX));
-		log.depth         = state.depth->image_id ? &depth_ref : nullptr;
+            color_refs, std::min<uint32_t>(m_targets.color_count, RENDER_COLOR_ATTACHMENTS_MAX));
+		log.depth         = m_targets.depth.image_id ? &depth_ref : nullptr;
 		for (uint32_t i = 0; i < vertex_stages.size() && i < 3; i++) {
 			log.vs_images[i] = &bindings.vertex[i].images;
 		}
-		log.ps_images = state.ps_active && bindings.pixel ? &bindings.pixel->images : nullptr;
-		log.ps_bindings = state.ps_active && bindings.pixel ? &*bindings.pixel : nullptr;
-		log.skipped = skip_draw;
+		log.ps_images   = state.ps_active ? &bindings.pixel.images : nullptr;
+		log.ps_bindings = state.ps_active ? &bindings.pixel : nullptr;
+		log.skipped     = skip_draw;
 		if (emit.indirect_stage != nullptr) {
-			log.indirect_snapshot = emit.indirect_stage->snapshot;
-			log.indirect_args_size = emit.indirect_stage->ArgsSize();
+			log.indirect_snapshot   = emit.indirect_stage->snapshot;
+			log.indirect_args_size  = emit.indirect_stage->ArgsSize();
 			log.indirect_guest_addr = emit.indirect_stage->args_addr;
-			log.indirect_stride = emit.indirect_stage->stride;
-			log.indirect_max_count = emit.indirect_stage->max_count;
+			log.indirect_stride     = emit.indirect_stage->stride;
+			log.indirect_max_count  = emit.indirect_stage->max_count;
 		}
 		const auto& regs = buffer.GetRegisters();
-		const auto& dc = regs.GetDepthControl();
-		log.state_text = fmt::format("    guest_state: rt_mask=0x{:08x} shader_mask=0x{:08x} stencil={} front_func={} back_func={}\n",
-		    regs.GetRenderTargetMask(), regs.GetShaderRegisters().m_cbShaderMask,
-		    dc.stencil_enable, dc.stencilfunc, dc.stencilfunc_bf);
-		for (uint32_t i = 0; i < state.color_count; ++i) {
-			const auto slot = state.colors[i].target_slot;
+		const auto& dc   = regs.GetDepthControl();
+		log.state_text   = fmt::format(
+            "    guest_state: rt_mask=0x{:08x} shader_mask=0x{:08x} stencil={} front_func={} back_func={}\n",
+            regs.GetRenderTargetMask(), regs.GetShaderRegisters().m_cbShaderMask, dc.stencil_enable,
+            dc.stencilfunc, dc.stencilfunc_bf);
+		for (uint32_t i = 0; i < m_targets.color_count; ++i) {
+			const auto  slot  = m_targets.colors[i].target_slot;
 			const auto& blend = regs.GetBlendControl(slot);
-			log.state_text += fmt::format("    blend[{}]: enable={} color_src={} color_dst={} color_op={} separate_alpha={} alpha_src={} alpha_dst={} alpha_op={} export_mode={}\n",
-			    slot, blend.enable, blend.color_srcblend, blend.color_destblend, blend.color_comb_fcn,
-			    blend.separate_alpha_blend, blend.alpha_srcblend, blend.alpha_destblend,
-			    blend.alpha_comb_fcn, state.ps_input_info.target_output_mode[slot]);
+			log.state_text += fmt::format(
+			    "    blend[{}]: enable={} color_src={} color_dst={} color_op={} separate_alpha={} alpha_src={} alpha_dst={} alpha_op={} export_mode={}\n",
+			    slot, blend.enable, blend.color_srcblend, blend.color_destblend,
+			    blend.color_comb_fcn, blend.separate_alpha_blend, blend.alpha_srcblend,
+			    blend.alpha_destblend, blend.alpha_comb_fcn,
+			    state.ps_input_info.target_output_mode[slot]);
 		}
 		const auto& viewport = regs.GetScreenViewport();
 		for (uint32_t i = 0; i < std::size(viewport.viewports); ++i) {
-			const auto& v = viewport.viewports[i];
-			const auto sc = calc_final_scissor(viewport, regs.GetScanModeControl(),
-			    vk::Extent2D {rendering.width, rendering.height}, i);
-			log.state_text += fmt::format("    viewport[{}]: x={} y={} w={} h={} scissor=({},{})-({},{})\n",
-			    i, v.xoffset-v.xscale, v.yoffset-v.yscale, 2*v.xscale, 2*v.yscale,
-			    sc.left, sc.top, sc.right, sc.bottom);
+			const auto& v  = viewport.viewports[i];
+			const auto  sc = calc_final_scissor(viewport, regs.GetScanModeControl(),
+			                                    vk::Extent2D {rendering.width, rendering.height}, i);
+			log.state_text += fmt::format(
+			    "    viewport[{}]: x={} y={} w={} h={} scissor=({},{})-({},{})\n", i,
+			    v.xoffset - v.xscale, v.yoffset - v.yscale, 2 * v.xscale, 2 * v.yscale, sc.left,
+			    sc.top, sc.right, sc.bottom);
 		}
 		FrameDump::OnDraw(m_context, log);
 	}
@@ -2460,14 +2379,13 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
 	Common::DebugCounters::Add(Common::DebugCounters::Counter::Draws);
 	Common::DebugCounters::Add(Common::DebugCounters::Counter::DrawInstances, draw.instance_count);
 
-
 	if (!draw.IsIndexed()) {
 		SetDrawDebugPhase(buffer, submit_id, draw, 0x600u);
 	}
 	BufferCache::PerfCount(BufferCache::PerfEvent::Draw);
 	NoteShaderWork();
 	if (shader_write_stages) {
-		m_context.GetCommandScheduler().EndRendering();
+		buffer.EndRendering();
 		ShaderWriteBarrier(vk_buffer, shader_write_stages);
 	}
 	LogDrawPhase(draw.Name(), "DrawComplete");
@@ -2485,16 +2403,16 @@ static void LogZeroInstanceDraw(const char* kind, uint64_t submit_id, CommandBuf
 	if (!InstanceZeroDiag::Enabled() || !InstanceZeroDiag::TakeLine()) {
 		return;
 	}
-	const auto& regs       = buffer.GetRegisters();
-	const auto& depth_rt   = regs.GetDepthRenderTarget();
-	const auto& depth_size = regs.GetDepthDepthSizeXY();
-	const auto& dc         = regs.GetDepthControl();
-	const uint64_t depth   = depth_rt.z_write_base_addr != 0 ? depth_rt.z_write_base_addr
-	                                                         : depth_rt.z_read_base_addr;
-	const uint64_t rt0     = regs.GetRenderTarget(0).base.addr;
-	const char*    src     = instance_source == InstanceZeroDiag::kSourcePending   ? "pending"
-	                         : instance_source == InstanceZeroDiag::kSourcePersist ? "persist"
-	                                                                               : "explicit";
+	const auto&    regs       = buffer.GetRegisters();
+	const auto&    depth_rt   = regs.GetDepthRenderTarget();
+	const auto&    depth_size = depth_rt.size;
+	const auto&    dc         = regs.GetDepthControl();
+	const uint64_t depth      = depth_rt.z_write_base_addr != 0 ? depth_rt.z_write_base_addr
+	                                                            : depth_rt.z_read_base_addr;
+	const uint64_t rt0        = regs.GetRenderTarget(0).base.addr;
+	const char*    src        = instance_source == InstanceZeroDiag::kSourcePending   ? "pending"
+	                            : instance_source == InstanceZeroDiag::kSourcePersist ? "persist"
+	                                                                                  : "explicit";
 	std::printf("NHL27INST: %s #%llu count=%u instances=%u src=%s args=0x%llx depth=0x%llx "
 	            "%ux%u zwrite=%d ztest=%d zfunc=%u rt0=0x%llx\n",
 	            kind, static_cast<unsigned long long>(submit_id), count, instance_count, src,
@@ -2521,11 +2439,13 @@ struct DrawCostScope {
 	}
 	uint64_t                              vs = 0, ps = 0;
 	std::chrono::steady_clock::time_point start;
-	DrawCostScope(uint64_t vs_addr, uint64_t ps_addr): vs(vs_addr), ps(ps_addr), start(std::chrono::steady_clock::now()) {}
+	DrawCostScope(uint64_t vs_addr, uint64_t ps_addr)
+	    : vs(vs_addr), ps(ps_addr), start(std::chrono::steady_clock::now()) {}
 	~DrawCostScope() {
 		const auto now = std::chrono::steady_clock::now();
 		auto&      e   = Table()[vs * 0x9E3779B97F4A7C15ull ^ ps];
-		e.ns += static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(now - start).count());
+		e.ns += static_cast<uint64_t>(
+		    std::chrono::duration_cast<std::chrono::nanoseconds>(now - start).count());
 		e.count++;
 		e.vs = vs;
 		e.ps = ps;
@@ -2540,14 +2460,20 @@ struct DrawCostScope {
 			draws += entry.count;
 		}
 		std::sort(rows.begin(), rows.end(), [](const Entry& x, const Entry& y) { return x.ns > y.ns; });
-		std::printf("NHL27DRAWCOST: ---- total=%.1f ms draws=%llu pairs=%zu\n", static_cast<double>(total) / 1e6,
-		            static_cast<unsigned long long>(draws), rows.size());
+		std::printf("NHL27DRAWCOST: ---- total=%.1f ms draws=%llu pairs=%zu\n",
+		            static_cast<double>(total) / 1e6, static_cast<unsigned long long>(draws),
+		            rows.size());
 		for (size_t i = 0; i < rows.size() && i < 16; ++i) {
-			std::printf("NHL27DRAWCOST: %7.1f ms %5.1f%% n=%7llu avg=%6.2f us vs=0x%llx ps=0x%llx\n",
-			            static_cast<double>(rows[i].ns) / 1e6, 100.0 * static_cast<double>(rows[i].ns) / std::max<double>(1.0, static_cast<double>(total)),
-			            static_cast<unsigned long long>(rows[i].count),
-			            static_cast<double>(rows[i].ns) / 1e3 / static_cast<double>(std::max<uint64_t>(1, rows[i].count)),
-			            static_cast<unsigned long long>(rows[i].vs), static_cast<unsigned long long>(rows[i].ps));
+			std::printf(
+			    "NHL27DRAWCOST: %7.1f ms %5.1f%% n=%7llu avg=%6.2f us vs=0x%llx ps=0x%llx\n",
+			    static_cast<double>(rows[i].ns) / 1e6,
+			    100.0 * static_cast<double>(rows[i].ns) /
+			        std::max<double>(1.0, static_cast<double>(total)),
+			    static_cast<unsigned long long>(rows[i].count),
+			    static_cast<double>(rows[i].ns) / 1e3 /
+			        static_cast<double>(std::max<uint64_t>(1, rows[i].count)),
+			    static_cast<unsigned long long>(rows[i].vs),
+			    static_cast<unsigned long long>(rows[i].ps));
 		}
 		std::fflush(stdout);
 		Table().clear();
@@ -2555,24 +2481,35 @@ struct DrawCostScope {
 };
 } // namespace
 
-// Vulkan offsets for a prepared draw, or nullopt when its indirect records need CPU counts, as
-// mesh and quad-list draws do. Indirect records carry their own offsets.
+// Vulkan offsets for a prepared draw, or nullopt when its indirect records need the CPU:
+// quad-list draws for counts, tessellation draws for the index/SGPR prolog and mesh draws without
+// room for the task payload. Indirect records carry their own offsets.
 static std::optional<DrawEmitInfo> ResolveDrawEmit(const HW::UserConfig&        ucfg,
                                                    const ShaderVertexInputInfo& vs,
                                                    DrawOffsetSource             source,
                                                    int32_t                      first_vertex,
                                                    uint32_t                     first_instance,
                                                    const DrawIndirectArgs&      indirect) {
+	if ((indirect.address != 0 || source == DrawOffsetSource::IndirectArgs) &&
+	    ucfg.GetIndexOffset() != 0) {
+		static std::once_flag warning_once;
+		std::call_once(warning_once, [&] {
+			Log::WriteToConsoleAndLog(fmt::format(
+			    "GPU: indirect draw ignores GE_INDX_OFFSET=0x{:08x}; geometry may be incorrect.\n",
+			    ucfg.GetIndexOffset()));
+		});
+	}
 	if (indirect.address != 0) {
-		if (vs.stage.program->stage == ShaderType::Mesh ||
-		    ucfg.GetPrimType() == Prospero::PrimitiveType::kQuadListLegacy) {
+		if (!vs.indirect_draw ||
+		    ucfg.GetPrimType() == Prospero::PrimitiveType::kQuadListLegacy ||
+		    vs.indirect_offsets != indirect.offsets) {
 			return std::nullopt;
 		}
 		return DrawEmitInfo {.indirect = indirect};
 	}
 	if (source == DrawOffsetSource::IndirectArgs) {
 		// Native fetches consume the patched SGPRs; rewritten fetches need Vulkan offsets.
-		return vs.fetch_embedded
+		return vs.has_dynamic_vertex_fetch
 		           ? DrawEmitInfo {.vertex_offset = first_vertex, .first_instance = first_instance}
 		           : DrawEmitInfo {};
 	}
@@ -2582,27 +2519,22 @@ static std::optional<DrawEmitInfo> ResolveDrawEmit(const HW::UserConfig&        
 }
 
 bool RenderExecutor::DrawIndex(uint64_t submit_id, CommandBuffer& buffer,
-
                                const DrawIndexArgs& args) {
 	KYTY_PROFILER_FUNCTION();
-	ExecRegions::Scope regions(ExecRegions::DrawExit);
+	ExecRegions::Scope           regions(ExecRegions::DrawExit);
 	std::optional<DrawCostScope> draw_cost;
 	if (DrawCostScope::Enabled()) {
 		const auto& vs_info = buffer.GetShaders().GetVs();
-		draw_cost.emplace(vs_info.gs_regs.data_addr != 0 ? vs_info.gs_regs.data_addr : vs_info.es_regs.data_addr,
-		                  buffer.GetShaders().GetPs().ps_regs.data_addr);
+		draw_cost.emplace(
+		    vs_info.gs_regs.data_addr != 0 ? vs_info.gs_regs.data_addr : vs_info.es_regs.data_addr,
+		    buffer.GetShaders().GetPs().ps_regs.data_addr);
 	}
 
-	EXIT_IF(buffer.IsInvalid());
 	EXIT_IF(args.offset_source == DrawOffsetSource::DrawState && args.first_instance != 0);
 	m_context.GetCommandScheduler().PopPendingOperations(false);
 	ExecRegions::To(ExecRegions::PrePending);
 	auto& ucfg   = buffer.GetUserConfig();
 	auto& sh_ctx = buffer.GetShaders();
-
-	buffer.SetDebugInfo(static_cast<uint32_t>(CommandBufferDebugOp::DrawIndex), submit_id,
-	                    args.index_count, 0, 1, args.instance_count,
-	                    reinterpret_cast<uint64_t>(args.index_addr));
 
 	Common::LockGuard lock(m_context.GetMutex());
 	if (args.index_count == 0 || (args.instance_count == 0 && args.indirect.address == 0)) {
@@ -2612,9 +2544,8 @@ bool RenderExecutor::DrawIndex(uint64_t submit_id, CommandBuffer& buffer,
 	}
 	ExecRegions::To(ExecRegions::PreLock);
 
-	if (ConsumeMetadataColorOperation(buffer, args.render_target_slice_offset) ||
-	    DepthStencilCopy(buffer) ||
-	    ResolveColorTargets(buffer, args.render_target_slice_offset)) {
+	if (ConsumeMetadataColorOperation(buffer) || DepthStencilCopy(buffer) ||
+	    ResolveColorTargets(buffer)) {
 		InvalidateRenderTargetMemo();
 		ResetBindings();
 		return true;
@@ -2651,7 +2582,7 @@ bool RenderExecutor::DrawIndex(uint64_t submit_id, CommandBuffer& buffer,
 		m_checked_context_id = m_context_id;
 	}
 
-	vk::PrimitiveTopology topology = vk::PrimitiveTopology::ePointList;
+	vk::PrimitiveTopology topology {};
 	if (!GetDrawTopology(ucfg, topology)) {
 		return true;
 	}
@@ -2659,21 +2590,13 @@ bool RenderExecutor::DrawIndex(uint64_t submit_id, CommandBuffer& buffer,
 	DrawIndexBufferSource index_source {};
 	index_source.address = reinterpret_cast<uint64_t>(args.index_addr);
 	switch (static_cast<Prospero::IndexType>(args.index_type_and_size)) {
-		case Prospero::IndexType::kIndex16:
-			index_source.type               = vk::IndexType::eUint16;
-			index_source.guest_element_size = 2;
-			break;
-		case Prospero::IndexType::kIndex32:
-			index_source.type               = vk::IndexType::eUint32;
-			index_source.guest_element_size = 4;
-			break;
-		case Prospero::IndexType::kIndex8:
-			index_source.guest_element_size = 1;
-			break;
+		case Prospero::IndexType::kIndex16: index_source.guest_element_size = 2; break;
+		case Prospero::IndexType::kIndex32: index_source.guest_element_size = 4; break;
+		case Prospero::IndexType::kIndex8: index_source.guest_element_size = 1; break;
 		default: EXIT("unknown index_type_and_size: %u\n", args.index_type_and_size);
 	}
-	index_source.size = static_cast<uint64_t>(args.index_count) * index_source.guest_element_size;
-	const bool primitive_restart = ResolvePrimitiveRestart(buffer, index_source);
+	index_source.size                    = static_cast<uint64_t>(args.index_count) * index_source.guest_element_size;
+	const bool primitive_restart_enable = ResolvePrimitiveRestart(buffer, index_source);
 
 	std::vector<uint16_t> expanded_indices;
 	if (index_source.guest_element_size == 1) {
@@ -2681,18 +2604,23 @@ bool RenderExecutor::DrawIndex(uint64_t submit_id, CommandBuffer& buffer,
 		const auto* src = static_cast<const uint8_t*>(args.index_addr);
 		expanded_indices.resize(args.index_count);
 		for (uint32_t i = 0; i < args.index_count; i++) {
-			expanded_indices[i] = primitive_restart && src[i] == 0xffu ? 0xffffu : src[i];
+			expanded_indices[i] =
+			    primitive_restart_enable && src[i] == 0xffu ? 0xffffu : src[i];
 		}
 		index_source.host_data = expanded_indices.data();
 		index_source.size      = expanded_indices.size() * sizeof(uint16_t);
 	}
 
-	const DrawCallInfo draw {CommandBufferDebugOp::DrawIndex, args.index_count,
-	                        args.instance_count, args.first_instance};
+	const DrawCallInfo draw {true, args.index_count, args.instance_count, args.first_instance};
 	bool               shaders_resolved = false;
 	ExecRegions::To(ExecRegions::EntryPre);
-	auto& state = AcquireDrawRenderState(ucfg.GetPrimType() == Prospero::PrimitiveType::kPatch,
-	                                     shaders_resolved);
+	auto& state = AcquireDrawRenderState(
+	    ucfg.GetPrimType() == Prospero::PrimitiveType::kPatch || args.indirect.address != 0,
+	    shaders_resolved);
+	state.topology                 = topology;
+	state.primitive_restart_enable = primitive_restart_enable;
+	state.indirect_offsets         = args.indirect.offsets;
+	state.indirect_draw            = args.indirect.address != 0;
 	ExecRegions::To(ExecRegions::EntryAcquire);
 	if (!PrepareDrawRenderState(buffer, shaders_resolved, draw, args.render_target_slice_offset,
 	                            state)) {
@@ -2701,13 +2629,11 @@ bool RenderExecutor::DrawIndex(uint64_t submit_id, CommandBuffer& buffer,
 	}
 	ExecRegions::To(ExecRegions::EntryState);
 
-	LogDrawStateIfNeeded(buffer, draw, state, args.index_type_and_size,
-	                     args.index_addr);
+	LogDrawStateIfNeeded(buffer, draw, state, m_targets, args.index_type_and_size, args.index_addr);
 	const auto emit = ResolveDrawEmit(ucfg, state.vertex_info[0], args.offset_source,
 	                                  args.base_vertex, args.first_instance, args.indirect);
 	if (emit) {
-		ExecutePreparedDraw(submit_id, buffer, draw, state, topology, *emit, index_source,
-		                    primitive_restart);
+		ExecutePreparedDraw(submit_id, buffer, draw, state, *emit, index_source);
 	}
 	ResetBindings();
 	return emit.has_value();
@@ -2717,15 +2643,10 @@ bool RenderExecutor::DrawIndex(uint64_t submit_id, CommandBuffer& buffer,
 bool RenderExecutor::DrawAuto(uint64_t submit_id, CommandBuffer& buffer, const DrawAutoArgs& args) {
 	KYTY_PROFILER_FUNCTION();
 
-	EXIT_IF(buffer.IsInvalid());
 	EXIT_IF(args.offset_source == DrawOffsetSource::DrawState && args.first_instance != 0);
 	m_context.GetCommandScheduler().PopPendingOperations(false);
 	auto& ucfg   = buffer.GetUserConfig();
 	auto& sh_ctx = buffer.GetShaders();
-
-	buffer.SetDebugInfo(static_cast<uint32_t>(CommandBufferDebugOp::DrawIndexAuto), submit_id,
-	                    args.vertex_count, 0, args.first_vertex, args.instance_count,
-	                    args.first_instance);
 
 	Common::LockGuard lock(m_context.GetMutex());
 	if (args.indirect.address == 0 && (args.vertex_count == 0 || args.instance_count == 0)) {
@@ -2734,9 +2655,8 @@ bool RenderExecutor::DrawAuto(uint64_t submit_id, CommandBuffer& buffer, const D
 		return true;
 	}
 
-	if (ConsumeMetadataColorOperation(buffer, args.render_target_slice_offset) ||
-	    DepthStencilCopy(buffer) ||
-	    ResolveColorTargets(buffer, args.render_target_slice_offset)) {
+	if (ConsumeMetadataColorOperation(buffer) || DepthStencilCopy(buffer) ||
+	    ResolveColorTargets(buffer)) {
 		InvalidateRenderTargetMemo();
 		ResetBindings();
 		return true;
@@ -2768,17 +2688,20 @@ bool RenderExecutor::DrawAuto(uint64_t submit_id, CommandBuffer& buffer, const D
 		m_checked_context_id = m_context_id;
 	}
 
-	const DrawCallInfo draw {CommandBufferDebugOp::DrawIndexAuto,
-	                         args.vertex_count, args.instance_count, args.first_instance};
-
-	vk::PrimitiveTopology topology = vk::PrimitiveTopology::ePointList;
+	const DrawCallInfo    draw {false, args.vertex_count, args.instance_count, args.first_instance};
+	vk::PrimitiveTopology topology {};
 	if (!GetDrawTopology(ucfg, topology)) {
 		ResetBindings();
 		return true;
 	}
 	bool  shaders_resolved = false;
-	auto& state = AcquireDrawRenderState(ucfg.GetPrimType() == Prospero::PrimitiveType::kPatch,
-	                                     shaders_resolved);
+	auto& state            = AcquireDrawRenderState(
+        ucfg.GetPrimType() == Prospero::PrimitiveType::kPatch || args.indirect.address != 0,
+        shaders_resolved);
+	state.topology                 = topology;
+	state.primitive_restart_enable = false;
+	state.indirect_offsets         = args.indirect.offsets;
+	state.indirect_draw            = args.indirect.address != 0;
 	if (!PrepareDrawRenderState(buffer, shaders_resolved, draw, args.render_target_slice_offset,
 	                            state)) {
 		ResetBindings();
@@ -2787,7 +2710,7 @@ bool RenderExecutor::DrawAuto(uint64_t submit_id, CommandBuffer& buffer, const D
 
 	const bool rect_list = Prospero::IsRectList(ucfg.GetPrimType());
 	if (rect_list && state.vertex_info[0].buffers_num == 0 &&
-	    state.vertex_info[0].stage.program->param_export_mask == 0 &&
+	    state.vertex_info[0].stage.module->info.param_export_mask == 0 &&
 	    state.ps_input_info.input_num != 0) {
 		if (graphics_debug_dump_enabled()) {
 			LOGF("DrawIndexAuto: skipping rect-list draw with no VS param exports and PS inputs: "
@@ -2799,12 +2722,12 @@ bool RenderExecutor::DrawAuto(uint64_t submit_id, CommandBuffer& buffer, const D
 		return true;
 	}
 
-	LogDrawStateIfNeeded(buffer, draw, state, 0, nullptr);
+	LogDrawStateIfNeeded(buffer, draw, state, m_targets, 0, nullptr);
 	const auto emit = ResolveDrawEmit(ucfg, state.vertex_info[0], args.offset_source,
 	                                  static_cast<int32_t>(args.first_vertex), args.first_instance,
 	                                  args.indirect);
 	if (emit) {
-		ExecutePreparedDraw(submit_id, buffer, draw, state, topology, *emit, {}, false);
+		ExecutePreparedDraw(submit_id, buffer, draw, state, *emit, {});
 	}
 	ResetBindings();
 	return emit.has_value();
@@ -2813,81 +2736,104 @@ bool RenderExecutor::DrawAuto(uint64_t submit_id, CommandBuffer& buffer, const D
 bool RenderExecutor::DrawAutoIndirect(uint64_t submit_id, CommandBuffer& buffer,
                                       NativeIndirectDraw& source) {
 	const auto& graphics = m_context.GetGraphics();
-	const bool patched = std::ranges::any_of(source.shader_regs, [](uint32_t reg) { return reg != Pm4::SH_NOP; });
-	if (patched && (!graphics.native_draw_parameters_enabled || source.ArgsSize() > UINT32_MAX ||
-	    !std::ranges::all_of(source.shader_regs, [](uint32_t reg) { return reg == Pm4::SH_NOP ||
-	        (reg >= Pm4::SPI_SHADER_USER_DATA_GS_0 && reg <= Pm4::SPI_SHADER_USER_DATA_GS_31); }))) return false;
-	if (source.indexed && (static_cast<uint64_t>(source.max_count) + 63u) / 64u >
-	    graphics.GetPhysicalDeviceProperties().limits.maxComputeWorkGroupCount[0]) return false;
+	const bool  patched =
+	    std::ranges::any_of(source.shader_regs, [](uint32_t reg) { return reg != Pm4::SH_NOP; });
+	if (patched &&
+	    (!graphics.native_draw_parameters_enabled || source.ArgsSize() > UINT32_MAX ||
+	     !std::ranges::all_of(source.shader_regs, [](uint32_t reg) {
+		     return reg == Pm4::SH_NOP || (reg >= Pm4::SPI_SHADER_USER_DATA_GS_0 &&
+		                                   reg <= Pm4::SPI_SHADER_USER_DATA_GS_31);
+	     }))) {
+		return false;
+	}
+	if (source.indexed &&
+	    (static_cast<uint64_t>(source.max_count) + 63u) / 64u >
+	        graphics.GetPhysicalDeviceProperties().limits.maxComputeWorkGroupCount[0]) {
+		return false;
+	}
 	if (!graphics.native_indirect_enabled || source.max_count == 0 ||
 	    source.max_count > graphics.GetPhysicalDeviceProperties().limits.maxDrawIndirectCount ||
 	    source.stride < source.RecordSize() || (source.stride & 3u) != 0 ||
 	    (source.args_addr & 3u) != 0 || (source.count_addr & 3u) != 0 ||
 	    !m_context.IsMapped(source.args_addr, source.ArgsSize()) ||
-	    (source.count_addr != 0 && !m_context.IsMapped(source.count_addr, sizeof(uint32_t)))) return false;
+	    (source.count_addr != 0 && !m_context.IsMapped(source.count_addr, sizeof(uint32_t)))) {
+		return false;
+	}
 	m_context.GetCommandScheduler().PopPendingOperations(false);
 	Common::LockGuard lock(m_context.GetMutex());
-	auto& ucfg = buffer.GetUserConfig();
-	const auto& ctx = buffer.GetRegisters();
+	auto&             ucfg = buffer.GetUserConfig();
+	const auto&       ctx  = buffer.GetRegisters();
 	// Unknown counts must not cause clear, resolve or metadata operations for an empty draw.
 	const auto color_mode = ctx.GetColorControl().mode;
 	if (color_mode != 1 || ucfg.GetPrimType() == Prospero::PrimitiveType::kQuadListLegacy ||
 	    ucfg.GetPrimType() == Prospero::PrimitiveType::kPatch ||
-	    !DrawHasValidVertexShader(buffer.GetShaders())) return false;
+	    !DrawHasValidVertexShader(buffer.GetShaders())) {
+		return false;
+	}
 	vk::PrimitiveTopology topology {};
 	if (!GetDrawTopology(ucfg, topology)) return false;
 	DrawIndexBufferSource index_source {};
-	bool restart = false;
+	bool                  restart = false;
 	if (source.indexed) {
-		if (source.index_type > 1 || source.index_count_limit == 0 || source.index_base == 0) return false;
+		if (source.index_type > 1 || source.index_count_limit == 0 || source.index_base == 0) {
+			return false;
+		}
 		index_source.guest_element_size = source.index_type == 0 ? 2u : 4u;
 		if ((source.index_base & (index_source.guest_element_size - 1u)) != 0) return false;
-		index_source.type = source.index_type == 0 ? vk::IndexType::eUint16 : vk::IndexType::eUint32;
 		index_source.address = source.index_base;
-		index_source.size = static_cast<uint64_t>(source.index_count_limit) * index_source.guest_element_size;
+		index_source.size =
+		    static_cast<uint64_t>(source.index_count_limit) * index_source.guest_element_size;
 		if (!m_context.IsMapped(index_source.address, index_source.size)) return false;
 		const auto control = ucfg.GetPrimitiveResetControl();
 		if ((control & ~3u) != 0) return false;
 		if ((control & 1u) != 0) {
 			const auto primitive = ucfg.GetPrimType();
-			if (primitive == Prospero::PrimitiveType::kTriStrip || primitive == Prospero::PrimitiveType::kTriFan || primitive == Prospero::PrimitiveType::kLineStrip) {
-				const uint32_t mask = source.index_type == 0 ? 0xffffu : UINT32_MAX;
-				const auto reset = ctx.GetPrimitiveResetIndex();
+			if (primitive == Prospero::PrimitiveType::kTriStrip ||
+			    primitive == Prospero::PrimitiveType::kTriFan ||
+			    primitive == Prospero::PrimitiveType::kLineStrip) {
+				const uint32_t mask  = source.index_type == 0 ? 0xffffu : UINT32_MAX;
+				const auto     reset = ctx.GetPrimitiveResetIndex();
 				if ((control & 2u) != 0 && (reset & ~mask) != 0) return false;
 				if ((reset & mask) != mask) return false;
 				restart = true;
 			}
 		}
 	}
-	const auto debug_op = source.indexed ? CommandBufferDebugOp::DrawIndex : CommandBufferDebugOp::DrawIndexAuto;
-	DrawCallInfo draw {debug_op, UINT32_MAX, UINT32_MAX, 0, &source};
+	const auto      debug_op = source.indexed ? CommandBufferDebugOp::DrawIndex
+	                                          : CommandBufferDebugOp::DrawIndexAuto;
+	DrawCallInfo    draw {source.indexed, UINT32_MAX, UINT32_MAX, 0, &source};
 	DrawRenderState state {};
 	ResetDrawRenderState(state, false);
-	if (!PrepareDrawRenderState(buffer, false, draw, 0, state)) { ResetBindings(); return false; }
-	if (state.programs.VertexStageCount() != 1 ||
+	state.topology                 = topology;
+	state.primitive_restart_enable = restart;
+	if (!PrepareDrawRenderState(buffer, false, draw, 0, state)) {
+		ResetBindings();
+		return false;
+	}
+	if (state.VertexStages().size() != 1 ||
 	    state.vertex_info[0].logical_stage != ShaderType::Vertex ||
-	    state.depth->depth_clear_enable || state.depth->stencil_clear_enable ||
+	    m_targets.depth.depth_clear_enable || m_targets.depth.stencil_clear_enable ||
 	    (Prospero::IsRectList(ucfg.GetPrimType()) && state.vertex_info[0].buffers_num == 0 &&
-	     state.vertex_info[0].stage.program->param_export_mask == 0 &&
-	     state.ps_input_info.input_num != 0)) { ResetBindings(); return false; }
-	auto& scheduler = m_context.GetCommandScheduler();
-	// The snapshot needs a device address whenever the draw path below reads it through one: indexed
-	// draws (NativeIndirectPrep) and vertex programs built with native draw parameters. The program can
-	// carry native_draw even when this draw's native_draw info is off (Oct 18 crash: Buffer without BDA).
+	     state.vertex_info[0].stage.module->info.param_export_mask == 0 &&
+	     state.ps_input_info.input_num != 0)) {
+		ResetBindings();
+		return false;
+	}
+	auto&      scheduler    = m_context.GetCommandScheduler();
 	const bool snapshot_bda = source.indexed || state.vertex_info[0].native_draw.Enabled() ||
-	                          (state.vertex_info[0].stage.program != nullptr &&
-	                           state.vertex_info[0].stage.program->info.native_draw);
-	source.snapshot = std::make_shared<Buffer>(m_context.GetGraphics(), scheduler,
-	    MemoryUsage::Download, 0, AllFlags | (snapshot_bda
-	        ? vk::BufferUsageFlagBits::eShaderDeviceAddress : vk::BufferUsageFlags {}),
+	                          (state.vertex_info[0].stage.module != nullptr &&
+	                           state.vertex_info[0].stage.module->info.info.native_draw);
+	source.snapshot = std::make_shared<Buffer>(
+	    m_context.GetGraphics(), scheduler, MemoryUsage::Download, 0,
+	    AllFlags | (snapshot_bda ? vk::BufferUsageFlagBits::eShaderDeviceAddress
+	                             : vk::BufferUsageFlags {}),
 	    source.ArgsSize() + sizeof(uint32_t));
-	// The scheduler retains ownership even if SET_NUM_INSTANCES discards the CPU snapshot early.
 
 	DrawEmitInfo emit {};
 	emit.indirect_stage = &source;
-	buffer.SetDebugInfo(static_cast<uint32_t>(debug_op), submit_id,
-	                    UINT32_MAX, 0, 1, UINT32_MAX, source.args_addr);
-	ExecutePreparedDraw(submit_id, buffer, draw, state, topology, emit, index_source, restart);
+	buffer.SetDebugInfo(static_cast<uint32_t>(debug_op), submit_id, UINT32_MAX, 0, 1, UINT32_MAX,
+	                    source.args_addr);
+	ExecutePreparedDraw(submit_id, buffer, draw, state, emit, index_source);
 	scheduler.DeferOperation([snapshot = source.snapshot] {});
 	ResetBindings();
 	static std::array<std::atomic<uint32_t>, 4> reported {};
@@ -2895,13 +2841,14 @@ bool RenderExecutor::DrawAutoIndirect(uint64_t submit_id, CommandBuffer& buffer,
 	if (reported[kind].fetch_add(1, std::memory_order_relaxed) < 4) {
 		std::printf("NHL27INDIRECT: native args=0x%llx max=%u counted=%u indexed=%u patched=%u\n",
 		            static_cast<unsigned long long>(source.args_addr), source.max_count,
-		            static_cast<unsigned>(source.count_addr != 0), static_cast<unsigned>(source.indexed), static_cast<unsigned>(patched));
+		            static_cast<unsigned>(source.count_addr != 0),
+		            static_cast<unsigned>(source.indexed), static_cast<unsigned>(patched));
 		std::fflush(stdout);
 	}
 	return true;
 }
 
-bool RenderExecutor::ResolveColorTargets(CommandBuffer& buffer, uint32_t render_target_slice_offset) {
+bool RenderExecutor::ResolveColorTargets(CommandBuffer& buffer) {
 	const auto& hw = buffer.GetRegisters();
 	if (hw.GetColorControl().mode != 3) {
 		return false;
@@ -2915,11 +2862,8 @@ bool RenderExecutor::ResolveColorTargets(CommandBuffer& buffer, uint32_t render_
 
 	RenderColorInfo src {};
 	RenderColorInfo dst {};
-	ResolveRenderColorTarget(buffer, src, render_target_slice_offset, 0, true, true);
-	ResolveRenderColorTarget(buffer, dst, render_target_slice_offset, 1, true, true);
-	if (!src.image_id || !dst.image_id) {
-		return false;
-	}
+	ResolveRenderColorTarget(buffer, src, 0, true, true);
+	ResolveRenderColorTarget(buffer, dst, 1, true, true);
 	if (src.desc.info.data.address == dst.desc.info.data.address &&
 	    src.guest_mip_level == dst.guest_mip_level &&
 	    src.guest_array_layer == dst.guest_array_layer) {
@@ -2930,8 +2874,9 @@ bool RenderExecutor::ResolveColorTargets(CommandBuffer& buffer, uint32_t render_
 	cache.MarkGpuWritten(dst.image_id);
 	auto& source      = cache.GetImage(src.image_id);
 	auto& destination = cache.GetImage(dst.image_id);
-	destination.Resolve(source, {src.guest_mip_level, 1, src.guest_array_layer, 1},
-	                    {dst.guest_mip_level, 1, dst.guest_array_layer, 1});
+	destination.Resolve(source,
+	                    {src.desc.view_info.base_level, 1, src.desc.view_info.base_layer, 1},
+	                    {dst.desc.view_info.base_level, 1, dst.desc.view_info.base_layer, 1});
 	return true;
 }
 

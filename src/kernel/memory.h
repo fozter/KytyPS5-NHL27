@@ -26,9 +26,10 @@ struct DebugStats {
 	uint64_t flexible_total      = 0;
 	uint64_t flexible_used       = 0;
 	uint64_t pool_committed      = 0;
-	uint64_t cpu_page_entries    = 0; // 2 MiB page-table entries in use.
-	uint64_t gpu_page_entries    = 0;
-	uint64_t page_entries_total  = 0; // Per side.
+	uint64_t cpu_page_entries       = 0; // 2 MiB page-table entries in use.
+	uint64_t gpu_page_entries       = 0;
+	uint64_t cpu_page_entries_total = 0;
+	uint64_t gpu_page_entries_total = 0;
 };
 [[nodiscard]] DebugStats GetDebugStats();
 
@@ -43,6 +44,7 @@ using callback_func_t = void (*)(uintptr_t addr, size_t size);
 constexpr uint32_t KERNEL_MAXIMUM_NAME_LENGTH = 32;
 constexpr uint64_t kExtendedMemoryBase       = 0x080000000000ull;
 constexpr uint64_t kExtendedMemorySize       = 512ull * 1024 * 1024 * 1024;
+constexpr int      AMM_ERROR_REGION_NOT_FULLY_MAPPED = static_cast<int>(0x81912011);
 
 struct VirtualQueryInfo {
 	uintptr_t start;
@@ -125,10 +127,11 @@ static_assert(sizeof(KernelMemoryPoolBlockStats) == 16,
               "KernelMemoryPoolBlockStats struct size is incorrect");
 
 void                   RegisterCallbacks(callback_func_t alloc_func, callback_func_t free_func);
-void                   SetFlexibleMemorySize(uint64_t size);
 int AllocateDirectMemory(int64_t search_start, int64_t search_end, size_t size, size_t alignment,
                          int memory_type, int64_t* phys_addr_out, bool automatic = false);
 int MapAutomaticMemory(uint64_t vaddr, size_t size, int type, int prot);
+int MapPrtMemory(uint64_t vaddr, size_t size);
+int RemapIntoPrtMemory(uint64_t prt_vaddr, uint64_t old_vaddr, size_t size, int prot);
 int UnmapAmmMemory(uint64_t vaddr, size_t size);
 bool                   TryWriteBacking(uint64_t vaddr, const void* data, uint64_t size);
 // Crash diagnostics: a ring of recent host (emulated GPU / command processor) writes into guest
@@ -195,6 +198,9 @@ bool                   IsGpuCleanRange(uint64_t vaddr, uint64_t size, bool gpu_i
 bool                   HasGpuDirtyBytesShared(uint64_t vaddr, uint64_t size);
 // TryValidateCleanBacking for a range IsGpuCleanRange already passed (Dirty is never returned).
 CleanBackingCompare    CompareCleanBacking(uint64_t vaddr, const void* expected, uint64_t size);
+// The GPU thread reads through the backing on GPU-dirty pages when no image write-back is pending.
+// A buffer readback is needed only for GPU-written bytes in the requested range.
+void                   ReadGuestMemory(uint64_t vaddr, void* data, uint64_t size);
 bool                   TryReadSparseBacking(uint64_t vaddr, void* data, uint64_t size);
 // Whether TryReadBacking or TryReadSparseBacking can read the whole range.
 bool                   IsBackingReadable(uint64_t vaddr, uint64_t size);
@@ -202,7 +208,8 @@ bool                   IsBackingReadable(uint64_t vaddr, uint64_t size);
 // means IsBackingReadable still answers as before.
 [[nodiscard]] uint64_t BackingEpoch() noexcept;
 bool                   CopySparseMemory(uint64_t vaddr, void* data, uint64_t size);
-[[nodiscard]] uint64_t ClampRangeSize(uint64_t vaddr, uint64_t size);
+// Stops at the first hole, or with span_holes at the end of the last committed range.
+[[nodiscard]] uint64_t ClampRangeSize(uint64_t vaddr, uint64_t size, bool span_holes = false);
 // As ClampRangeSize, but 0 (instead of a fatal error) when no byte of the range is mapped.
 [[nodiscard]] uint64_t ClampRangeSizeOrZero(uint64_t vaddr, uint64_t size);
 // Not noexcept: under a Common::SoftExitScope its failure throws to the scope's owner.
@@ -250,6 +257,11 @@ int KYTY_SYSV_ABI KernelAvailableFlexibleMemorySize(size_t* size);
 int KYTY_SYSV_ABI KernelConfiguredFlexibleMemorySize(size_t* size);
 int KYTY_SYSV_ABI KernelMprotect(const void* addr, size_t len, int prot);
 int KYTY_SYSV_ABI KernelMtypeprotect(const void* addr, size_t len, int type, int prot);
+int KYTY_SYSV_ABI KernelWriteRemapIntoPrtCommand(uint32_t* record, uint64_t prt_vaddr,
+                                                 uint64_t old_vaddr, uint64_t size, int prot,
+                                                 int prot_mask, uint64_t* record_size);
+int KYTY_SYSV_ABI KernelWriteUnmapToPrtCommand(uint32_t* record, uint64_t vaddr, uint64_t size,
+                                               uint64_t* record_size);
 int KYTY_SYSV_ABI KernelBatchMap(KernelBatchMapEntry* entries, int num_entries,
                                  int* num_entries_out);
 int KYTY_SYSV_ABI KernelBatchMap2(KernelBatchMapEntry* entries, int num_entries,
@@ -267,6 +279,9 @@ int KYTY_SYSV_ABI KernelMemoryPoolGetBlockStats(KernelMemoryPoolBlockStats* outp
 
 uint64_t AllocateProgramMemory(uint64_t search_addr, uint64_t size,
                                Common::VirtualMemory::Mode mode, const char* name);
+// Loaded modules' segments use flexible memory without taking its backing.
+void ChargeFlexibleMemory(uint64_t size);
+void ReleaseFlexibleMemory(uint64_t size);
 void SetProgramMemoryProtection(uint64_t vaddr, uint64_t size, Common::VirtualMemory::Mode mode);
 uint64_t AllocateRuntimeMemory(uint64_t search_addr, uint64_t size,
                                Common::VirtualMemory::Mode mode, const char* name,
@@ -283,15 +298,15 @@ bool FreeGuestMemory(uint64_t vaddr, uint64_t size);
 void     TestSetGpuRangeCallback(void (*callback)(bool mapped, uint64_t addr, size_t size));
 void     TestBeforeNextBackingMap(callback_func_t callback);
 void     TestSetBackingReadCallback(callback_func_t callback);
-void     TestFailNextPhysicalMemoryUnmap();
-void     TestFailPhysicalMemoryUnmapAfter(uint32_t successful_unmaps);
-void     TestFailGuestBackingStoreUnmapAfter(uint32_t successful_unmaps);
-void     TestFailNextFixedReserveRangeRegistration();
-void     TestFailNextVirtualRangeReplacement();
 bool     TestPlaceholderRangeIsFree(uint64_t vaddr, uint64_t size);
 bool     TestGuestAddressRangeIsOwned(uint64_t vaddr, uint64_t size);
 bool     TestGuestBackingOutsideAddressSpace();
 uint64_t TestGuestBackingSize();
+uint64_t TestFlexibleBackingHighWater();
+uint64_t TestGuestFreeRangeVisits();
+uint64_t TestDirectMappingCount();
+uint64_t TestFlexibleMappingCount();
+uint64_t TestBackingBytesZeroed();
 bool     TestGuestFreeRangeBounds();
 #endif
 

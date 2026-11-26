@@ -78,7 +78,7 @@ void TestResourceSpecializationCacheTransitions() {
         "FMASK-to-null transition retained stale image metadata");
   data[4] = 0x5000;
   data[5] = static_cast<uint32_t>(Prospero::BufferFormat::k32Float) << 20; run();
-  data[14] = 2u << 26; run(false);
+  data[14] = 3u << 26; run(false);
   Check(cache.owner == nullptr && !cache.active, "failed refresh retained partially published cache entries");
   data[14] = 0; run();
   auto other_plan = ExtractResourcePlan(program);

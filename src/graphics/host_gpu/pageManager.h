@@ -8,7 +8,7 @@
 
 namespace Libs::Graphics {
 
-enum class PageFaultAccess { Read, Write, Execute, Unknown };
+enum class PageFaultAccess { Read, Write, Execute };
 
 // KYTY_PERF_STATS diagnostics: page-protection changes and GPU-tracking faults.
 struct ProtectStats {
@@ -72,7 +72,7 @@ public:
 	// Whether reads of the page holding vaddr fault (it holds GPU-written bytes not downloaded).
 	[[nodiscard]] bool IsReadWatched(uint64_t vaddr) const;
 
-	template <bool track>
+	template <bool track, bool is_read = false>
 	void UpdatePageWatchers(uint64_t vaddr, uint64_t size);
 	template <bool track, bool is_read = false>
 	void UpdatePageWatchersForRegion(uint64_t base_addr, RegionBits& mask);

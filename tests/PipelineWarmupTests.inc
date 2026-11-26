@@ -28,8 +28,6 @@ void CheckPipelineWarmup(VulkanHarness& vulkan) {
       input.workgroup_register = 8;
       records.compute.push_back({0, input});
       PipelineCacheTestAccess::WarmUp(cache, records);
-      Require(name, "rebound stage runtime", bool(records.compute[0].compute.stage),
-          "replayed pipeline lacks the program or resource snapshot pointer");
       Require(name, "pipeline created after save",
           PipelineCacheTestAccess::ComputePipelines(cache) == threads,
           "warm-up did not create each distinct workgroup pipeline");

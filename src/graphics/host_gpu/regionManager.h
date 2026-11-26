@@ -18,12 +18,7 @@
 #endif
 
 #if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
-#ifndef NOMINMAX
-#define NOMINMAX
-#endif
 #include <windows.h>
-#undef min
-#undef max
 #undef MemoryBarrier
 #elif defined(__APPLE__)
 #include <pthread.h>
@@ -40,6 +35,7 @@ public:
 		const auto thread = CurrentThread();
 		while (m_lock.test_and_set(std::memory_order_acquire)) {
 			EXIT_NOT_IMPLEMENTED(m_owner.load(std::memory_order_relaxed) == thread);
+			// Wait on reads, so the holder's cache line is not written until the lock is free.
 			while (m_lock.test(std::memory_order_relaxed)) {
 #if defined(__x86_64__) || defined(_M_X64)
 				_mm_pause();
@@ -87,16 +83,11 @@ class RegionManager final {
 public:
 	RegionManager(PageManager& page_manager, uint64_t cpu_addr)
 	    : m_page_manager(page_manager), m_cpu_addr(cpu_addr) {
-		if (m_cpu_addr % TRACKER_REGION_SIZE != 0) {
-			EXIT("invalid region tracking manager construction\n");
-		}
 		m_cpu_dirty.Fill();
 		m_cpu_written.Fill();
 		for (auto& epoch: m_block_dirty_epoch) {
 			epoch.store(1, std::memory_order_relaxed);
 		}
-		m_writable.Fill();
-		m_readable.Fill();
 		s_cpu_dirty_epoch.fetch_add(1, std::memory_order_acq_rel);
 	}
 
@@ -135,39 +126,39 @@ public:
 	KYTY_CLASS_NO_COPY(RegionManager);
 
 	[[nodiscard]] uint64_t GetCpuAddr() const { return m_cpu_addr; }
+
 	template <DirtySource source>
 	[[nodiscard]] bool IsModified(uint64_t offset, uint64_t size) const {
-		const auto [start, end] = GetPageRange(m_cpu_addr + offset, size);
-		const auto& bits        = GetBits<source>();
-		return bits.AnyInRange(start, end);
+		const auto [start, end] = GetPageRange(offset, size);
+		return GetBits<source>().Any(start, end);
 	}
-	// IsModified without the lock (see BitArray::AnyInRangeUnlocked).
+	// IsModified without the lock: BitArray::Any loads words atomically.
 	template <DirtySource source>
 	[[nodiscard]] bool IsModifiedUnlocked(uint64_t offset, uint64_t size) const {
-		const auto [start, end] = GetPageRange(m_cpu_addr + offset, size);
-		return GetBits<source>().AnyInRangeUnlocked(start, end);
+		return IsModified<source>(offset, size);
 	}
 
 	template <DirtySource source, bool enable>
-	void ChangeState(uint64_t vaddr, uint64_t size) {
-		const auto [start, end] = GetPageRange(vaddr, size);
+	void ChangeState(uint64_t offset, uint64_t size) {
+		const auto [start, end] = GetPageRange(offset, size);
 		uint64_t   newly_dirty_blocks = 0;
 		if constexpr (source == DirtySource::Cpu && enable) {
-			if (m_gpu_dirty.AnyInRange(start, end)) {
+			if (m_gpu_dirty.Any(start, end)) {
 				EXIT("CPU dirty state conflicts with GPU dirty state\n");
 			}
 		}
 		if constexpr (source == DirtySource::Gpu && enable) {
-			if (m_cpu_dirty.AnyInRange(start, end)) {
+			if (m_cpu_dirty.Any(start, end)) {
 				EXIT("GPU dirty state conflicts with CPU dirty state\n");
 			}
 		}
-		auto& bits = GetBits<source>();
+		auto&      bits    = GetBits<source>();
+		RegionBits changed = enable ? RegionBits(~bits, start, end) : RegionBits(bits, start, end);
 		if constexpr (source == DirtySource::Cpu && enable) {
 			// Pages already dirty keep their (earlier) epoch.
 			const auto epoch = t_gpu_ordered ? 0u : s_write_epoch.load(std::memory_order_acquire);
-			for (size_t page = start; page < end; page++) {
-				if (!bits.Get(page)) {
+			for (const auto [first, last]: changed) {
+				for (size_t page = first; page < last; page++) {
 					m_page_epoch[page] = epoch;
 					newly_dirty_blocks |= uint64_t {1} << (page / DirtyBlockPages);
 				}
@@ -188,28 +179,30 @@ public:
 					    1, std::memory_order_acq_rel);
 				}
 			}
-			m_has_cpu_dirty.store(m_cpu_dirty.Any(), std::memory_order_release);
-			UpdateProtection<!enable, false>();
+			m_has_cpu_dirty.store(!m_cpu_dirty.None(), std::memory_order_release);
+			UpdateProtection<!enable, false>(changed);
 		} else {
-			UpdateProtection<enable, true>();
+			m_has_gpu_dirty.store(!m_gpu_dirty.None(), std::memory_order_release);
+			UpdateProtection<enable, true>(changed);
 		}
 	}
 
 	template <DirtySource source, bool clear, typename Func>
-	void ForEachModifiedRange(uint64_t vaddr, uint64_t size, Func&& func) {
-		const auto [start, end] = GetPageRange(vaddr, size);
+	void ForEachModifiedRange(uint64_t offset, uint64_t size, Func&& func) {
+		const auto [start, end] = GetPageRange(offset, size);
 		auto&      bits         = GetBits<source>();
-		if (bits.FirstRangeFrom(start).first >= end) {
+		if (!bits.Any(start, end)) {
 			return;
 		}
 		RegionBits mask(bits, start, end);
 		if constexpr (clear) {
 			bits.UnsetRange(start, end);
 			if constexpr (source == DirtySource::Cpu) {
-				m_has_cpu_dirty.store(m_cpu_dirty.Any(), std::memory_order_release);
-				UpdateProtection<true, false>();
+				m_has_cpu_dirty.store(!m_cpu_dirty.None(), std::memory_order_release);
+				UpdateProtection<true, false>(mask);
 			} else {
-				UpdateProtection<false, true>();
+				m_has_gpu_dirty.store(!m_gpu_dirty.None(), std::memory_order_release);
+				UpdateProtection<false, true>(mask);
 			}
 		}
 		for (const auto [first, last]: mask) {
@@ -221,10 +214,10 @@ public:
 	// before `limit`; returns whether dirty pages of later epochs were left out, and lowers
 	// `first_left` to the earliest of their epochs. Callers hold the lock.
 	template <typename Func>
-	bool ForEachCpuDirtyRangeBefore(uint64_t vaddr, uint64_t size, uint32_t limit, uint32_t& first_left,
-	                                Func&& func) {
-		const auto [start, end] = GetPageRange(vaddr, size);
-		if (m_cpu_dirty.FirstRangeFrom(start).first >= end) {
+	bool ForEachCpuDirtyRangeBefore(uint64_t offset, uint64_t size, uint32_t limit,
+	                                uint32_t& first_left, Func&& func) {
+		const auto [start, end] = GetPageRange(offset, size);
+		if (!m_cpu_dirty.Any(start, end)) {
 			return false;
 		}
 		bool       left = false;
@@ -248,10 +241,12 @@ public:
 	// the previous call over them, or are still CPU dirty (further writes to a dirty page do not
 	// fault), and forgets the former. Callers hold the lock.
 	template <typename Func>
-	void ConsumeCpuWritten(uint64_t vaddr, uint64_t size, Func&& func) {
-		const auto [start, end] = GetPageRange(vaddr, size);
+	void ConsumeCpuWritten(uint64_t offset, uint64_t size, Func&& func) {
+		const auto [start, end] = GetPageRange(offset, size);
 		RegionBits mask(m_cpu_written, start, end);
-		mask |= RegionBits(m_cpu_dirty, start, end);
+		for (const auto [first, last]: RegionBits(m_cpu_dirty, start, end)) {
+			mask.SetRange(first, last);
+		}
 		m_cpu_written.UnsetRange(start, end);
 		for (const auto [first, last]: mask) {
 			func(m_cpu_addr + first * TRACKER_PAGE_SIZE, (last - first) * TRACKER_PAGE_SIZE);
@@ -261,16 +256,21 @@ public:
 	// Marks the pages of the range GPU dirty unless they are CPU dirty, and calls func(address,
 	// size) for the runs it marked. Callers hold the lock.
 	template <typename Func>
-	void MarkGpuDirtyUnlessCpuDirty(uint64_t vaddr, uint64_t size, Func&& func) {
-		const auto [start, end] = GetPageRange(vaddr, size);
+	void MarkGpuDirtyUnlessCpuDirty(uint64_t offset, uint64_t size, Func&& func) {
+		const auto [start, end] = GetPageRange(offset, size);
 		RegionBits mask(~m_cpu_dirty, start, end);
 		if (mask.None()) {
 			return;
 		}
+		RegionBits changed(~m_gpu_dirty, start, end);
+		for (const auto [first, last]: RegionBits(m_cpu_dirty, start, end)) {
+			changed.UnsetRange(first, last);
+		}
 		for (const auto [first, last]: mask) {
 			m_gpu_dirty.SetRange(first, last);
 		}
-		UpdateProtection<true, true>();
+		m_has_gpu_dirty.store(!m_gpu_dirty.None(), std::memory_order_release);
+		UpdateProtection<true, true>(changed);
 		for (const auto [first, last]: mask) {
 			func(m_cpu_addr + first * TRACKER_PAGE_SIZE, (last - first) * TRACKER_PAGE_SIZE);
 		}
@@ -294,19 +294,12 @@ public:
 	RegionManager* cpu_dirty_next = nullptr;
 
 private:
+	// CPU-dirty pages are not write-watched; GPU-dirty pages are read-watched.
 	template <bool track, bool is_read>
-	void UpdateProtection() {
-		const auto protection = is_read ? ~m_gpu_dirty : m_cpu_dirty;
-		auto&      previous   = is_read ? m_readable : m_writable;
-		auto       mask       = protection ^ previous;
-		if (mask.None()) {
-			return;
+	void UpdateProtection(RegionBits& changed) {
+		if (!changed.None()) {
+			m_page_manager.UpdatePageWatchersForRegion<track, is_read>(m_cpu_addr, changed);
 		}
-		previous = protection;
-		if constexpr (is_read) {
-			m_has_gpu_dirty.store(m_gpu_dirty.Any(), std::memory_order_release);
-		}
-		m_page_manager.UpdatePageWatchersForRegion<track, is_read>(m_cpu_addr, mask);
 	}
 
 	template <DirtySource source>
@@ -327,12 +320,7 @@ private:
 		}
 	}
 
-	[[nodiscard]] std::pair<size_t, size_t> GetPageRange(uint64_t vaddr, uint64_t size) const {
-		if (size == 0 || vaddr < m_cpu_addr || vaddr >= m_cpu_addr + TRACKER_REGION_SIZE ||
-		    size > m_cpu_addr + TRACKER_REGION_SIZE - vaddr) {
-			EXIT("range lies outside its tracking region\n");
-		}
-		const auto offset = vaddr - m_cpu_addr;
+	[[nodiscard]] static std::pair<size_t, size_t> GetPageRange(uint64_t offset, uint64_t size) {
 		return {static_cast<size_t>(offset / TRACKER_PAGE_SIZE),
 		        static_cast<size_t>((offset + size + TRACKER_PAGE_SIZE - 1) / TRACKER_PAGE_SIZE)};
 	}
@@ -343,15 +331,13 @@ private:
 	// Pages that became CPU dirty since ConsumeCpuWritten last visited them.
 	RegionBits   m_cpu_written;
 	RegionBits   m_gpu_dirty;
-	RegionBits   m_writable;
-	RegionBits   m_readable;
 	// A new region starts with every page CPU dirty.
-	std::atomic_bool      m_has_cpu_dirty {true};
-	std::atomic_bool      m_has_gpu_dirty {false};
-	std::atomic<uint64_t> m_cpu_dirty_epoch {1};
+	std::atomic_bool                               m_has_cpu_dirty {true};
+	std::atomic_bool                               m_has_gpu_dirty {false};
+	std::atomic<uint64_t>                          m_cpu_dirty_epoch {1};
 	std::array<std::atomic<uint32_t>, DirtyBlocks> m_block_dirty_epoch {};
 
-	inline static std::atomic<uint64_t> s_cpu_dirty_epoch {0};
+	inline static std::atomic<uint64_t>        s_cpu_dirty_epoch {0};
 	// Write epoch of each CPU-dirty page (0 for the pages a new region starts dirty with).
 	std::array<uint32_t, TRACKER_REGION_PAGES> m_page_epoch {};
 	inline static std::atomic<uint32_t>        s_write_epoch {1};

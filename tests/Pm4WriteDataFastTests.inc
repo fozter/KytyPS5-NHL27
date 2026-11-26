@@ -20,7 +20,7 @@ if (Common::RuntimeFlags::Current().pm4_write_data_fast) {
       fill_neighbor();
       const auto destination = base + 0x500;
       const auto tick_before = scheduler.CurrentTick();
-      processor.WriteData(reinterpret_cast<uint32_t*>(destination), input.data(), count,
+      processor.WriteData(destination, input.data(), count,
                           one_address ? (1u << 16u) : 0u);
       Require(name, "WRITE_DATA no submission",
               scheduler.CurrentTick() == tick_before && cache.HasGpuDirtyBytes(base, 4),
@@ -46,7 +46,7 @@ if (Common::RuntimeFlags::Current().pm4_write_data_fast) {
             cache.TryWriteLabel(aliased_source + i * 4, &input[i], 4),
             "alias initialization failed");
   }
-  processor.WriteData(reinterpret_cast<uint32_t*>(aliased_source + 8),
+  processor.WriteData(aliased_source + 8,
                       reinterpret_cast<const uint32_t*>(aliased_source), 3, 1u << 16u);
   Require(name, "WRITE_DATA alias order", read_word(aliased_source + 8) == input[1],
           "repeated-address WRITE_DATA snapshotted or reordered aliased source");
@@ -55,17 +55,17 @@ if (Common::RuntimeFlags::Current().pm4_write_data_fast) {
           "alias result was lost on GPU download");
   // Unsupported cache destination retains normal host-memory fallback.
   std::array<uint32_t, 3> host_output{};
-  processor.WriteData(host_output.data(), input.data(), 2, 0);
+  processor.WriteData(reinterpret_cast<uint64_t>(host_output.data()), input.data(), 2, 0);
   Require(name, "WRITE_DATA host fallback", host_output[0] == input[0] &&
               host_output[1] == input[1], "WRITE_DATA host fallback changed");
   // Larger contiguous packets use the unchanged memcpy path.
-  processor.WriteData(host_output.data(), input.data(), 3, 0);
+  processor.WriteData(reinterpret_cast<uint64_t>(host_output.data()), input.data(), 3, 0);
   Require(name, "WRITE_DATA larger fallback", host_output == input,
           "larger WRITE_DATA fallback changed");
-  processor.WriteData(host_output.data(), input.data(), 3, 1u << 16u);
+  processor.WriteData(reinterpret_cast<uint64_t>(host_output.data()), input.data(), 3, 1u << 16u);
   Require(name, "WRITE_DATA repeated host fallback", host_output[0] == input[2] &&
               host_output[1] == input[1], "repeated host fallback changed ordering or neighbors");
-  processor.WriteData(nullptr, nullptr, 0, 0);
+  processor.WriteData(0, nullptr, 0, 0);
 }
 
 if (Common::RuntimeFlags::Current().pm4_event_clean) {
@@ -81,7 +81,7 @@ if (Common::RuntimeFlags::Current().pm4_event_clean) {
   dirty.first->Fill(dirty.second, 4, pattern);
   const auto tick_before = scheduler.CurrentTick();
   Require(name, "EVENT_WRITE clean payload",
-          g_cp_op_func[Pm4::IT_EVENT_WRITE](processor,
+          CpOpEventWrite(processor,
               KYTY_PM4(2, Pm4::IT_EVENT_WRITE, 0),
               reinterpret_cast<const uint32_t*>(event_payload), 2, 2) == 1 &&
               scheduler.CurrentTick() == tick_before && cache.HasGpuDirtyBytes(base, 4),
@@ -95,7 +95,7 @@ if (Common::RuntimeFlags::Current().pm4_event_clean) {
           !processor.TryPeekGuest(reinterpret_cast<const void*>(event_payload), &peek, 4),
           "dirty event payload was exposed through clean backing");
   Require(name, "EVENT_WRITE dirty fallback",
-          g_cp_op_func[Pm4::IT_EVENT_WRITE](processor,
+          CpOpEventWrite(processor,
               KYTY_PM4(2, Pm4::IT_EVENT_WRITE, 0),
               reinterpret_cast<const uint32_t*>(event_payload), 2, 2) == 1,
           "dirty EVENT_WRITE parser failed");
@@ -118,7 +118,7 @@ if (Common::RuntimeFlags::Current().pm4_event_clean) {
   dirty.first->Fill(dirty.second, 4, pattern);
   const auto address_tick = scheduler.CurrentTick();
   Require(name, "EVENT_WRITE addressed payload",
-          g_cp_op_func[Pm4::IT_EVENT_WRITE](processor,
+          CpOpEventWrite(processor,
               KYTY_PM4(4, Pm4::IT_EVENT_WRITE, 0),
               reinterpret_cast<const uint32_t*>(event_payload), 4, 4) == 3 &&
               scheduler.CurrentTick() == address_tick && cache.HasGpuDirtyBytes(base, 4),

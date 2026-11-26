@@ -13,7 +13,6 @@
 #include <memory>
 #include <mutex>
 #include <type_traits>
-#include <utility>
 #include <vector>
 
 namespace Libs::Graphics {
@@ -55,8 +54,6 @@ public:
 	template <typename Flush>
 	void InvalidateRegion(uint64_t vaddr, uint64_t size, Flush&& on_flush) noexcept {
 		static_assert(std::is_invocable_v<Flush&>);
-		CheckNotInUploadCallback();
-
 		Iterate<false>(vaddr, size, [&](RegionManager* manager, uint64_t offset, uint64_t bytes) {
 			const bool should_flush = [&] {
 				// Perform both the GPU modification check and CPU state change with the lock in
@@ -71,7 +68,7 @@ public:
 					return true;
 				}
 				QueueCpuDirty(manager);
-				manager->ChangeState<DirtySource::Cpu, true>(manager->GetCpuAddr() + offset, bytes);
+				manager->ChangeState<DirtySource::Cpu, true>(offset, bytes);
 				m_cpu_generation.fetch_add(1, std::memory_order_release);
 				return false;
 			}();
@@ -95,21 +92,22 @@ public:
 	// CPU-modified is always conservative (it is re-uploaded before GPU use).
 	// Returns the number of tracker pages newly marked.
 	uint64_t MarkCpuDirtyAhead(uint64_t vaddr, uint64_t size) noexcept {
-		CheckNotInUploadCallback();
 		uint64_t marked_pages = 0;
 		Iterate<false>(vaddr, size, [&](RegionManager* manager, uint64_t offset, uint64_t bytes) {
 			std::scoped_lock lock(manager->lock);
-			uint64_t run_begin = 0;
-			uint64_t run_bytes = 0;
-			bool     changed   = false;
-			const auto flush_run = [&] {
+			const uint64_t begin = offset & ~(TRACKER_PAGE_SIZE - 1);
+			const uint64_t end   = (offset + bytes + TRACKER_PAGE_SIZE - 1) & ~(TRACKER_PAGE_SIZE - 1);
+			uint64_t       run_begin = 0;
+			uint64_t       run_bytes = 0;
+			bool           changed   = false;
+			const auto     flush_run = [&] {
 				if (run_bytes == 0) return;
-				manager->ChangeState<DirtySource::Cpu, true>(manager->GetCpuAddr() + run_begin, run_bytes);
+				manager->ChangeState<DirtySource::Cpu, true>(run_begin, run_bytes);
 				marked_pages += run_bytes / TRACKER_PAGE_SIZE;
 				run_bytes = 0;
 				changed   = true;
 			};
-			for (uint64_t page = offset; page < offset + bytes; page += TRACKER_PAGE_SIZE) {
+			for (uint64_t page = begin; page < end; page += TRACKER_PAGE_SIZE) {
 				const bool eligible = !manager->IsModified<DirtySource::Gpu>(page, TRACKER_PAGE_SIZE) &&
 				                      !manager->IsModified<DirtySource::Cpu>(page, TRACKER_PAGE_SIZE);
 				if (!eligible) {
@@ -132,7 +130,6 @@ public:
 	// producers; writes racing with its upload can then enqueue it for the next pass.
 	template <typename Func>
 	uint64_t DrainCpuDirtyRegions(Func&& func) {
-		CheckNotInUploadCallback();
 		auto* manager = m_cpu_dirty_head.exchange(nullptr, std::memory_order_acquire);
 		uint64_t count = 0;
 		while (manager != nullptr) {
@@ -148,7 +145,6 @@ public:
 	// Newly registered buffers must revisit initially dirty pages even when their
 	// containing tracking region was already drained before the buffer existed.
 	void QueueCpuDirtyRange(uint64_t vaddr, uint64_t size) {
-		CheckNotInUploadCallback();
 		Iterate<true>(vaddr, size,
 		    [this](RegionManager* manager, uint64_t, uint64_t) { QueueCpuDirty(manager); });
 	}
@@ -156,13 +152,11 @@ public:
 	template <bool clear, typename Func>
 	void ForEachDownloadRange(uint64_t vaddr, uint64_t size, Func&& func) {
 		static_assert(std::is_nothrow_invocable_v<Func&, uint64_t, uint64_t>);
-		CheckNotInUploadCallback();
 		Iterate<false>(vaddr, size, [&](RegionManager* manager, uint64_t offset, uint64_t bytes) {
 			std::scoped_lock lock(manager->lock);
-			const auto       address = manager->GetCpuAddr() + offset;
-			manager->template ForEachModifiedRange<DirtySource::Gpu, false>(address, bytes, func);
+			manager->ForEachModifiedRange<DirtySource::Gpu, false>(offset, bytes, func);
 			if constexpr (clear) {
-				manager->template ChangeState<DirtySource::Gpu, false>(address, bytes);
+				manager->ChangeState<DirtySource::Gpu, false>(offset, bytes);
 			}
 		});
 	}
@@ -203,7 +197,6 @@ public:
 	template <typename Func>
 	void ForEachCpuDirtySpan(uint64_t vaddr, uint64_t size, Func&& func) {
 		ValidateRange(vaddr, size);
-		CheckNotInUploadCallback();
 		const auto                                  end = vaddr + size;
 		std::vector<std::pair<uint64_t, uint64_t>> spans; // [begin, end)
 		const auto add = [&](uint64_t begin, uint64_t finish) {
@@ -232,7 +225,7 @@ public:
 			}
 			std::scoped_lock lock(manager->lock);
 			manager->ForEachModifiedRange<DirtySource::Cpu, false>(
-			    start, finish - start,
+			    start - manager->GetCpuAddr(), finish - start,
 			    [&](uint64_t address, uint64_t bytes) { add(address, address + bytes); });
 		}
 		for (const auto& [begin, finish]: spans) {
@@ -247,7 +240,6 @@ public:
 	bool ForEachCpuDirtySpanBefore(uint64_t vaddr, uint64_t size, uint32_t limit, uint32_t& first_left,
 	                               Func&& func) {
 		ValidateRange(vaddr, size);
-		CheckNotInUploadCallback();
 		const auto end = vaddr + size;
 		// [begin, end). The outermost call of a thread reuses one vector (an allocation per call was
 		// 0.4% of the execution thread); func may call back in, which then takes its own.
@@ -291,7 +283,7 @@ public:
 			{
 				std::scoped_lock lock(manager->lock);
 				region_left = manager->ForEachCpuDirtyRangeBefore(
-				    start, finish - start, limit, first_left,
+				    start - manager->GetCpuAddr(), finish - start, limit, first_left,
 				    [&](uint64_t address, uint64_t bytes) { add(address, address + bytes); });
 			}
 			if (region_left) {
@@ -311,11 +303,10 @@ public:
 	// written state.
 	template <typename Func>
 	void ConsumeCpuWrites(uint64_t vaddr, uint64_t size, Func&& func) {
-		CheckNotInUploadCallback();
 		std::vector<std::pair<uint64_t, uint64_t>> runs;
 		Iterate<true>(vaddr, size, [&](RegionManager* manager, uint64_t offset, uint64_t bytes) {
 			std::scoped_lock lock(manager->lock);
-			manager->ConsumeCpuWritten(manager->GetCpuAddr() + offset, bytes,
+			manager->ConsumeCpuWritten(offset, bytes,
 			                           [&](uint64_t address, uint64_t length) {
 				                           if (!runs.empty() &&
 				                               runs.back().first + runs.back().second == address) {
@@ -339,13 +330,12 @@ public:
 	// calls func(address, size) for the page runs it marked.
 	template <typename Func>
 	void MarkRegionAsGpuModifiedUnlessCpuDirty(uint64_t vaddr, uint64_t size, Func&& func) {
-		CheckNotInUploadCallback();
 		PageWriteSeq::RaiseCurrent(vaddr, size);
 		std::vector<std::pair<uint64_t, uint64_t>> runs;
 		Iterate<true>(vaddr, size, [&](RegionManager* manager, uint64_t offset, uint64_t bytes) {
 			std::scoped_lock lock(manager->lock);
 			manager->MarkGpuDirtyUnlessCpuDirty(
-			    manager->GetCpuAddr() + offset, bytes,
+			    offset, bytes,
 			    [&](uint64_t address, uint64_t length) { runs.emplace_back(address, length); });
 		});
 		for (const auto& [address, length]: runs) {
@@ -358,17 +348,15 @@ public:
 	                        UploadFunc&& upload_func) {
 		static_assert(std::is_nothrow_invocable_v<RangeFunc&, uint64_t, uint64_t>);
 		static_assert(std::is_nothrow_invocable_v<UploadFunc&>);
-		CheckNotInUploadCallback();
-		const auto* previous_upload_owner = std::exchange(s_upload_owner, this);
 		Iterate<true>(vaddr, size, [&](RegionManager* manager, uint64_t offset, uint64_t bytes) {
-			// A read-only use of a region without CPU-dirty pages has nothing to upload (a CPU
-			// write racing with this check is one that lands after the synchronization).
-			if (!is_written && !manager->HasCpuDirty()) {
+			// A read-only use of clean pages has nothing to upload (a CPU write racing with this
+			// check is one that lands after the synchronization).
+			if (!is_written && (!manager->HasCpuDirty() ||
+			                    !manager->IsModified<DirtySource::Cpu>(offset, bytes))) {
 				return;
 			}
 			manager->lock.lock();
-			manager->ForEachModifiedRange<DirtySource::Cpu, true>(manager->GetCpuAddr() + offset,
-			                                                      bytes, range_func);
+			manager->ForEachModifiedRange<DirtySource::Cpu, true>(offset, bytes, range_func);
 			if (!is_written) {
 				manager->lock.unlock();
 			}
@@ -378,23 +366,14 @@ public:
 			PageWriteSeq::RaiseCurrent(vaddr, size);
 			Iterate<false>(vaddr, size,
 			               [](RegionManager* manager, uint64_t offset, uint64_t bytes) {
-				               manager->template ChangeState<DirtySource::Gpu, true>(
-				                   manager->GetCpuAddr() + offset, bytes);
+				               manager->ChangeState<DirtySource::Gpu, true>(offset, bytes);
 				               manager->lock.unlock();
 			               });
 		}
-		s_upload_owner = previous_upload_owner;
 	}
 
 private:
 	static constexpr size_t REGION_COUNT = TRACKER_ADDRESS_SIZE / TRACKER_REGION_SIZE;
-	inline static thread_local const MemoryTracker* s_upload_owner = nullptr;
-
-	void CheckNotInUploadCallback() const noexcept {
-		if (s_upload_owner == this) {
-			EXIT("memory tracker re-entered from upload callback\n");
-		}
-	}
 
 	template <bool create, typename Func>
 	bool Iterate(uint64_t vaddr, uint64_t size, Func&& func) {

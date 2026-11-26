@@ -15,7 +15,7 @@ namespace {
 
 constexpr uint32_t FileMagic = 0x5250594bu; // "KYPR"
 // Bump whenever a recorded structure or one of the visitors below changes.
-constexpr uint32_t FileVersion = 3;
+constexpr uint32_t FileVersion = 4;
 constexpr uint64_t HeaderSize  = 2 * sizeof(uint32_t);
 constexpr uint64_t FrameSize   = 2 * sizeof(uint32_t) + sizeof(uint64_t);
 constexpr uint64_t MaxFileSize = 1024ull * 1024ull * 1024ull;
@@ -102,6 +102,7 @@ void VisitVertex(Archive& archive, Info& info) {
 	archive.Field(info.buffers);
 	archive.Field(info.logical_stage);
 	archive.Field(info.wave_size);
+	archive.Field(info.float_mode);
 	archive.Field(info.native_draw.registers);
 	archive.Field(info.native_draw.indexed);
 	archive.Field(info.resources_num);
@@ -109,15 +110,19 @@ void VisitVertex(Archive& archive, Info& info) {
 	archive.Field(info.fetch_buffer_reg);
 	archive.Field(info.buffers_num);
 	archive.Field(info.scratch_size_dwords);
+	archive.Field(info.lds_size_dwords);
 	archive.Field(info.pa_cl_vs_out_cntl);
+	archive.Field(info.user_clip_planes);
 	archive.Field(info.clip_space.scale);
 	archive.Field(info.clip_space.offset);
 	archive.Field(info.clip_space.half_extent);
 	archive.Field(info.clip_space.enabled);
 	archive.Field(info.mesh);
 	archive.Field(info.tess);
-	archive.Field(info.fetch_external);
-	archive.Field(info.fetch_embedded);
+	archive.Field(info.indirect_offsets.vertex);
+	archive.Field(info.indirect_offsets.instance);
+	archive.Field(info.indirect_draw);
+	archive.Field(info.has_dynamic_vertex_fetch);
 }
 
 template <typename Archive, typename Info>
@@ -126,13 +131,19 @@ void VisitPixel(Archive& archive, Info& info) {
 	archive.Field(info.interpolator_settings);
 	archive.Field(info.input_num);
 	archive.Field(info.wave_size);
+	archive.Field(info.float_mode);
 	archive.Field(info.ps_system_input_base);
 	archive.Field(info.custom_interpolation_mask);
 	archive.Field(info.ps_perspective_center_vgpr);
 	archive.Field(info.target_output_mode);
 	archive.Field(info.target_shader_mask);
 	archive.Field(info.target_export_mapping);
+	archive.Field(info.target_packed_unorm_mask);
+	archive.Field(info.target_uint_mask);
+	archive.Field(info.target_sint_mask);
+	archive.Field(info.target_round_mode);
 	archive.Field(info.scratch_size_dwords);
+	archive.Field(info.lds_size_dwords);
 	archive.Field(info.ps_pos_x);
 	archive.Field(info.ps_pos_y);
 	archive.Field(info.ps_pos_z);
@@ -145,8 +156,9 @@ void VisitPixel(Archive& archive, Info& info) {
 	archive.Field(info.ps_sample_mask_export_enable);
 	archive.Field(info.ps_sample_shading);
 	archive.Field(info.ps_early_z);
-	archive.Field(info.ps_execute_on_noop);
+	archive.Field(info.parameter_mode);
 	archive.Field(info.dual_source_blending);
+	archive.Field(info.object_primitive_id);
 	archive.Field(info.alpha_blend_source);
 	archive.Field(info.ps_front_face_all_bits);
 	archive.Field(info.ps_perspective_sample_vgpr);
@@ -168,6 +180,8 @@ void VisitCompute(Archive& archive, Info& info) {
 	archive.Field(info.tg_size_en);
 	archive.Field(info.float_mode);
 	archive.Field(info.workgroup_counts);
+	archive.Field(info.indirect_args_address);
+	archive.Field(info.async_compute);
 	archive.Field(info.lds_storage);
 }
 
@@ -205,6 +219,7 @@ void VisitGraphicsPipeline(Archive& archive, Record& pipeline) {
 	for (auto& attribute: pipeline.vertex_input.attributes) {
 		archive.Field(attribute.offset);
 		archive.Field(attribute.binding);
+		archive.Field(attribute.format);
 	}
 	archive.Field(pipeline.vertex_input.binding_count);
 	archive.Field(pipeline.vertex_input.attribute_count);

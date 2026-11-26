@@ -395,6 +395,41 @@ void Translator::FloatUnary(const Decoder::Instruction& inst, IR::ValueOpcode op
 	WriteOperand(DestinationOperand(inst), ir.Emit(opcode, {ReadOperand(inst.src0, type)}));
 }
 
+void Translator::V_FRACT(const Decoder::Instruction& inst, IR::Type type) {
+	// x - floor(x) rounds to 1.0 for a tiny negative x; v_fract returns the largest value below
+	// one instead. The ordered compare lets NaN through.
+	const auto destination = DestinationOperand(inst);
+	if (type == IR::Type::F64) {
+		const auto result    = ir.Emit(IR::ValueOpcode::FPFract64, {ReadOperand(inst.src0, type)});
+		const auto below_one = ir.Emit(IR::ValueOpcode::BitCastF64U64,
+		                               {IR::Value(uint64_t {0x3fefffffffffffff})});
+		const auto above     = ir.Emit(IR::ValueOpcode::FPOrdGreaterThan64, {result, below_one});
+		WriteOperand(destination, ir.Emit(IR::ValueOpcode::SelectF64, {above, below_one, result}));
+		return;
+	}
+	const bool half = type == IR::Type::F16;
+	if (half && NativeF16Unary(inst, IR::F16UnaryOp::Fract)) {
+		return;
+	}
+	const auto source = half ? ReadF16AsF32(inst.src0) : IR::F32(ReadOperand(inst.src0, type));
+	const auto result = IR::F32(ir.Emit(IR::ValueOpcode::FPFract32, {source}));
+	if (!half && ShaderNativeFract()) {
+		// The AMD compiler emits Fract as v_fract_f32, which clamps like the guest's.
+		WriteOperand(destination, result);
+		return;
+	}
+	// Clamp in the destination precision: 0x3f7fe000 is the half 0x3bff.
+	const auto below_one =
+	    IR::F32(IR::Value::F32(std::bit_cast<float>(half ? 0x3f7fe000u : 0x3f7fffffu)));
+	const auto above   = IR::U1(ir.Emit(IR::ValueOpcode::FPOrdGreaterThan32, {result, below_one}));
+	const auto clamped = SelectF32(above, below_one, result);
+	if (half) {
+		WriteF16(destination, clamped);
+	} else {
+		WriteOperand(destination, clamped);
+	}
+}
+
 void Translator::FloatBinary(const Decoder::Instruction& inst, IR::ValueOpcode opcode,
                              bool reverse) {
 	std::array<IR::Value, 2> args;
@@ -435,32 +470,6 @@ void Translator::V_FREXP_MANT_F32(const Decoder::Instruction& inst) {
 	                                 ir.Select(zero, bits, subnormal));
 	const auto result    = ir.Select(ir.IEqual(exponent, IR::U32(IR::Value(0xffu))), bits, finite);
 	WriteOperand(DestinationOperand(inst), ir.BitCastF32(result));
-}
-
-void Translator::V_FRACT(const Decoder::Instruction& inst, bool half) {
-	if (half && NativeF16Unary(inst, IR::F16UnaryOp::Fract)) {
-		return;
-	}
-	// DX fract returns [0, 1): x - floor(x) rounds to 1.0 for tiny negative x, and the
-	// hardware clamps that to the largest value below one (LLVM matches
-	// minnum(x - floor(x), nextafter(1.0, 0.0)) to V_FRACT for the same reason).
-	const auto source = half ? ReadF16AsF32(inst.src0) : IR::F32(ReadOperand(inst.src0, IR::Type::F32));
-	auto       result = IR::F32(ir.Emit(IR::ValueOpcode::FPFract32, {source}));
-	if (!half && ShaderNativeFract()) {
-		// The AMD compiler emits Fract as v_fract_f32, which clamps like the guest's.
-		WriteOperand(DestinationOperand(inst), result);
-		return;
-	}
-	// Clamp in the destination precision: an F16 result above 0x3bff would round to 1.0.
-	const auto below_one =
-	    IR::F32(IR::Value::F32(std::bit_cast<float>(half ? 0x3f7fe000u : 0x3f7fffffu)));
-	const auto above = IR::U1(ir.Emit(IR::ValueOpcode::FPOrdGreaterThan32, {result, below_one}));
-	result           = SelectF32(above, below_one, result);
-	if (half) {
-		WriteF16(DestinationOperand(inst), result);
-	} else {
-		WriteOperand(DestinationOperand(inst), result);
-	}
 }
 
 void Translator::V_DOT2C_F32_F16(const Decoder::Instruction& inst) {

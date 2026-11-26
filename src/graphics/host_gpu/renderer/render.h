@@ -9,6 +9,7 @@
 #include "graphics/host_gpu/renderer/pipeline/pipelineCache.h"
 #include "graphics/host_gpu/renderer/renderTarget.h"
 #include "graphics/host_gpu/regionDefinitions.h"
+#include "graphics/host_gpu/renderer/upscaler/upscaler.h"
 #include "graphics/host_gpu/vulkanCommon.h"
 
 #include <array>
@@ -20,7 +21,6 @@
 #include <cstring>
 #include <memory>
 #include <optional>
-#include <memory>
 #include <span>
 #include <unordered_map>
 #include <vector>
@@ -34,14 +34,9 @@ class Shader;
 } // namespace HW
 
 struct GraphicContext;
-struct ShaderBufferResource;
-struct ShaderComputeInputInfo;
-struct RenderDepthInfo;
-struct RenderColorInfo;
 struct DrawCallInfo;
 struct DrawEmitInfo;
 struct DrawIndexBufferSource;
-struct DrawRenderState;
 class RenderContext;
 class CommandScheduler;
 class NativeIndirectPrep;
@@ -80,7 +75,6 @@ enum class CommandBufferDebugOp : uint32_t {
 	DispatchIndirect = 9,
 	Unknown,
 };
-
 enum class DrawOffsetSource : uint8_t {
 	DrawState,
 	IndirectArgs,
@@ -138,9 +132,10 @@ inline void NoteFixApplied() {
 } // namespace InstanceZeroDiag
 // Nonzero address: the GPU reads count Vulkan indirect draw records, stride bytes apart.
 struct DrawIndirectArgs {
-	uint64_t address = 0;
-	uint32_t count   = 0;
-	uint32_t stride  = 0;
+	uint64_t              address = 0;
+	uint32_t              count   = 0;
+	uint32_t              stride  = 0;
+	ShaderIndirectOffsets offsets;
 };
 
 
@@ -195,7 +190,6 @@ struct DrawAutoArgs {
 	uint8_t  instance_source    = InstanceZeroDiag::kSourceExplicit;
 	uint64_t instance_args_addr = 0;
 	DrawIndirectArgs indirect;
-
 };
 
 struct SubmitInfo {
@@ -282,22 +276,36 @@ private:
 	const HW::Shader*     m_shaders     = nullptr;
 
 	friend class CommandScheduler;
-class NativeIndirectPrep;
+	friend class NativeIndirectPrep;
 };
 
 class Nhl27Fsr3;
+namespace Pssr {
+struct Request;
+}
 
 class RenderExecutor {
 public:
 	explicit RenderExecutor(RenderContext& context): m_context(context) {}
+	~RenderExecutor();
 	KYTY_CLASS_NO_COPY(RenderExecutor);
 
 	struct ResolvedDispatch;
 	void DispatchDirect(uint64_t submit_id, CommandBuffer& buffer, uint32_t thread_group_x,
 	                    uint32_t thread_group_y, uint32_t thread_group_z, uint32_t mode, bool async_compute,
 	                    ResolvedDispatch* resolved = nullptr);
+	void DispatchDirect(CommandBuffer& buffer, uint32_t thread_group_x, uint32_t thread_group_y,
+	                    uint32_t thread_group_z, uint32_t mode, bool async_compute) {
+		DispatchDirect(0, buffer, thread_group_x, thread_group_y, thread_group_z, mode,
+		               async_compute, nullptr);
+	}
 	void DispatchIndirect(uint64_t submit_id, CommandBuffer& buffer, uint64_t args_addr,
 	                      uint32_t mode, bool async_compute, ResolvedDispatch* resolved = nullptr);
+	void DispatchIndirect(CommandBuffer& buffer, uint64_t args_addr, uint32_t mode,
+	                      bool async_compute) {
+		DispatchIndirect(0, buffer, args_addr, mode, async_compute, nullptr);
+	}
+	void ProcessPssr(CommandBuffer& buffer, const Pssr::Request& request);
 	// Shader programs and resources of a draw resolved ahead of its execution.
 	struct ResolvedDraw;
 	// Resolve thread: resolves the shader programs of a draw with the given registers ahead of
@@ -368,13 +376,18 @@ public:
 private:
 	// False, with nothing drawn, when the draw's indirect records need CPU counts.
 	bool DrawIndex(uint64_t submit_id, CommandBuffer& buffer, const DrawIndexArgs& args);
+	bool DrawIndex(CommandBuffer& buffer, const DrawIndexArgs& args) {
+		return DrawIndex(0, buffer, args);
+	}
 	bool DrawAuto(uint64_t submit_id, CommandBuffer& buffer, const DrawAutoArgs& args);
+	bool DrawAuto(CommandBuffer& buffer, const DrawAutoArgs& args) {
+		return DrawAuto(0, buffer, args);
+	}
 	bool DrawAutoIndirect(uint64_t submit_id, CommandBuffer& buffer, NativeIndirectDraw& source);
-
 
 	struct GraphicsBindings {
 		std::array<PreparedBindings, 3> vertex;
-		std::optional<PreparedBindings> pixel;
+		PreparedBindings                pixel;
 	};
 
 	// Bindless table elements resolved for one root image, by T#. Most of a table is unchanged
@@ -500,15 +513,14 @@ private:
 	                    const ShaderRecompiler::IR::DescriptorValue& value,
 	                    GuestRange*                                  examined = nullptr);
 
-	void PrepareGraphicsBindings(std::span<PreparedBindings* const> stages,
-	                             std::span<RenderColorInfo> colors);
+	void PrepareGraphicsBindings(std::span<PreparedBindings* const> stages, DrawTargets& targets);
 	void ResolveRenderColorTarget(CommandBuffer& buffer, RenderColorInfo& target,
-	                              uint32_t render_target_slice_offset, uint32_t render_target_slot,
-	                              bool ignore_target_mask = false, bool exact_format = false);
+	                              uint32_t render_target_slot, bool ignore_target_mask = false,
+	                              bool exact_format = false);
 	void ResolveRenderDepthTarget(CommandBuffer& buffer, RenderDepthInfo& target);
 	[[nodiscard]] bool DepthStencilCopy(CommandBuffer& buffer);
 	[[nodiscard]] bool CopyDepthToColor(CommandBuffer& buffer, const DrawCallInfo& draw,
-	                                   const DrawEmitInfo& emit, DrawRenderState& state);
+	                                    const DrawEmitInfo& emit, const DrawRenderState& state);
 	struct DrawRenderStorage;
 	struct ColorTargetMemo;
 	struct DepthTargetMemo;
@@ -524,7 +536,7 @@ private:
 	                                          uint32_t slice_offset);
 	[[nodiscard]] bool RenderTargetMemoCurrent();
 	[[nodiscard]] bool TryReuseRenderTargets(const HW::Context& registers, uint32_t mrt_mask,
-	                                         uint32_t slice_offset, DrawRenderState& state);
+	                                         uint32_t slice_offset, DrawTargets& targets);
 	void StoreRenderTargetMemo(const RenderColorInfo* colors, uint32_t color_count,
 	                           const RenderDepthInfo& depth, const vk::ImageView* views,
 	                           vk::ImageView depth_view, ImageId stencil);
@@ -536,18 +548,16 @@ private:
 	                                          const DrawCallInfo& draw,
 	                                          uint32_t            render_target_slice_offset,
 	                                          DrawRenderState&    state);
-	void ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buffer, const DrawCallInfo& draw,
-	                         DrawRenderState& state, vk::PrimitiveTopology topology,
-	                         const DrawEmitInfo& emit, const DrawIndexBufferSource& index_source,
-	                         bool primitive_restart_enable);
+	void               ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buffer,
+	                                       const DrawCallInfo& draw, const DrawRenderState& state,
+	                                       const DrawEmitInfo&          emit,
+	                                       const DrawIndexBufferSource& index_source);
 	[[nodiscard]] RenderState AcquireRenderTargets(CommandBuffer& buffer, RenderColorInfo* colors,
 	                                               uint32_t color_count, RenderDepthInfo& depth,
 	                                               vk::ImageAspectFlags& feedback_aspects,
 	                                               std::span<PreparedBindings* const> stages = {});
-	[[nodiscard]] bool        ConsumeMetadataColorOperation(CommandBuffer& buffer,
-	                                                        uint32_t render_target_slice_offset);
-	[[nodiscard]] bool        ResolveColorTargets(CommandBuffer& buffer,
-	                                              uint32_t render_target_slice_offset);
+	[[nodiscard]] bool        ResolveColorTargets(CommandBuffer& buffer);
+	[[nodiscard]] bool        ConsumeMetadataColorOperation(CommandBuffer& buffer);
 	void                      BindImage(ImageId id, bool storage);
 	void                      BindRenderTarget(ImageId id);
 	void                      ResetBindings();
@@ -556,12 +566,32 @@ private:
 	[[nodiscard]] bool TryConsumeComputeFill(const ShaderComputeInputInfo& input,
 	                                        CommandBuffer& command, uint32_t group_x,
 	                                        uint32_t group_y, uint32_t group_z, uint32_t mode);
+	[[nodiscard]] bool        Upscale(vk::CommandBuffer command, const Pssr::Request& request,
+	                                  Dlss::Inputs& inputs);
+
+	// A null feature is one the upscaler refused or failed.
+	struct UpscalerContext {
+		uint64_t                           context;
+		Dlss::Creation                     creation;
+		std::unique_ptr<Upscaler::Feature> feature;
+	};
+
+	// GET_LOD_STATS counters since their last reset. With --lod-stats a bound T# with counting
+	// enabled counts as sampled at its BASE_LEVEL, clamped when its MIN_LOD lies above that level.
+	struct MipStatsCounter {
+		uint8_t finest_level = 15; // no samples
+		bool    clamped      = false;
+		bool    unclamped    = false;
+	};
 
 	RenderContext&                        m_context;
+	bool                                  m_lod_stats = Config::LodStatsEnabled();
 	GraphicsBindings                     m_graphics_bindings;
 	std::shared_ptr<NativeIndirectPrep> m_native_indirect_prep;
-	std::shared_ptr<DispatchArgsGuard>   m_dispatch_guard;
-	std::shared_ptr<Nhl27Fsr3>           m_nhl27_fsr3;
+	std::shared_ptr<DispatchArgsGuard>  m_dispatch_guard;
+	std::shared_ptr<Nhl27Fsr3>          m_nhl27_fsr3;
+	// The current draw's targets; PrepareDrawRenderState resolves or reuses them for each draw.
+	DrawTargets                         m_targets;
 	PreparedBindings                     m_compute_bindings;
 	std::vector<ImageId>                  m_bound_images;
 	// Whether the operation binds a storage image, and a signature of the draw's attachments and
@@ -656,6 +686,11 @@ private:
 	// Whether the executing draw reused the render targets of the draw before.
 	bool     m_render_targets_reused = false;
 	uint64_t m_draw_window           = 0;
+	vk::DescriptorSetLayout               m_pssr_descriptor_layout = nullptr;
+	vk::PipelineLayout                    m_pssr_pipeline_layout   = nullptr;
+	vk::Pipeline                          m_pssr_pipeline          = nullptr;
+	std::vector<UpscalerContext>          m_upscaler_contexts;
+	std::array<MipStatsCounter, 256>      m_mip_stats {};
 
 	friend class CommandProcessor;
 	friend struct RenderExecutorTestAccess;

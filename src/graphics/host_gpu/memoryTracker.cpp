@@ -69,63 +69,54 @@ RegionManager* MemoryTracker::GetOrCreateRegion(uint64_t index) {
 	return ptr;
 }
 
+// Queries take no lock: dirty words are read atomically, and a query runs on the GPU thread, which
+// alone writes GPU-dirty bits while other threads only set CPU-dirty ones, so it sees one instant.
 bool MemoryTracker::IsRegionCpuModified(uint64_t vaddr, uint64_t size) {
-	CheckNotInUploadCallback();
 	return Iterate<true>(vaddr, size, [](RegionManager* manager, uint64_t offset, uint64_t bytes) {
-		// Without the region lock: a CPU write the query does not see yet is one that lands after
-		// it, and the guest threads' write faults hold the lock across page-protection changes
-		// (in-boot A/B: execution time per draw -1.6%).
 		if (!manager->HasCpuDirty()) {
 			return false;
 		}
-		return manager->IsModifiedUnlocked<DirtySource::Cpu>(offset, bytes);
+		return manager->IsModified<DirtySource::Cpu>(offset, bytes);
 	});
 }
 
 bool MemoryTracker::IsRegionGpuModified(uint64_t vaddr, uint64_t size) {
-	CheckNotInUploadCallback();
-	// Most queries touch regions without GPU-dirty pages: answer those without the locks. The
-	// flag changes under the region lock, so this is the answer the lock would give at some
-	// point during the call.
+	// Most queries touch regions without GPU-dirty pages: answer those without iterating the
+	// region bitsets.
 	if (!MayBeGpuModified(vaddr, size)) {
 		ValidateRange(vaddr, size);
 		return false;
 	}
 	return Iterate<false>(vaddr, size, [](RegionManager* manager, uint64_t offset, uint64_t bytes) {
-		std::scoped_lock lock(manager->lock);
 		return manager->IsModified<DirtySource::Gpu>(offset, bytes);
 	});
 }
 
 void MemoryTracker::MarkRegionAsCpuModified(uint64_t vaddr, uint64_t size) {
-	CheckNotInUploadCallback();
-	Iterate<true>(vaddr, size, [this](RegionManager* manager, uint64_t offset, uint64_t bytes) {
+	Iterate<false>(vaddr, size, [this](RegionManager* manager, uint64_t offset, uint64_t bytes) {
 		std::scoped_lock lock(manager->lock);
 		QueueCpuDirty(manager);
-		manager->ChangeState<DirtySource::Cpu, true>(manager->GetCpuAddr() + offset, bytes);
+		manager->ChangeState<DirtySource::Cpu, true>(offset, bytes);
 		m_cpu_generation.fetch_add(1, std::memory_order_release);
 	});
 }
 
 void MemoryTracker::MarkRegionAsGpuModified(uint64_t vaddr, uint64_t size) {
-	CheckNotInUploadCallback();
 	PageWriteSeq::RaiseCurrent(vaddr, size);
 	Iterate<true>(vaddr, size, [](RegionManager* manager, uint64_t offset, uint64_t bytes) {
 		std::scoped_lock lock(manager->lock);
-		manager->ChangeState<DirtySource::Gpu, true>(manager->GetCpuAddr() + offset, bytes);
+		manager->ChangeState<DirtySource::Gpu, true>(offset, bytes);
 	});
 }
 
 void MemoryTracker::UnmarkRegionAsGpuModified(uint64_t vaddr, uint64_t size) {
-	CheckNotInUploadCallback();
 	Iterate<false>(vaddr, size, [](RegionManager* manager, uint64_t offset, uint64_t bytes) {
 		std::scoped_lock lock(manager->lock);
-		manager->ChangeState<DirtySource::Gpu, false>(manager->GetCpuAddr() + offset, bytes);
+		manager->ChangeState<DirtySource::Gpu, false>(offset, bytes);
 	});
 }
 
 void MemoryTracker::UntrackMemory(uint64_t vaddr, uint64_t size) {
-	CheckNotInUploadCallback();
 	std::vector<RegionManager*> managers;
 	managers.reserve((vaddr % TRACKER_REGION_SIZE + size + TRACKER_REGION_SIZE - 1) /
 	                 TRACKER_REGION_SIZE);
@@ -145,7 +136,7 @@ void MemoryTracker::UntrackMemory(uint64_t vaddr, uint64_t size) {
 	}
 	Iterate<false>(vaddr, size, [this](RegionManager* manager, uint64_t offset, uint64_t bytes) {
 		QueueCpuDirty(manager);
-		manager->ChangeState<DirtySource::Cpu, true>(manager->GetCpuAddr() + offset, bytes);
+		manager->ChangeState<DirtySource::Cpu, true>(offset, bytes);
 		m_cpu_generation.fetch_add(1, std::memory_order_release);
 	});
 }

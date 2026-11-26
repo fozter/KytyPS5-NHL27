@@ -26,7 +26,6 @@ struct CompileOptions {
 	bool                        gpu_scalar_data            = false;
 	bool                        emit_debug_info            = false;
 	const Spirv::Profile*       profile                    = &Spirv::DefaultProfile;
-	const char*                 dump_label                 = nullptr;
 	std::span<const uint32_t>   user_data;
 	std::span<const uint32_t>   back_code;
 	ShaderStageInputInfo        input_info;
@@ -67,11 +66,13 @@ struct ShaderSource {
 	IR::ResourcePlan call_targets;
 	std::vector<Call> calls;
 	uint32_t unsupported_call_pc = UINT32_MAX;
+	uint32_t wave_size = 64;
 	std::optional<Linked> linked;
 	uint64_t revision = 0;
 	std::vector<std::pair<uint64_t, uint64_t>> reads;
 };
 
+[[nodiscard]] const char* StageName(ShaderType stage);
 [[nodiscard]] ShaderSource PrepareShaderSource(std::span<const uint32_t> code,
 	                                           const CompileOptions& options);
 const Decoder::Program& RefreshShaderSource(ShaderSource& source, const IR::SrtRuntime& runtime);
@@ -83,7 +84,7 @@ const Decoder::Program& RefreshShaderSource(ShaderSource& source, const IR::SrtR
 [[nodiscard]] CompileResult CompileProgram(TranslateResult translated,
                                            const CompileOptions& options,
                                            const IR::ResourceSpecialization& specialization,
-	                                       uint32_t push_data_start_dword = 0);
+	                                       IR::PushData::Window push_data = {});
 
 } // namespace Libs::Graphics::ShaderRecompiler
 

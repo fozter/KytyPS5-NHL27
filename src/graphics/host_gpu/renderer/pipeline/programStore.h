@@ -49,7 +49,8 @@ public:
 	              std::is_trivially_copyable_v<ShaderPixelInputInfo> &&
 	              std::is_trivially_copyable_v<ShaderComputeInputInfo> &&
 	              std::is_trivially_copyable_v<ShaderRecompiler::IR::ResourceSpecialization::Buffer> &&
-	              std::is_trivially_copyable_v<ShaderRecompiler::IR::ResourceSpecialization::Image>);
+	              std::is_trivially_copyable_v<ShaderRecompiler::IR::ResourceSpecialization::Image> &&
+	              std::is_trivially_copyable_v<ShaderRecompiler::IR::ResourceSpecialization::Sampler>);
 
 	ProgramStore() = default;
 	ProgramStore(const ProgramStore&)            = delete;
@@ -130,10 +131,11 @@ public:
 private:
 	static std::string Header() {
 		// The layouts the records copy.
-		return fmt::format("KytyPrograms1:{}:{}:{}:{}:{}\n", sizeof(ShaderVertexInputInfo),
+		return fmt::format("KytyPrograms2:{}:{}:{}:{}:{}:{}\n", sizeof(ShaderVertexInputInfo),
 		                   sizeof(ShaderPixelInputInfo), sizeof(ShaderComputeInputInfo),
 		                   sizeof(ShaderRecompiler::IR::ResourceSpecialization::Buffer),
-		                   sizeof(ShaderRecompiler::IR::ResourceSpecialization::Image));
+		                   sizeof(ShaderRecompiler::IR::ResourceSpecialization::Image),
+		                   sizeof(ShaderRecompiler::IR::ResourceSpecialization::Sampler));
 	}
 
 	template <typename T>
@@ -165,6 +167,7 @@ private:
 		PutVector(payload, program.input_info);
 		PutVector(payload, program.specialization.buffers);
 		PutVector(payload, program.specialization.images);
+		PutVector(payload, program.specialization.samplers);
 		Put(out, static_cast<uint32_t>(payload.size()));
 		out.insert(out.end(), payload.begin(), payload.end());
 		Put(out, XXH3_64bits(payload.data(), payload.size()));
@@ -224,6 +227,7 @@ private:
 		get_vector(program.input_info);
 		get_vector(program.specialization.buffers);
 		get_vector(program.specialization.images);
+		get_vector(program.specialization.samplers);
 		program.stage = static_cast<ShaderType>(stage);
 		if (!ok || cursor != end || program.code.empty() ||
 		    program.code_size != program.code.size() || program.user_data_count > 40) {

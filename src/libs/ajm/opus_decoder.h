@@ -25,6 +25,19 @@ struct AjmSidebandDecOpusCodecInfo {
 static_assert(sizeof(AjmDecOpusInitializeParameters) == 12);
 static_assert(sizeof(AjmSidebandDecOpusCodecInfo) == 4);
 
+// Stream count, coupled stream count and channel mapping in output order (OpusHead bytes 19 on)
+// for mapping family 1 with 1-8 channels.
+inline constexpr uint8_t AJM_OPUS_SURROUND_LAYOUTS[8][10] {
+    {1, 0, 0},
+    {1, 1, 0, 1},
+    {2, 1, 0, 2, 1},
+    {2, 2, 0, 1, 2, 3},
+    {3, 2, 0, 4, 1, 2, 3},
+    {4, 2, 0, 4, 1, 2, 3, 5},
+    {4, 3, 0, 4, 1, 2, 3, 5, 6},
+    {5, 3, 0, 6, 1, 2, 3, 4, 5, 7},
+};
+
 class AjmOpusDecoder final: public AjmDecoder {
 public:
 	AjmOpusDecoder(uint32_t max_channels, AjmSampleEncoding encoding)
@@ -37,32 +50,61 @@ public:
 		avcodec_free_context(&m_context);
 		avcodec_free_context(&m_alt);
 		avcodec_free_context(&m_s1);
+		m_mapping_family = 0;
 		Reset();
 		auto result = MakeResult();
-		// PS5 AJM Opus init parameter block is not the PS4 layout the original code assumed
-		// (every init returned INVALID_PARAMETER|FATAL). Channels come from the instance flags;
-		// accept any block and only honour plausible values from it.
-		uint32_t channels = m_max_channels != 0 ? m_max_channels : 2;
-		if (parameters != nullptr && parameters_size >= 4) {
-			uint32_t first = 0;
-			std::memcpy(&first, parameters, 4);
-			if (first >= 1 && first <= 2) {
-				channels = first;
+
+		AjmDecOpusInitializeParameters params {};
+		bool                           standard_params = false;
+		if (parameters != nullptr && parameters_size >= sizeof(AjmDecOpusInitializeParameters)) {
+			std::memcpy(&params, parameters, sizeof(params));
+			if (params.sample_rate == 48000) {
+				standard_params = true;
 			}
 		}
-		if (channels > 2) {
-			channels = 2;
+		if (standard_params) {
+			const uint32_t channels_max = params.mapping_family == 1 ? 8 : 2;
+			if (params.channel_num == 0 || params.channel_num > channels_max ||
+			    (params.mapping_family > 1 && params.mapping_family != 255)) {
+				result.result = AJM_RESULT_INVALID_PARAMETER | AJM_RESULT_FATAL;
+				return result;
+			}
+			if (params.channel_num > m_max_channels) {
+				result.result = AJM_RESULT_TOO_MANY_CHANNELS | AJM_RESULT_FATAL;
+				return result;
+			}
+		} else {
+			// PS5 AJM Opus init parameter block fallback: when the block does not match the
+			// standard {channels, 48000, mapping_family} layout, derive channels from the
+			// instance flags and honour plausible values from the first dword.
+			uint32_t channels = m_max_channels != 0 ? m_max_channels : 2;
+			if (parameters != nullptr && parameters_size >= 4) {
+				uint32_t first = 0;
+				std::memcpy(&first, parameters, 4);
+				if (first >= 1 && first <= 2) {
+					channels = first;
+				}
+			}
+			if (channels > 2) {
+				channels = 2;
+			}
+			params = {channels, 48000, 0};
 		}
-		struct {
-			uint32_t channel_num;
-		} params {channels};
 
 		const auto* codec = avcodec_find_decoder(AV_CODEC_ID_OPUS);
 		m_context         = codec != nullptr ? avcodec_alloc_context3(codec) : nullptr;
 		if (m_context != nullptr) {
 			av_channel_layout_default(&m_context->ch_layout, static_cast<int>(params.channel_num));
-			m_context->sample_rate = 48000;
-			if (avcodec_open2(m_context, codec, nullptr) < 0) {
+			m_context->sample_rate = static_cast<int>(params.sample_rate);
+
+			bool ready = true;
+			if (params.mapping_family != 0) {
+				ready = SetStreams(m_context, params.channel_num, params.mapping_family == 1);
+			}
+			if (ready) {
+				ready = avcodec_open2(m_context, codec, nullptr) >= 0;
+			}
+			if (!ready) {
 				avcodec_free_context(&m_context);
 			}
 		}
@@ -70,7 +112,8 @@ public:
 			result.result = AJM_RESULT_CODEC_ERROR | AJM_RESULT_FATAL;
 			return result;
 		}
-		SetFormat(params.channel_num, 48000, m_sample_encoding);
+		m_mapping_family = params.mapping_family;
+		SetFormat(params.channel_num, params.sample_rate, m_sample_encoding);
 		return MakeResult();
 	}
 
@@ -154,7 +197,8 @@ public:
 			std::vector<uint8_t> p0;
 			uint32_t             ms_end = 0;
 			const bool           split =
-			    m_channels == 2 && SplitStreams(data, packet_size, &p0, &ms_end);
+			    m_mapping_family == 0 && m_channels == 2 && (data[0] & 4u) == 0 &&
+			    SplitStreams(data, packet_size, &p0, &ms_end);
 			AVFrame* frame = split ? DecodeMultistream(data, packet_size, p0, ms_end, &result)
 			                       : DecodePacket(data, packet_size, &result);
 			TraceJob(split, data, packet_size, ms_end);
@@ -162,35 +206,52 @@ public:
 				break;
 			}
 			if (frame->nb_samples < static_cast<int>(samples) ||
-			    frame->ch_layout.nb_channels > 2) {
+			    (m_mapping_family != 0
+			         ? frame->ch_layout.nb_channels != static_cast<int>(m_channels)
+			         : frame->ch_layout.nb_channels > 2)) {
 				av_frame_free(&frame);
 				result.result          = AJM_RESULT_CODEC_ERROR | AJM_RESULT_INVALID_DATA;
 				result.internal_result = 0x1043;
 				break;
 			}
 			if (output_bytes != 0) {
-				const uint32_t pc  = frame->ch_layout.nb_channels;
-				const size_t   bps = AjmBytesPerSample(m_sample_encoding);
-				auto*          dst = static_cast<uint8_t*>(output) + result.output_written;
-				const uint8_t* src = frame->data[0] + static_cast<size_t>(skip) * pc * bps;
-				for (uint32_t i = 0; i < write; i++) {
-					const uint8_t* s = src + static_cast<size_t>(i) * pc * bps;
-					uint8_t*       d = dst + static_cast<size_t>(i) * m_channels * bps;
-					if (pc == m_channels) {
-						std::memcpy(d, s, m_channels * bps);
-					} else if (pc == 1) {
-						for (uint32_t c = 0; c < m_channels; c++) std::memcpy(d + c * bps, s, bps);
-					} else {
-						// stereo packet into a mono instance: average
-						if (m_sample_encoding == AjmSampleEncoding::Float) {
-							float a, b; std::memcpy(&a, s, 4); std::memcpy(&b, s + 4, 4);
-							a = (a + b) * 0.5f; std::memcpy(d, &a, 4);
-						} else if (m_sample_encoding == AjmSampleEncoding::S32) {
-							int32_t a, b; std::memcpy(&a, s, 4); std::memcpy(&b, s + 4, 4);
-							a = static_cast<int32_t>((static_cast<int64_t>(a) + b) / 2); std::memcpy(d, &a, 4);
+				const uint32_t pc = frame->ch_layout.nb_channels;
+				if (pc == m_channels) {
+					std::memcpy(static_cast<uint8_t*>(output) + result.output_written,
+					            frame->data[0] + static_cast<size_t>(skip) * sample_bytes,
+					            output_bytes);
+				} else {
+					const size_t   bps = AjmBytesPerSample(m_sample_encoding);
+					auto*          dst = static_cast<uint8_t*>(output) + result.output_written;
+					const uint8_t* src = frame->data[0] + static_cast<size_t>(skip) * pc * bps;
+					for (uint32_t i = 0; i < write; i++) {
+						const uint8_t* s = src + static_cast<size_t>(i) * pc * bps;
+						uint8_t*       d = dst + static_cast<size_t>(i) * m_channels * bps;
+						if (pc == 1) {
+							for (uint32_t c = 0; c < m_channels; c++) {
+								std::memcpy(d + c * bps, s, bps);
+							}
 						} else {
-							int16_t a, b; std::memcpy(&a, s, 2); std::memcpy(&b, s + 2, 2);
-							a = static_cast<int16_t>((a + b) / 2); std::memcpy(d, &a, 2);
+							// stereo packet into a mono instance: average
+							if (m_sample_encoding == AjmSampleEncoding::Float) {
+								float a, b;
+								std::memcpy(&a, s, 4);
+								std::memcpy(&b, s + 4, 4);
+								a = (a + b) * 0.5f;
+								std::memcpy(d, &a, 4);
+							} else if (m_sample_encoding == AjmSampleEncoding::S32) {
+								int32_t a, b;
+								std::memcpy(&a, s, 4);
+								std::memcpy(&b, s + 4, 4);
+								a = static_cast<int32_t>((static_cast<int64_t>(a) + b) / 2);
+								std::memcpy(d, &a, 4);
+							} else {
+								int16_t a, b;
+								std::memcpy(&a, s, 2);
+								std::memcpy(&b, s + 2, 2);
+								a = static_cast<int16_t>((a + b) / 2);
+								std::memcpy(d, &a, 2);
+							}
 						}
 					}
 				}
@@ -231,6 +292,26 @@ public:
 	}
 
 private:
+	// Family 1 streams follow the surround layout; family 255 codes one uncoupled mono stream per
+	// channel. Marking the head family 255 keeps the decoded channels in output order.
+	static bool SetStreams(AVCodecContext* context, uint32_t channels, bool surround) {
+		const auto size = 21 + channels;
+		auto*      head = static_cast<uint8_t*>(av_mallocz(size + AV_INPUT_BUFFER_PADDING_SIZE));
+		if (head == nullptr) {
+			return false;
+		}
+		const uint8_t independent[] {static_cast<uint8_t>(channels), 0, 0, 1};
+		std::memcpy(head, "OpusHead", 8);
+		head[8]  = 1;
+		head[9]  = static_cast<uint8_t>(channels);
+		head[18] = 255;
+		std::memcpy(head + 19, surround ? AJM_OPUS_SURROUND_LAYOUTS[channels - 1] : independent,
+		            2 + channels);
+		context->extradata      = head;
+		context->extradata_size = static_cast<int>(size);
+		return true;
+	}
+
 	// 2ch instances carry two uncoupled mono Opus streams: stream0 in self-delimited framing
 	// (RFC 6716 App. B: one extra length field) followed by stream1 as a normal packet.
 	static uint32_t TocSamples(uint8_t toc, uint32_t frames) {
@@ -372,7 +453,10 @@ private:
 			return nullptr;
 		}
 		std::memcpy(packet->data, data, size);
-		AVCodecContext* ctx = force_ctx != nullptr ? force_ctx : ContextFor((data[0] & 4u) != 0 ? 2u : 1u);
+		AVCodecContext* ctx = force_ctx != nullptr ? force_ctx
+		                      : m_mapping_family != 0
+		                          ? m_context
+		                          : ContextFor((data[0] & 4u) != 0 ? 2u : 1u);
 		int rc = ctx != nullptr ? avcodec_send_packet(ctx, packet) : -1;
 		av_packet_free(&packet);
 		if (rc >= 0) {
@@ -384,6 +468,8 @@ private:
 			result->internal_result = 0x1043;
 			return nullptr;
 		}
+		// A family 255 head leaves the layout unspecified, which sample conversion rejects.
+		av_channel_layout_default(&frame->ch_layout, frame->ch_layout.nb_channels);
 		AVFrame* converted = AjmConvertFfmpegFrame(frame, m_sample_encoding, result);
 		av_frame_free(&frame);
 		return converted;
@@ -404,7 +490,6 @@ private:
 				m_alt->sample_rate = 48000;
 				if (avcodec_open2(m_alt, codec, nullptr) < 0) {
 					avcodec_free_context(&m_alt);
-		avcodec_free_context(&m_s1);
 				}
 			}
 		}
@@ -471,6 +556,7 @@ private:
 
 	Framing         m_framing = Framing::Raw;
 	const uint32_t  m_max_channels;
+	uint32_t        m_mapping_family    = 0;
 	uint32_t        m_frames_per_packet = 0;
 };
 

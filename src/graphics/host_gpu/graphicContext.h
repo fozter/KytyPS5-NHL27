@@ -30,29 +30,35 @@ struct GraphicContext {
 	VmaAllocator                       allocator                             = nullptr;
 	bool                               memory_budget_ext_enabled             = false;
 	bool                               compute_subgroup_size_control_enabled = false;
-	bool                               sample_rate_shading_enabled           = false;
 	bool                               shader_image_int64_atomics_enabled    = false;
-	// bool fp64_denorm_preserve = false; // Temporarily disabled.
 	bool                               attachment_feedback_loop_enabled      = false;
 	bool                               provoking_vertex_last_enabled         = false;
 	bool                               maintenance8_enabled                  = false;
-	bool                               supports_block_texel_view              = false;
-	bool native_indirect_enabled = false;
-	bool native_draw_parameters_enabled = false;
-	bool                                      host_query_reset_enabled              = false;
-	bool                                      calibrated_timestamps_enabled         = false;
+	bool                               robust_buffer_access_enabled          = false;
+	bool                               ray_query_enabled                     = false;
+	bool                               r8_srgb_views                         = false;
+	bool                               r8g8_srgb_views                       = false;
+	bool                               r4g4b4a4_render_targets               = false;
+	bool                               sampler_filter_minmax_enabled         = false;
+	bool                               occlusion_queries_enabled             = false;
+	bool                               occlusion_query_precise_enabled       = false;
+	bool                               supports_block_texel_view             = false;
+	bool                               native_indirect_enabled               = false;
+	bool                               native_draw_parameters_enabled        = false;
+	bool                               host_query_reset_enabled              = false;
+	bool                               calibrated_timestamps_enabled         = false;
 	// KYTY_DBG_PIPELINE_STATS: VK_KHR_pipeline_executable_properties is enabled.
-	bool                                      pipeline_stats_enabled                = false;
+	bool                               pipeline_stats_enabled                = false;
 	// VK_EXT_conditional_rendering: GPU-side fast-clear checks (experiment GpuColorClear).
-	bool                                      conditional_rendering_enabled         = false;
+	bool                               conditional_rendering_enabled         = false;
 	bool                                      mesh_shader_enabled                   = false;
 	vk::PhysicalDeviceMeshShaderPropertiesEXT mesh_shader_properties                = {};
 	uint32_t                           subgroup_size                         = 0;
 	uint32_t                           min_subgroup_size                     = 0;
 	uint32_t                           max_subgroup_size                     = 0;
 	uint32_t                           max_push_descriptors                  = 0;
+	uint32_t                           device_clock_period_ps                = 0;
 	vk::DescriptorSetLayout            image_heap_layout                     = nullptr;
-	vk::ShaderStageFlags               required_subgroup_size_stages         = {};
 	Common::Mutex                      queue_mutex;
 	uint32_t                           queue_family = static_cast<uint32_t>(-1);
 	vk::Queue                          queue        = nullptr;
@@ -72,11 +78,6 @@ struct GraphicContext {
 		return physical_device_properties;
 	}
 
-	[[nodiscard]] const vk::PhysicalDeviceMemoryProperties&
-	GetPhysicalDeviceMemoryProperties() const {
-		return physical_device_memory_properties;
-	}
-
 	[[nodiscard]] vk::FormatProperties GetFormatProperties(vk::Format format) const {
 		std::scoped_lock lock(m_format_properties_mutex);
 		auto [it, inserted] = m_format_properties.try_emplace(format);
@@ -84,6 +85,14 @@ struct GraphicContext {
 			physical_device.getFormatProperties(format, &it->second);
 		}
 		return it->second;
+	}
+
+	// Sampled views of format filter linearly, as guest samplers may.
+	[[nodiscard]] bool SamplesFiltered(vk::Format format) const {
+		constexpr vk::FormatFeatureFlags features =
+		    vk::FormatFeatureFlagBits::eSampledImage |
+		    vk::FormatFeatureFlagBits::eSampledImageFilterLinear;
+		return (GetFormatProperties(format).optimalTilingFeatures & features) == features;
 	}
 
 	[[nodiscard]] vk::Result GetImageFormatProperties(vk::Format format, vk::ImageType type,

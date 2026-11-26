@@ -28,7 +28,6 @@ class Context;
 // The depth/stencil test state of a draw (dynamic state, not the target): test, write and compare
 // controls, depth bounds and stencil operations.
 void ApplyDepthStencilTestState(const HW::Context& hw, RenderDepthInfo& r);
-
 struct RenderDepthInfo {
 	// Discovery keeps guest image information but can remap the view into a larger cache image.
 	TextureCache::ImageDesc     desc;
@@ -80,7 +79,7 @@ inline vk::ImageAspectFlags DepthReadableAspects(vk::ImageLayout layout) {
 }
 
 inline vk::ImageLayout depth_attachment_layout(const RenderDepthInfo& depth) {
-	const auto available     = ImageViewOps::DepthAspectMask(depth.desc.view_info.format);
+	const auto available     = ImageAspectMask(depth.desc.view_info.format);
 	const auto writes        = depth.AttachmentWriteAspects();
 	const bool has_depth     = static_cast<bool>(available & vk::ImageAspectFlagBits::eDepth);
 	const bool has_stencil   = static_cast<bool>(available & vk::ImageAspectFlagBits::eStencil);

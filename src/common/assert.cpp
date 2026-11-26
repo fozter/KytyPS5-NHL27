@@ -1,13 +1,11 @@
 #include "common/assert.h"
 
-#include "common/logging/log.h"
 #include "common/subsystems.h"
 #include "kytyGitVersion.h"
 
 #include <cstdio>
 #include <cstdlib>
 #include <fmt/format.h>
-#include <string>
 
 #if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
 #include <windows.h>
@@ -96,39 +94,26 @@ static std::string BuildHostStack() {
 #endif
 }
 
-static int DbgReport(const char* title, std::string_view text, const char* file, int line) {
-	Log::WriteFatal(BuildFatalReport(title, text, file, line) + BuildHostStack());
-	Subsystems::EmergencyShutdownActive();
-	return 1;
-}
-
-int DbgExitIfHandler(const char* expr, const char* file, int line) {
-	ThrowIfSoft(fmt::format("Error: condition ({}) is true", expr), file, line);
-	return DbgReport("--- Fatal Error ---", fmt::format("Error: condition ({}) is true", expr),
-	                 file, line);
-}
-
-int DbgNotImplementedHandler(const char* expr, const char* file, int line) {
-	ThrowIfSoft(fmt::format("Not implemented ({})", expr), file, line);
-	return DbgReport("--- Fatal Error ---", fmt::format("Not implemented ({})", expr), file, line);
-}
-
-int DbgExitHandler(const char* file, int line, std::string_view text) {
+[[noreturn]] static void DbgReport(const char* title, std::string_view text, const char* file,
+                                   int line) {
 	ThrowIfSoft(text, file, line);
-	Log::WriteFatal(BuildFatalReport("--- Error ---", text, file, line) + BuildHostStack());
-	return 1;
-}
-
-int DbgExitHandler(const char* file, int line, fmt::text_style style, std::string_view text) {
-	ThrowIfSoft(text, file, line);
-	Log::WriteFatal(style, BuildFatalReport("--- Error ---", text, file, line) + BuildHostStack());
-	return 1;
-}
-
-void DbgExit(int status) {
+	Log::WriteToConsoleAndLog(BuildFatalReport(title, text, file, line) + BuildHostStack());
 	Subsystems::EmergencyShutdownActive();
 	std::fflush(nullptr);
-	std::_Exit(status);
+	std::_Exit(321);
+}
+
+void DbgExitIfHandler(const char* expr, const char* file, int line) {
+	DbgReport("--- Fatal Error ---", fmt::format("Error: condition ({}) is true", expr), file,
+	          line);
+}
+
+void DbgNotImplementedHandler(const char* expr, const char* file, int line) {
+	DbgReport("--- Fatal Error ---", fmt::format("Not implemented ({})", expr), file, line);
+}
+
+void DbgExitHandler(const char* file, int line, std::string_view text) {
+	DbgReport("--- Error ---", text, file, line);
 }
 
 } // namespace Common

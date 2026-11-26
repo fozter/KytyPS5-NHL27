@@ -530,6 +530,52 @@ void CommandRecorder::setScissorWithCount(uint32_t count, const vk::Rect2D* scis
 	m_stream->Record([=](vk::CommandBuffer c) { c.setScissorWithCount(count, copy); });
 }
 
+void CommandRecorder::buildAccelerationStructuresKHR(
+    uint32_t count, const vk::AccelerationStructureBuildGeometryInfoKHR* infos,
+    const vk::AccelerationStructureBuildRangeInfoKHR* const* ranges) const {
+	if (m_stream == nullptr) {
+		m_direct.buildAccelerationStructuresKHR(count, infos, ranges);
+		return;
+	}
+	size_t bytes =
+	    CommandStream::RoundUp(sizeof(vk::AccelerationStructureBuildGeometryInfoKHR) * count) +
+	    CommandStream::RoundUp(sizeof(const vk::AccelerationStructureBuildRangeInfoKHR*) * count) +
+	    128;
+	for (uint32_t i = 0; i < count; ++i) {
+		const uint32_t geom_count = infos[i].geometryCount;
+		if (infos[i].pGeometries != nullptr) {
+			bytes += CommandStream::RoundUp(sizeof(vk::AccelerationStructureGeometryKHR) * geom_count);
+		} else if (infos[i].ppGeometries != nullptr) {
+			bytes += CommandStream::RoundUp(sizeof(const vk::AccelerationStructureGeometryKHR*) *
+			                                geom_count) +
+			         CommandStream::RoundUp(sizeof(vk::AccelerationStructureGeometryKHR)) * geom_count;
+		}
+		bytes += CommandStream::RoundUp(sizeof(vk::AccelerationStructureBuildRangeInfoKHR) *
+		                                geom_count);
+	}
+	m_stream->Reserve(bytes);
+	auto* infos_copy  = m_stream->Copy(infos, count);
+	auto* ranges_copy = m_stream->Copy(ranges, count);
+	for (uint32_t i = 0; i < count; ++i) {
+		const uint32_t geom_count = infos[i].geometryCount;
+		if (infos[i].pGeometries != nullptr) {
+			infos_copy[i].pGeometries = m_stream->Copy(infos[i].pGeometries, geom_count);
+		} else if (infos[i].ppGeometries != nullptr) {
+			auto* ptrs = m_stream->Copy(infos[i].ppGeometries, geom_count);
+			for (uint32_t g = 0; g < geom_count; ++g) {
+				ptrs[g] = m_stream->Copy(infos[i].ppGeometries[g], 1);
+			}
+			infos_copy[i].ppGeometries = ptrs;
+		}
+		ranges_copy[i] = m_stream->Copy(ranges[i], geom_count);
+	}
+	const vk::AccelerationStructureBuildGeometryInfoKHR*           infos_ptr  = infos_copy;
+	const vk::AccelerationStructureBuildRangeInfoKHR* const* const ranges_ptr = ranges_copy;
+	m_stream->Record([=](vk::CommandBuffer c) {
+		c.buildAccelerationStructuresKHR(count, infos_ptr, ranges_ptr);
+	});
+}
+
 void CommandRecorder::setColorWriteEnableEXT(uint32_t count, const vk::Bool32* enables) const {
 	if (m_stream == nullptr) {
 		m_direct.setColorWriteEnableEXT(count, enables);

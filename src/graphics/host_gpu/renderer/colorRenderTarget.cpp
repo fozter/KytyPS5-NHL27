@@ -17,10 +17,7 @@
 #include "graphics/host_gpu/renderer/renderContext.h"
 #include "graphics/host_gpu/vulkanCommon.h"
 
-#include <cstring>
-#include <unordered_map>
 #include <algorithm>
-#include <array>
 #include <atomic>
 #include <bit>
 #include <cstring>
@@ -54,7 +51,6 @@ namespace {
 // draw (with the ImageLookupHint fast path).
 struct ColorTargetKey {
 	std::array<uint8_t, sizeof(HW::RenderTarget)> registers {};
-	uint32_t slice_offset = 0;
 	uint32_t slot         = 0;
 	uint32_t mask         = 0;
 	bool     ignore_mask  = false;
@@ -74,7 +70,6 @@ struct ColorTargetKeyHash {
 			hash ^= hash >> 32u;
 		}
 		for (; at < key.registers.size(); ++at) hash = (hash ^ key.registers[at]) * 0x100000001b3ull;
-		hash = (hash ^ key.slice_offset) * 0x100000001b3ull;
 		hash = (hash ^ (key.slot | (key.mask << 8u) | (key.ignore_mask ? 1u << 16u : 0u) |
 		                (key.exact_format ? 1u << 17u : 0u))) *
 		       0x100000001b3ull;
@@ -95,22 +90,7 @@ std::unordered_map<ColorTargetKey, CachedColorTarget, ColorTargetKeyHash>& NhlCo
 } // namespace
 
 // NOLINTNEXTLINE(readability-function-cognitive-complexity)
-// A color target's description is a pure function of its registers and the draw's slice offset;
-// draws of a pass keep them, so each slot remembers the last few descriptions it derived.
-struct RenderExecutor::ColorTargetMemo {
-	struct Entry {
-		HW::RenderTarget registers {};
-		uint32_t         slice_offset = 0;
-		bool             valid        = false;
-		RenderColorInfo  info;
-	};
-	static constexpr uint32_t                                         Ways = 2;
-	std::array<std::array<Entry, Ways>, RENDER_COLOR_ATTACHMENTS_MAX> slots {};
-	std::array<uint32_t, RENDER_COLOR_ATTACHMENTS_MAX>                next {};
-};
-
 void RenderExecutor::ResolveRenderColorTarget(CommandBuffer& buffer, RenderColorInfo& r,
-                                              uint32_t         render_target_slice_offset,
                                               uint32_t rt_slot, bool ignore_target_mask,
                                               bool exact_format) {
 	FrameBreakdown::Timer prep_timer(FrameBreakdown::g_counters.prep_color_target_ns,
@@ -123,12 +103,32 @@ void RenderExecutor::ResolveRenderColorTarget(CommandBuffer& buffer, RenderColor
 	if (ignore_target_mask && rt.base.addr != 0 && mask == 0) {
 		mask = 0x0f;
 	}
-	const bool memoize = Common::RuntimeFlags::Current().rt_decode_memo &&
-	                     rt.base.addr != 0 && mask != 0;
+
+	r             = {};
+	r.target_slot = rt_slot;
+
+	if (rt.base.addr == 0 || mask == 0) {
+		if (graphics_debug_dump_enabled()) {
+			static std::atomic_uint log_count = 0;
+			const auto              log_id    = log_count.fetch_add(1, std::memory_order_relaxed);
+			if (log_id < 128) {
+				LOGF("RenderColorTarget: no color output slot=%" PRIu32 " base=0x%010" PRIx64
+				     " slot_mask=0x%01" PRIx32 " target_mask=0x%08" PRIx32 "\n",
+				     rt_slot, rt.base.addr, mask, hw.GetRenderTargetMask());
+			}
+		}
+
+		return;
+	}
+	if (!graphics_debug_dump_enabled() &&
+	    m_context.GetResolveCache().FindColor(rt_slot, rt, exact_format, r)) {
+		BindRenderTarget(r.image_id);
+		return;
+	}
+	const bool memoize = Common::RuntimeFlags::Current().rt_decode_memo;
 	ColorTargetKey key;
 	if (memoize) {
 		std::memcpy(key.registers.data(), &rt, sizeof(rt));
-		key.slice_offset = render_target_slice_offset;
 		key.slot         = rt_slot;
 		key.mask         = mask;
 		key.ignore_mask  = ignore_target_mask;
@@ -146,41 +146,8 @@ void RenderExecutor::ResolveRenderColorTarget(CommandBuffer& buffer, RenderColor
 				r.image_id = texture_cache.FindImage(r.desc, exact_format);
 			}
 			BindRenderTarget(r.image_id);
+			m_context.GetResolveCache().SetColor(rt_slot, rt, exact_format, r);
 			return;
-		}
-	}
-
-	r             = {};
-	r.target_slot = rt_slot;
-
-	if (rt.base.addr == 0 || mask == 0) {
-		if (graphics_debug_dump_enabled()) {
-			static std::atomic_uint log_count = 0;
-			const auto              log_id    = log_count.fetch_add(1, std::memory_order_relaxed);
-			if (log_id < 128) {
-				LOGF("RenderColorTarget: no color output slot=%" PRIu32 " base=0x%010" PRIx64
-				     " slot_mask=0x%01" PRIx32 " target_mask=0x%08" PRIx32
-				     " rt_slice_offset=%" PRIu32 "\n",
-				     rt_slot, rt.base.addr, mask, hw.GetRenderTargetMask(),
-				     render_target_slice_offset);
-			}
-		}
-
-		return;
-	}
-	if (m_color_target_memo == nullptr) {
-		m_color_target_memo = {new ColorTargetMemo {}, [](ColorTargetMemo* memo) { delete memo; }};
-	}
-	auto& memo = m_color_target_memo->slots[rt_slot];
-	if (!graphics_debug_dump_enabled()) {
-		for (const auto& entry: memo) {
-			if (entry.valid && entry.slice_offset == render_target_slice_offset &&
-			    std::memcmp(&entry.registers, &rt, sizeof(rt)) == 0) {
-				r          = entry.info;
-				r.image_id = m_context.GetTextureCache().FindImage(r.desc, exact_format);
-				BindRenderTarget(r.image_id);
-				return;
-			}
 		}
 	}
 	const auto samples = render_sample_count(rt.attrib.num_fragments);
@@ -198,19 +165,12 @@ void RenderExecutor::ResolveRenderColorTarget(CommandBuffer& buffer, RenderColor
 		     rt.attrib.num_samples, rt.attrib.num_fragments);
 	}
 	const uint32_t levels = rt.attrib2.num_mip_levels + 1u;
-	if (levels == 0 || levels > 16 || rt.view.current_mip_level >= levels) {
-		EXIT("unsupported render-target mip range: current=%u levels=%u\n",
-		     rt.view.current_mip_level, levels);
-	}
-	static constexpr std::array image_types {Prospero::ImageType::kColor1D,
-	                                         Prospero::ImageType::kColor2D,
-	                                         Prospero::ImageType::kColor3D};
-	if (rt.attrib3.dimension >= image_types.size()) {
+	if (rt.attrib3.dimension > 2u) {
 		EXIT("unsupported render-target dimension: %u\n", rt.attrib3.dimension);
 	}
-	const auto image_type = image_types[rt.attrib3.dimension];
-	const bool is_1d      = image_type == Prospero::ImageType::kColor1D;
-	const bool volume     = image_type == Prospero::ImageType::kColor3D;
+	// 1D targets are 2D images one texel high.
+	const bool is_1d  = rt.attrib3.dimension == 0u;
+	const bool volume = rt.attrib3.dimension == 2u;
 	if (is_1d && rt.attrib2.height != 0) {
 		EXIT("1D render target has nonzero height: %u\n", rt.attrib2.height);
 	}
@@ -230,16 +190,11 @@ void RenderExecutor::ResolveRenderColorTarget(CommandBuffer& buffer, RenderColor
 	                                ? std::min(rt.view.last_array_slice_index,
 	                                           std::max(depth >> rt.view.current_mip_level, 1u) - 1u)
 	                                : rt.view.last_array_slice_index;
-	const auto view = ResolveTargetViewInfo(
-	    rt.view.base_array_slice_index, last_layer, render_target_slice_offset);
-	switch (view.type) {
-		case TargetViewType::Image2D:
-		case TargetViewType::Image2DArray: break;
-		case TargetViewType::Unsupported:
-			EXIT("invalid render-target view: base=%u last=%u draw_offset=%u\n",
-			     rt.view.base_array_slice_index, rt.view.last_array_slice_index,
-			     render_target_slice_offset);
+	if (rt.view.base_array_slice_index > last_layer) {
+		EXIT("invalid render-target view: base=%u last=%u\n", rt.view.base_array_slice_index,
+		     last_layer);
 	}
+	const auto view = ResolveTargetViewInfo(rt.view.base_array_slice_index, last_layer);
 	if (graphics_debug_dump_enabled()) {
 		static std::atomic_uint log_count = 0;
 		const auto              log_id    = log_count.fetch_add(1, std::memory_order_relaxed);
@@ -255,26 +210,16 @@ void RenderExecutor::ResolveRenderColorTarget(CommandBuffer& buffer, RenderColor
 		}
 	}
 
-	// Color-control state selects the color-buffer operation and logical blend operation.
-	// The normal copy operation is a regular color write, not an attachment clear.
-	// Nonlinear clear values are still stored as normalized components.
-	// Metadata clears are materialized during image discovery; render-pass loads preserve contents.
-	uint32_t   width  = 0;
-	uint32_t       height       = 0;
-	bool       tile   = false;
-	const bool     standard4    = rt.attrib3.tile_mode == Prospero::TileMode::kStandard4KB;
-	const bool     standard64   = rt.attrib3.tile_mode == Prospero::TileMode::kStandard64KB;
-	const bool     depth_tile   = rt.attrib3.tile_mode == Prospero::TileMode::kDepth;
-	const bool     texture_tile = standard4 || standard64 || depth_tile;
-
+	const bool tile         = rt.attrib3.tile_mode != Prospero::TileMode::kLinear;
+	const bool depth_tile   = rt.attrib3.tile_mode == Prospero::TileMode::kDepth;
+	bool       texture_tile = false;
 	switch (rt.attrib3.tile_mode) {
-		case Prospero::TileMode::kLinear:
+		case Prospero::TileMode::kStandard256B:
 		case Prospero::TileMode::kStandard4KB:
 		case Prospero::TileMode::kStandard64KB:
-		case Prospero::TileMode::kDepth:
-		case Prospero::TileMode::kRenderTarget:
-			tile = !RenderIsColorTileModeLinear(rt.attrib3.tile_mode);
-			break;
+		case Prospero::TileMode::kDepth: texture_tile = true; break;
+		case Prospero::TileMode::kLinear:
+		case Prospero::TileMode::kRenderTarget: break;
 		default: EXIT("unknown tile mode: %u\n", static_cast<uint32_t>(rt.attrib3.tile_mode));
 	}
 	if (samples > 1 && (!tile || levels != 1)) {
@@ -287,10 +232,24 @@ void RenderExecutor::ResolveRenderColorTarget(CommandBuffer& buffer, RenderColor
 		EXIT("linear 3D render targets are unsupported\n");
 	}
 
-	width  = rt.attrib2.width + 1;
-	height = rt.attrib2.height + 1;
+	const uint32_t width  = rt.attrib2.width + 1;
+	const uint32_t height = rt.attrib2.height + 1;
 	const auto target_format =
-	    TextureGetRenderTargetFormat(rt.info.format, rt.info.channel_type, rt.info.channel_order);
+	    TextureGetRenderTargetFormat(m_context.GetGraphics(), rt.info.format, rt.info.channel_type,
+	                                 rt.info.channel_order);
+	// A surface with one stored level starts every MIP_LEVEL at the base address, so a level with
+	// mip 0's padded pitch aliases mip 0's top-left texels.
+	uint32_t mip = rt.view.current_mip_level;
+	if (mip != 0 && levels == 1 && samples == 1 && !volume &&
+	    TileGetTexturePitch(target_format.guest_format, std::max(width >> mip, 1u),
+	                        rt.attrib3.tile_mode) ==
+	        TileGetTexturePitch(target_format.guest_format, width, rt.attrib3.tile_mode)) {
+		mip = 0;
+	}
+	if (mip >= levels) {
+		EXIT("unsupported render-target mip range: current=%u levels=%u\n",
+		     rt.view.current_mip_level, levels);
+	}
 	const auto bytes_per_element = target_format.bytes_per_element;
 	if (bytes_per_element == 0) {
 		EXIT("render-target format has no valid element size\n");
@@ -313,10 +272,8 @@ void RenderExecutor::ResolveRenderColorTarget(CommandBuffer& buffer, RenderColor
 		     rt.attrib.num_fragments, bytes_per_element, rt.cmask.addr, rt.fmask.addr,
 		     rt.dcc_addr.addr);
 	}
-	if ((standard64 || depth_tile) &&
-	    (rt.attrib3.dimension != 1 || rt.attrib3.depth != 0 ||
-	     (depth_tile && (view.base_layer != 0 || view.image_layers != 1)))) {
-		EXIT("unsupported 64KB texture-tiled render-target view: dimension=%u depth=%u"
+	if (depth_tile && (is_1d || volume || view.base_layer != 0 || view.image_layers != 1)) {
+		EXIT("unsupported depth-tiled color render-target view: dimension=%u depth=%u"
 		     " layer=%u/%u\n",
 		     rt.attrib3.dimension, rt.attrib3.depth, view.base_layer, view.image_layers);
 	}
@@ -325,7 +282,7 @@ void RenderExecutor::ResolveRenderColorTarget(CommandBuffer& buffer, RenderColor
 	desc.info.data            = {rt.base.addr, 0};
 	desc.info.pixel_format = target_format.format;
 	desc.info.guest_format = target_format.guest_format;
-	desc.info.type         = image_type;
+	desc.info.type         = volume ? Prospero::ImageType::kColor3D : Prospero::ImageType::kColor2D;
 	desc.info.extent       = {width, height, depth};
 	desc.info.resources       = {levels, volume ? 1u : view.image_layers};
 	desc.info.bytes_per_block = bytes_per_element;
@@ -361,40 +318,28 @@ void RenderExecutor::ResolveRenderColorTarget(CommandBuffer& buffer, RenderColor
 		desc.info.metadata.clear_register_valid = true;
 	}
 	desc.view_info.format = target_format.format;
-	if (is_1d) {
-		desc.view_info.type =
-		    view.layer_count == 1 ? vk::ImageViewType::e1D : vk::ImageViewType::e1DArray;
-	} else {
-		desc.view_info.type =
-		    view.layer_count == 1 ? vk::ImageViewType::e2D : vk::ImageViewType::e2DArray;
-	}
+	desc.view_info.type =
+	    view.layer_count == 1 ? vk::ImageViewType::e2D : vk::ImageViewType::e2DArray;
 	desc.view_info.aspect      = vk::ImageAspectFlagBits::eColor;
-	desc.view_info.base_level  = rt.view.current_mip_level;
+	desc.view_info.base_level  = mip;
 	desc.view_info.level_count = 1;
 	desc.view_info.base_layer  = view.base_layer;
 	desc.view_info.layer_count = view.layer_count;
 	desc.view_info.usage       = vk::ImageUsageFlagBits::eColorAttachment;
 	auto& texture_cache        = m_context.GetTextureCache();
-	r.guest_mip_level          = rt.view.current_mip_level;
+	r.guest_mip_level          = mip;
 	r.guest_array_layer        = view.base_layer;
+	r.export_mapping = target_format.export_mapping;
 	if (memoize) {
 		auto& memo = NhlColorTargetMemo();
 		if (memo.size() > 16384u) memo.clear();
-		auto& cached = memo[key];
-		cached.info                = r;
-		cached.info.export_mapping = target_format.export_mapping;
-		cached.last_image          = {};
+		auto& cached      = memo[key];
+		cached.info       = r;
+		cached.last_image = {};
 	}
-	r.export_mapping           = target_format.export_mapping;
-	auto& entry                = memo[m_color_target_memo->next[rt_slot]];
-	m_color_target_memo->next[rt_slot] =
-	    (m_color_target_memo->next[rt_slot] + 1u) % ColorTargetMemo::Ways;
-	std::memcpy(&entry.registers, &rt, sizeof(rt));
-	entry.slice_offset = render_target_slice_offset;
-	entry.info         = r;
-	entry.valid        = true;
-	r.image_id         = texture_cache.FindImage(r.desc, exact_format);
+	r.image_id = texture_cache.FindImage(r.desc, exact_format);
 	BindRenderTarget(r.image_id);
+	m_context.GetResolveCache().SetColor(rt_slot, rt, exact_format, r);
 }
 
 } // namespace Libs::Graphics
