@@ -11131,47 +11131,41 @@ void TestLogicalAlphaBlendExport() {
         "guest dual-source export was replaced by synthetic alpha");
 }
 
-void TestNewShaderRecompilerEarlyZDisabledWhenPixelKillEnabled() {
+void TestNewShaderRecompilerPixelDepthOrder() {
   constexpr uint32_t ExecutionModeEarlyFragmentTests = 9;
-
-  const uint32_t shader[] = {
-      EncodeExp0(0x00, 0xf, true, false, true),
-      EncodeExp1(0, 1, 2, 3),
-      0xbf810000u,
-  };
-
-  ShaderPixelInputInfo ps_info;
-  ps_info.ps_early_z = true;
-  ps_info.ps_pixel_kill_enable = true;
-
-  auto options = MakeCompileOptions(ShaderType::Pixel);
-  options.input_info.pixel = &ps_info;
-
-  auto result = RecompileForTest(shader, options);
-  Check(SpirvInstructionOpcodeCount(result.spirv, 252) != 0,
-        "pixel valid-mask export should still lower to OpKill");
-  Check(!SpirvContainsExecutionMode(result.spirv,
-                                    ExecutionModeEarlyFragmentTests),
-        "pixel shaders that may kill fragments must not request "
-        "EarlyFragmentTests");
-  CheckSpirvBinaryValidates(result.spirv);
-
-  const uint32_t ordinary_shader[] = {
-      EncodeExp0(0x00, 0xf),
-      EncodeExp1(0, 1, 2, 3),
-      0xbf810000u,
-  };
-  ps_info.ps_pixel_kill_enable = false;
-  auto ordinary_result = RecompileForTest(ordinary_shader, options);
-  const auto ordinary_source = DisassembleSpirvBinary(ordinary_result.spirv);
-  Check(SpirvInstructionOpcodeCount(ordinary_result.spirv, 252) == 0,
-        "ordinary pixel shader unexpectedly contains OpKill");
-  Check((ordinary_source.find("pixel_valid_mask_active") == std::string::npos),
-        "ordinary pixel shader allocated pixel-valid state");
-  Check(SpirvContainsExecutionMode(ordinary_result.spirv,
-                                   ExecutionModeEarlyFragmentTests),
-        "ordinary early-Z pixel shader lost EarlyFragmentTests");
-  CheckSpirvBinaryValidates(ordinary_result.spirv);
+  const std::array<Prospero::ColorComponentMapping, 8> mappings{};
+  const std::array cases{std::array{false, false, true},
+                         std::array{true, false, false},
+                         std::array{true, true, true}};
+  for (const auto &[kill, depth_before_shader, early_tests] : cases) {
+    const uint32_t shader[] = {EncodeExp0(0x00, 0xf, true, false, kill),
+                               EncodeExp1(0, 1, 2, 3), EncodeSopp(0x01)};
+    HW::PixelShaderInfo regs{};
+    regs.ps_regs.data_addr = reinterpret_cast<uint64_t>(shader);
+    ShaderMappedData mapped{};
+    mapped.code_size_bytes = sizeof(shader);
+    ShaderMapUserData(regs.ps_regs.data_addr, mapped);
+    HW::ShaderRegisters sh{};
+    sh.db_shader_control.shader_z_behavior = 1;
+    sh.db_shader_control.shader_kill_enable = kill;
+    sh.db_shader_control.depth_before_shader = depth_before_shader;
+    ShaderPixelInputInfo input{};
+    const auto params = PrepareProgram(regs, sh, mappings, input);
+    auto options = MakeCompileOptions(ShaderType::Pixel);
+    options.input_info.pixel = &input;
+    const auto result = RecompileForTest(params.code, options);
+    Check(SpirvContainsExecutionMode(result.spirv, ExecutionModeEarlyFragmentTests) ==
+              early_tests,
+          "pixel depth ordering did not match DB_SHADER_CONTROL");
+    Check((SpirvInstructionOpcodeCount(result.spirv, 252) != 0) == kill,
+          "pixel discard did not match the valid-mask export");
+    if (!kill) {
+      Check(DisassembleSpirvBinary(result.spirv).find("pixel_valid_mask_active") ==
+                std::string::npos,
+            "ordinary pixel shader allocated pixel-valid state");
+    }
+    CheckSpirvBinaryValidates(result.spirv);
+  }
 }
 
 void TestNewShaderRecompilerNativeBindingPlan() {
@@ -11776,6 +11770,71 @@ void TestUniformSelectedWritableDescriptor() {
               descriptor[2] == 14u && descriptor[3] == 0x16204u,
           "uniform writable descriptor lost its branch, carry, or post-merge stride");
   }
+}
+
+void TestGuardedScalarDescriptor() {
+  using namespace ShaderRecompiler::IR;
+  // The counter's optional base and its atomic are gated by two compares of the saved flag.
+  std::vector<uint32_t> shader{
+      EncodeSmem0(0, 10, 0), (125u << 25u) | 0x18u,
+      EncodeSop1(0x04, 4, 128),                // s_mov_b64 s[4:5], 0
+      EncodeSopc(0x07, 128, 10), EncodeSopp(0x04, 2),
+      EncodeSmem0(1, 4, 0), (125u << 25u) | 0x50u,
+      EncodeSop1(0x1d, 5, 146),                // s_bitset1_b32 s5, 18
+      EncodeSMovB32(6, 144), EncodeSMovB32(7, 255), 0x16204u,
+      EncodeSopc(0x07, 128, 10), EncodeSopp(0x04, 8),
+      EncodeVopc(0xc2, 128, 0),                // v_cmp_eq_u32 vcc, 0, v0
+      EncodeSop1(0x24, 12, 106),               // s_and_saveexec_b64 s[12:13], vcc
+      EncodeSopp(0x08, 2),                     // s_cbranch_execz restore
+      EncodeMubuf0(0x32), EncodeMubuf1(0, 1, 0),
+      EncodeSop1(0x04, 126, 12),               // s_mov_b64 exec, s[12:13]
+      EncodeMubuf0(0x32), EncodeMubuf1(0, 1, 0), EncodeSopp(0x01)};
+  std::array<uint32_t, 2> user_data{0x1000u, 0u};
+  auto options = MakeCompileOptions(ShaderType::Compute);
+  options.user_data = user_data;
+  auto translated = ShaderRecompiler::TranslateProgram(shader, options);
+  auto plan = ExtractResourcePlan(translated.program);
+  Check(plan.info.buffers.size() == 1u && plan.info.buffers[0].written,
+        "guarded atomic lost its direct buffer binding");
+  struct Memory { uint32_t enabled; uint32_t base_reads; } memory{};
+  FakeGuestMemory fake(+[](void *data, uint64_t address, std::span<uint32_t> words) {
+    auto &memory = *static_cast<Memory *>(data);
+    if (address == 0x1018u) {
+      words[0] = memory.enabled;
+      return true;
+    }
+    if (address != 0x1050u && address != 0x1054u) return false;
+    ++memory.base_reads;
+    words[0] = address == 0x1050u ? 0x5000u : 1u;
+    return memory.enabled != 0u;
+  }, &memory);
+  ResourceSnapshot snapshot;
+  ResourceSpecialization specialization;
+  for (const uint32_t enabled : {0u, 1u, 0u}) {
+    memory = {enabled, 0u};
+    Check(MaterializeResources(plan, {.user_data = user_data}, snapshot, specialization) &&
+              memory.base_reads == 2u * enabled,
+          "guarded atomic read an inactive base or lost its enabled address");
+    const auto &words = snapshot.buffers[0].dwords;
+    Check(enabled ? words[0] == 0x5000u && words[1] == 0x40001u &&
+                        words[2] == 16u && words[3] == 0x16204u
+                  : words[0] == 0u,
+          "guarded atomic used the wrong V# source");
+  }
+#if KYTY_PLATFORM != KYTY_PLATFORM_WINDOWS
+  auto unguarded = shader;
+  unguarded.insert(unguarded.end() - 1, {EncodeMubuf0(0x32), EncodeMubuf1(0, 1, 0)});
+  ExpectFatal([&] { ShaderRecompiler::TranslateProgram(unguarded, options); },
+              "unguarded use shared a conditional buffer binding");
+  auto address_write = shader;
+  address_write.insert(address_write.end() - 1,
+                       {EncodeFlat0(0x1c, 2, 0), EncodeFlat1(0, 0x7d, 3, 0)});
+  ExpectFatal([&] { ShaderRecompiler::TranslateProgram(address_write, options); },
+              "ungated address writes allowed host reads of an optional base");
+  shader.insert(shader.begin() + 11, {EncodeSmem0(0, 10, 0), (125u << 25u) | 0x18u});
+  ExpectFatal([&] { ShaderRecompiler::TranslateProgram(shader, options); },
+              "a second load from the flag address was mistaken for the original SSA value");
+#endif
 }
 
 void TestUniformSelectedDescriptorLoadAddress() {
@@ -14076,12 +14135,13 @@ int main(int argc, char **argv) {
   TestRenderTargetReverseExportMapping();
   TestBlendMappingClassification();
   TestLogicalAlphaBlendExport();
-  TestNewShaderRecompilerEarlyZDisabledWhenPixelKillEnabled();
+  TestNewShaderRecompilerPixelDepthOrder();
   TestTypedDescriptorRealWideMoveTranslation();
   TestComputeImageFill();
   TestPatternFill();
   TestGpuProducedWritableDescriptor();
   TestUniformSelectedWritableDescriptor();
+  TestGuardedScalarDescriptor();
   TestUniformSelectedDescriptorLoadAddress();
   TestBoundedScalarMaterialImageKeys();
   TestImmutableDescriptorPredicate();
