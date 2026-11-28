@@ -90,16 +90,20 @@ static void InterruptEventTriggerFunc(LibKernel::EventQueue::KernelEqueueEvent* 
                                       void*                                     trigger_data) {
 	EXIT_IF(event == nullptr);
 
-	auto triggered_event = event->event;
-	triggered_event.fflags++;
-	triggered_event.data = reinterpret_cast<intptr_t>(trigger_data);
+	auto triggered_event  = event->event;
+	triggered_event.fflags = 1;
+	triggered_event.data   = reinterpret_cast<intptr_t>(trigger_data);
 	if (event->triggered) {
-		// Repeats coalesce: a trigger with the newest undelivered data bumps its count, or a
-		// guest that waits less often than the GPU interrupts would queue without bound.
-		auto& newest = event->pending_events.empty() ? event->event : event->pending_events.back();
-		if (newest.data == triggered_event.data) {
-			newest.fflags++;
-			return;
+		// Only coalesce repeated interrupts once the pending queue already holds a deep backlog:
+		// coalescing at depth 1 drops back-to-back EOP wakeups with identical context IDs when
+		// direct EOP interrupts fire faster than the guest consumes sceKernelWaitEqueue.
+		constexpr size_t CoalescePendingLimit = 64;
+		if (event->pending_events.size() >= CoalescePendingLimit) {
+			auto& newest = event->pending_events.back();
+			if (newest.data == triggered_event.data) {
+				newest.fflags++;
+				return;
+			}
 		}
 		event->pending_events.push_back(triggered_event);
 	} else {

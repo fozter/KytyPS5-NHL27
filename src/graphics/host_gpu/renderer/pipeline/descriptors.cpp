@@ -1780,8 +1780,10 @@ void RenderExecutor::RebindBuffers(PreparedBindings& prepared) {
 		const auto shift = (index % 4u) * 8u;
 		prepared.shader_data[dword] |= offset << shift;
 		// Null bindings allow 0 bytes, not the shared null buffer's 16, so no store reaches it.
+		// Saturate at UINT32_MAX so GiB-sized pool descriptors with non-zero alignment offsets
+		// cannot wrap around 32 bits to a tiny byte limit.
 		prepared.shader_data[layout.MemorySizeDword() + index] =
-		    static_cast<uint32_t>(size + offset);
+		    static_cast<uint32_t>(std::min<uint64_t>(size + offset, UINT32_MAX));
 	};
 	FrameBreakdown::Timer lookup_timer(FrameBreakdown::g_counters.dp_rebind_lookup_ns);
 	FrameBreakdown::BufScope buf_scope(1);

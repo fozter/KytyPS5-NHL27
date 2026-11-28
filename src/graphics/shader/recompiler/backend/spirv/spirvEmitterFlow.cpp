@@ -130,6 +130,65 @@ uint32_t EmitSourceLaneActive(ValueEmitContext& ctx, uint32_t exec, uint32_t lan
 	                                                                        lane);
 }
 
+// Whether this DPP instruction should use fragment-quad broadcasts based on gl_FragCoord
+// rather than subgroup lane IDs (NVIDIA quad lanes need not align with SubgroupLocalInvocationId).
+bool UsePixelQuadDpp(const EmitterState& state, const IR::DppMoveFlags& flags) {
+	return state.program.stage == ShaderType::Pixel && state.lane_count == 1 &&
+	       state.input_info.pixel != nullptr && state.input_info.pixel->pixel_quad_correct &&
+	       !flags.dpp8 && flags.control <= 0xffu;
+}
+
+uint32_t EmitPixelQuadSourceLane(EmitterState& state, uint32_t control) {
+	state.builder.RequireCapability(spv::CapabilityGroupNonUniform);
+	state.builder.RequireCapability(spv::CapabilityGroupNonUniformQuad);
+	const auto frag = InputVariableForKind(state, IR::StageInputKind::FragCoord);
+	EXIT_IF(frag == 0);
+	const auto axis = [&](uint32_t component) {
+		const auto ptr     = state.builder.AllocateId();
+		const auto value   = state.builder.AllocateId();
+		const auto floored = state.builder.AllocateId();
+		const auto integer = state.builder.AllocateId();
+		state.builder.AddFunction(spv::OpAccessChain,
+		                          TypePointer(state, spv::StorageClassInput, TypeF32(state)), ptr,
+		                          frag, ConstantU32(state, component));
+		state.builder.AddFunction(spv::OpLoad, TypeF32(state), value, ptr);
+		state.builder.AddFunction(spv::OpExtInst, TypeF32(state), floored, GlslStd450(state),
+		                          GLSLstd450Floor, value);
+		state.builder.AddFunction(spv::OpConvertFToU, TypeU32(state), integer, floored);
+		return EmitBinaryU32(state, spv::OpBitwiseAnd, integer, ConstantU32(state, 1));
+	};
+	const auto x     = axis(0);
+	const auto y     = axis(1);
+	const auto own   = EmitBinaryU32(state, spv::OpBitwiseOr, x,
+	                                 EmitBinaryU32(state, spv::OpShiftLeftLogical, y,
+	                                               ConstantU32(state, 1)));
+	const auto shift = EmitBinaryU32(state, spv::OpShiftLeftLogical, own, ConstantU32(state, 1));
+	return EmitBinaryU32(
+	    state, spv::OpBitwiseAnd,
+	    EmitBinaryU32(state, spv::OpShiftRightLogical, ConstantU32(state, control), shift),
+	    ConstantU32(state, 3));
+}
+
+// Whether EXEC enables the fragment-quad source lane selected by a quad-permute DPP control.
+uint32_t EmitPixelQuadSourceActive(EmitterState& state, uint32_t exec, uint32_t control) {
+	const auto source   = EmitPixelQuadSourceLane(state, control);
+	uint32_t   selected = ConstantBool(state, false);
+	for (uint32_t lane = 0; lane < 4; ++lane) {
+		const auto active  = state.builder.AllocateId();
+		const auto matches = state.builder.AllocateId();
+		const auto result  = state.builder.AllocateId();
+		state.builder.AddFunction(spv::OpGroupNonUniformQuadBroadcast, TypeBool(state), active,
+		                          ConstantU32(state, spv::ScopeSubgroup), exec,
+		                          ConstantU32(state, lane));
+		state.builder.AddFunction(spv::OpIEqual, TypeBool(state), matches, source,
+		                          ConstantU32(state, lane));
+		state.builder.AddFunction(spv::OpSelect, TypeBool(state), result, matches, active,
+		                          selected);
+		selected = result;
+	}
+	return selected;
+}
+
 uint32_t EmitDppWriteCondition(ValueEmitContext& ctx, const IR::DppMoveFlags& flags,
                                IR::Value exec_value) {
 	auto&      state = ctx.state;
@@ -154,6 +213,13 @@ uint32_t EmitDppWriteCondition(ValueEmitContext& ctx, const IR::DppMoveFlags& fl
 	                       flags.control != 0x110u;
 	if (flags.bound_control || (flags.fetch_inactive && !row_shift)) {
 		return writable;
+	}
+	// Match EmitDppMoveU32's gl_FragCoord quad mapping when pixel_quad_correct is active;
+	// checking SubgroupLocalInvocationId would disable writes on live pixels whose subgroup
+	// neighbor is an inactive/helper lane instead of the true 2x2 pixel quad neighbor.
+	if (UsePixelQuadDpp(state, flags)) {
+		return Binary(state, spv::OpLogicalAnd, TypeBool(state), writable,
+		              EmitPixelQuadSourceActive(state, exec, flags.control));
 	}
 	// Without BOUND_CTRL, a vacated source or, without FI, an EXEC-disabled one disables the write.
 	const auto target = EmitDppTargetLane(state, flags);
@@ -824,38 +890,12 @@ uint32_t EmitUndefU1(EmitterState& state, const IR::Inst& inst) {
 uint32_t EmitDppMoveU32(ValueEmitContext& ctx, const IR::Inst& inst) {
 	auto&      state    = ctx.state;
 	const auto flags    = inst.Flags<IR::DppMoveFlags>();
-	if (state.program.stage == ShaderType::Pixel && state.lane_count == 1 &&
-	    state.input_info.pixel != nullptr && state.input_info.pixel->pixel_quad_correct &&
-	    flags.control <= 0xffu) {
+	if (UsePixelQuadDpp(state, flags)) {
 		// Fragment quad IDs describe actual pixel neighbours, unlike subgroup lane IDs.
 		// Broadcast all four constant IDs so the operand is uniform even when the DPP
 		// permutation chooses a different source for each pixel. Preserve U32 bits exactly.
-		state.builder.RequireCapability(spv::CapabilityGroupNonUniform);
-		state.builder.RequireCapability(spv::CapabilityGroupNonUniformQuad);
-		const auto frag = InputVariableForKind(state, IR::StageInputKind::FragCoord);
-		if (frag == 0) ctx.Fail(inst, "pixel quad move requires gl_FragCoord");
-		const auto axis = [&](uint32_t component) {
-			const auto ptr = state.builder.AllocateId();
-			const auto value = state.builder.AllocateId();
-			const auto floored = state.builder.AllocateId();
-			const auto integer = state.builder.AllocateId();
-			state.builder.AddFunction(spv::OpAccessChain,
-			    TypePointer(state, spv::StorageClassInput, TypeF32(state)), ptr, frag,
-			    ConstantU32(state, component));
-			state.builder.AddFunction(spv::OpLoad, TypeF32(state), value, ptr);
-			state.builder.AddFunction(spv::OpExtInst, TypeF32(state), floored,
-			    GlslStd450(state), GLSLstd450Floor, value);
-			state.builder.AddFunction(spv::OpConvertFToU, TypeU32(state), integer, floored);
-			return EmitBinaryU32(state, spv::OpBitwiseAnd, integer, ConstantU32(state, 1));
-		};
-		const auto x = axis(0), y = axis(1);
-		const auto own = EmitBinaryU32(state, spv::OpBitwiseOr, x,
-		    EmitBinaryU32(state, spv::OpShiftLeftLogical, y, ConstantU32(state, 1)));
-		const auto shift = EmitBinaryU32(state, spv::OpShiftLeftLogical, own, ConstantU32(state, 1));
-		const auto source = EmitBinaryU32(state, spv::OpBitwiseAnd,
-		    EmitBinaryU32(state, spv::OpShiftRightLogical, ConstantU32(state, flags.control), shift),
-		    ConstantU32(state, 3));
-		uint32_t selected = ConstantU32(state, 0);
+		const auto source   = EmitPixelQuadSourceLane(state, flags.control);
+		uint32_t   selected = ConstantU32(state, 0);
 		for (uint32_t lane = 0; lane < 4; ++lane) {
 			const auto fetched = state.builder.AllocateId();
 			const auto matches = state.builder.AllocateId();

@@ -1516,7 +1516,13 @@ void TextureCache::MaterializeColorClear(ImageId id, const ImageDesc& desc,
 	    MaterializeColorClearOnGpu(id, desc, viewed.address, slice_size, count, image_first)) {
 		return;
 	}
-	if (!shadowed && gpu_dirty) {
+	// Honor explicit KYTY_GPU_COLOR_CLEAR=0 for upstream's conditional-rendering CheckColorClear
+	// path as well (leaving it enabled by default when unset so upstream unit tests match).
+	static const bool allow_gpu_check_clear = [] {
+		const char* value = std::getenv("KYTY_GPU_COLOR_CLEAR");
+		return value == nullptr || value[0] != '0';
+	}();
+	if (!shadowed && gpu_dirty && allow_gpu_check_clear) {
 		std::array<vk::ClearAttachment, TileManager::ColorClearSlots> clears {};
 		uint32_t keys = 0;
 		for (uint32_t key = 0; key < clears.size(); key++) {

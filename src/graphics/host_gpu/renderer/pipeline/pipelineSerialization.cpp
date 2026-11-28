@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstdlib>
 #include <cstring>
 #include <fmt/format.h>
 #include <ranges>
@@ -44,6 +45,10 @@ struct Frame {
 // Changes with every build, so records never meet code that encodes them differently. Zero when
 // the executable cannot be found.
 uint64_t BuildStamp() {
+	if (const char* override_stamp = std::getenv("KYTY_SHADER_STORE_STAMP");
+	    override_stamp != nullptr && override_stamp[0] != '\0') {
+		return XXH3_64bits(override_stamp, std::strlen(override_stamp)) | 1ull;
+	}
 #if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
 	std::array<wchar_t, 32768> name {};
 	GetModuleFileNameW(nullptr, name.data(), static_cast<DWORD>(name.size()));
