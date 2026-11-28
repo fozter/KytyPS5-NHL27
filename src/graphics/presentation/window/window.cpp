@@ -537,6 +537,15 @@ void WindowContext::ProcessEvent(double time_s) {
 					}
 				}
 				return;
+			case SDLK_G:
+				if ((event->key.mod & SDL_KMOD_CTRL) != 0 &&
+				    (event->key.mod & SDL_KMOD_SHIFT) != 0) {
+					if (pressed) {
+						Libs::Graphics::FrameDump::Request();
+					}
+					return;
+				}
+				break;
 			default: break;
 		}
 	}
