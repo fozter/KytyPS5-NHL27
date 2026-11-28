@@ -53,6 +53,7 @@ struct Target {
 	uint32_t             seq = 0;
 	uint32_t             slices = 1; // >1: 3D volume, all z slices are read back
 	bool                 img3d = false; // 3D image bound to a KYTY_DBG_FRAME_DUMP_BUF_PS draw: raw .bin + IMG3D line
+	bool                 priority = false; // matches KYTY_DBG_FRAME_DUMP_PRIORITY_SHADERS
 };
 
 struct Pending {
@@ -71,9 +72,10 @@ std::unordered_map<uint64_t, Target>    g_targets;
 std::vector<Pending>                    g_pending;
 std::string                             g_log;
 std::string                             g_notes;
-uint32_t                                g_seq           = 0;
-uint32_t                                g_images        = 0;
-uint64_t                                g_pending_bytes = 0;
+uint32_t                                g_seq             = 0;
+uint32_t                                g_images          = 0;
+uint32_t                                g_priority_images = 0;
+uint64_t                                g_pending_bytes   = 0;
 std::string                             g_dir;
 uint32_t                                g_frame = 0;
 bool                                    g_capturing = false;
@@ -130,6 +132,32 @@ bool WantBuffers(uint64_t ps_hash) {
 	}();
 	for (const auto h : list) {
 		if (h == 0 || h == ps_hash) return true;
+	}
+	return false;
+}
+
+// KYTY_DBG_FRAME_DUMP_PRIORITY_SHADERS=<hex hash>[,...]: bypasses the regular kMaxImages cap
+// (up to 128 extra readbacks per frame) so late-frame passes like View 2, UI, and swapchain
+// composite are still dumped even when earlier views exhaust kMaxImages.
+bool IsPriorityShader(uint64_t hash) {
+	if (hash == 0) return false;
+	static const std::vector<uint64_t> list = [] {
+		std::vector<uint64_t> v;
+		const char*           e = std::getenv("KYTY_DBG_FRAME_DUMP_PRIORITY_SHADERS");
+		if (e == nullptr || *e == '\0') return v;
+		std::string s = e;
+		size_t      pos = 0;
+		while (pos < s.size()) {
+			size_t n = s.find(',', pos);
+			if (n == std::string::npos) n = s.size();
+			const auto h = std::strtoull(s.substr(pos, n - pos).c_str(), nullptr, 16);
+			if (h != 0) v.push_back(h);
+			pos = n + 1;
+		}
+		return v;
+	}();
+	for (const auto h : list) {
+		if (h == hash) return true;
 	}
 	return false;
 }
@@ -960,9 +988,17 @@ void RecordReadback(GraphicContext& gfx, const CommandRecorder& cmd, const Targe
 		g_log += line;
 		return;
 	}
-	if (g_images >= kMaxImages) {
-		if (g_images == kMaxImages) {
-			g_log += "IMG cap reached (400 images), further images skipped\n";
+	static const uint32_t max_images = [] {
+		const char*    v = std::getenv("KYTY_DBG_FRAME_DUMP_MAX_IMAGES");
+		const uint32_t n = v != nullptr ? static_cast<uint32_t>(std::strtoul(v, nullptr, 0)) : 0u;
+		return n != 0u ? std::min(n, 4096u) : kMaxImages;
+	}();
+	constexpr uint32_t kPriorityBudget = 128;
+	const bool         over_regular    = g_images >= max_images;
+	if (over_regular && (!t.priority || g_priority_images >= kPriorityBudget)) {
+		if (!t.priority && g_images == max_images) {
+			g_log += "IMG cap reached (" + std::to_string(max_images) +
+			         " images), further non-priority images skipped\n";
 			g_images++;
 		}
 		return;
@@ -995,7 +1031,11 @@ void RecordReadback(GraphicContext& gfx, const CommandRecorder& cmd, const Targe
 		g_log += "IMG buffer allocation failed\n";
 		return;
 	}
-	g_images++;
+	if (over_regular) {
+		g_priority_images++;
+	} else {
+		g_images++;
+	}
 	g_pending_bytes += size;
 
 	using S = vk::PipelineStageFlagBits2;
@@ -1086,6 +1126,7 @@ void BeginCapture(CommandBuffer& buffer) {
 	g_log.clear();
 	g_seq = 0;
 	g_images = 0;
+	g_priority_images = 0;
 	g_pending_bytes = 0;
 	g_bufreq.clear();
 	g_volreq.clear();
@@ -1216,6 +1257,13 @@ void OnDraw(RenderContext& context, const DrawLog& draw) {
 		    draw.indirect_args_size + sizeof(uint32_t) <= (4ull << 20) ? "queued" : "over_limit");
 		s += b;
 	}
+	const bool priority_draw = IsPriorityShader(draw.ps_hash);
+	const auto mark_target = [&](vk::ImageView view, Target& t) {
+		const auto key = reinterpret_cast<uint64_t>(static_cast<VkImageView>(view));
+		const auto it  = g_targets.find(key);
+		t.priority     = priority_draw || (it != g_targets.end() && it->second.dirty && it->second.priority);
+		g_targets[key] = t;
+	};
 	for (const auto& c : draw.colors) {
 		if (c.desc == nullptr) continue;
 		s += "    rt" + std::to_string(c.slot) + ": " + DescribeImage(*c.desc) + " target_mip=" +
@@ -1226,7 +1274,7 @@ void OnDraw(RenderContext& context, const DrawLog& draw) {
 			t.slot = c.slot;
 			t.seq  = seq;
 			t.dirty = true;
-			g_targets[reinterpret_cast<uint64_t>(static_cast<VkImageView>(c.view))] = t;
+			mark_target(c.view, t);
 		}
 	}
 	if (draw.depth != nullptr && draw.depth->desc != nullptr) {
@@ -1236,7 +1284,7 @@ void OnDraw(RenderContext& context, const DrawLog& draw) {
 		if (c.view && MakeTarget(context, c.image_id, c.desc->view_info, c.layout, c.desc->info.data.address, t)) {
 			t.seq   = seq;
 			t.dirty = true;
-			g_targets[reinterpret_cast<uint64_t>(static_cast<VkImageView>(c.view))] = t;
+			mark_target(c.view, t);
 		}
 	}
 	for (int i = 0; i < 3; i++) AppendImages(s, ("vs_img" + std::to_string(i)).c_str(), draw.vs_images[i]);
@@ -1297,15 +1345,24 @@ void OnEndRendering(const CommandBuffer& buffer, const RenderState& pass) {
 void CaptureIndirectArgs(const CommandBuffer& buffer, uint64_t cs_hash, uint64_t guest_addr,
                          vk::Buffer source, uint64_t source_offset, vk::Buffer effective,
                          uint64_t effective_offset) {
-	static const uint64_t selected_shader = []() -> uint64_t {
-		const char* value = std::getenv("KYTY_DBG_FRAME_DUMP_INDIRECT_CS");
-		if (value == nullptr) return 0;
-		char* end = nullptr;
-		errno = 0;
-		const auto hash = std::strtoull(value, &end, 16);
-		return end != value && *end == '\0' && errno != ERANGE ? hash : 0;
+	static const std::vector<uint64_t> selected_shaders = [] {
+		std::vector<uint64_t> v;
+		const char*           value = std::getenv("KYTY_DBG_FRAME_DUMP_INDIRECT_CS");
+		if (value == nullptr || *value == '\0') return v;
+		std::string s = value;
+		size_t      pos = 0;
+		while (pos < s.size()) {
+			size_t n = s.find(',', pos);
+			if (n == std::string::npos) n = s.size();
+			const auto hash = std::strtoull(s.substr(pos, n - pos).c_str(), nullptr, 16);
+			if (hash != 0) v.push_back(hash);
+			pos = n + 1;
+		}
+		return v;
 	}();
-	if (selected_shader == 0 || cs_hash != selected_shader) return;
+	if (std::find(selected_shaders.begin(), selected_shaders.end(), cs_hash) == selected_shaders.end()) {
+		return;
+	}
 	std::lock_guard lock(g_mutex);
 	if (!g_capturing || g_indirect_snapshots > kMaxIndirectSnapshots) return;
 	if (g_indirect_snapshots++ == kMaxIndirectSnapshots) {
@@ -1354,6 +1411,17 @@ void OnDispatch(RenderContext& context, CommandBuffer& buffer, uint64_t cs_hash,
 	}
 	FlushRequests(buffer.GetGraphics(), buffer.Handle());
 	std::string s = b;
+	if (images.empty() && bindings != nullptr) {
+		const size_t nbuf = std::min<size_t>(bindings->buffer_sources.size(), 4u);
+		for (size_t i = 0; i < nbuf; i++) {
+			const auto& src = bindings->buffer_sources[i];
+			if (src.address == 0 && src.size == 0) continue;
+			char bb[128];
+			std::snprintf(bb, sizeof(bb), "    buf[%zu]: addr=0x%" PRIx64 " size=0x%" PRIx64 "\n", i,
+			              src.address, src.size);
+			s += bb;
+		}
+	}
 	for (size_t i = 0; i < images.size(); i++) {
 		const auto& u = images[i];
 		if (u.binding == nullptr) continue;
@@ -1361,6 +1429,7 @@ void OnDispatch(RenderContext& context, CommandBuffer& buffer, uint64_t cs_hash,
 		     (u.storage ? " STORAGE" : " sampled") + (u.written ? " WRITTEN" : "") + "\n";
 	}
 	g_log += s;
+	const bool priority_cs = IsPriorityShader(cs_hash);
 	for (size_t i = 0; i < images.size(); i++) {
 		const auto& u = images[i];
 		if (u.binding == nullptr || !u.written || !u.storage) continue;
@@ -1370,6 +1439,7 @@ void OnDispatch(RenderContext& context, CommandBuffer& buffer, uint64_t cs_hash,
 			continue;
 		}
 		t.slot = static_cast<uint32_t>(i);
+		t.priority = priority_cs;
 		const std::string label = "st" + std::to_string(i);
 		RecordReadback(buffer.GetGraphics(), buffer.Handle(), t, label.c_str(), seq);
 	}

@@ -1528,76 +1528,80 @@ void TextureCache::MaterializeColorClear(ImageId id, const ImageDesc& desc,
 	}
 	// Honor explicit KYTY_GPU_COLOR_CLEAR=0 for upstream's conditional-rendering CheckColorClear
 	// path as well (leaving it enabled by default when unset so upstream unit tests match).
+	// When disabled, still run ReadMemory() below so GPU-written metadata bytes are downloaded
+	// before decoding the clear code on the CPU.
 	static const bool allow_gpu_check_clear = [] {
 		const char* value = std::getenv("KYTY_GPU_COLOR_CLEAR");
 		return value == nullptr || value[0] != '0';
 	}();
-	if (!shadowed && gpu_dirty && allow_gpu_check_clear) {
-		std::array<vk::ClearAttachment, TileManager::ColorClearSlots> clears {};
-		uint32_t keys = 0;
-		for (uint32_t key = 0; key < clears.size(); key++) {
-			clears[key].aspectMask = vk::ImageAspectFlagBits::eColor;
-			if (DecodeColorClear(desc, static_cast<uint8_t>(key << 5u),
-			                     clears[key].clearValue.color)) {
-				keys |= 1u << key;
-			}
-		}
-		// No selected key to clear, or none left since the last check.
-		bool checked = true;
-		for (uint32_t slice = 0; slice < count && checked; slice++) {
-			checked = m_buffer_cache.IsColorMetadataChecked(run(slice), mip.size, keys);
-		}
-		if (checked) {
-			return;
-		}
-		{
-			std::scoped_lock lock {m_lock};
-			auto&            image = m_slot_images[id];
-			if (image.IsMaybeCpuDirty()) {
-				image.ResolveMaybeCpuHash(image.HashGuestEdges());
-			}
-			// Compressed images cannot upload, so they must already hold native contents.
-			const bool native_current = (image.usage.render_target || image.IsGpuModified()) &&
-			                            !image.IsBufferModified() && !image.IsCpuDirty();
-			// 2D-array attachment views select 2D layers or, of a volume, depth slices.
-			if (m_graphics.conditional_rendering_enabled &&
-			    count <= m_graphics.GetPhysicalDeviceProperties().limits.maxFramebufferLayers &&
-			    (image.backing.usage & vk::ImageUsageFlagBits::eColorAttachment) &&
-			    (m_graphics.GetFormatProperties(view.format).optimalTilingFeatures &
-			     vk::FormatFeatureFlagBits::eColorAttachment) &&
-			    (desc.info.metadata.compression == VideoOutCompression::Uncompressed ||
-			     native_current)) {
-				// The GPU selects each slice's clear, so the CPU never waits for the metadata.
-				Common::DebugCounters::Add(Common::DebugCounters::Counter::ColorMetadataChecks);
-				RefreshImage(id);
-				const bool expand = desc.type != BindingType::VideoOut;
-				const auto [buffer, offset] =
-				    m_buffer_cache.ObtainBuffer(viewed.address, viewed.size, expand);
-				const auto predicates = m_tiler.CheckColorClear(
-				    {buffer->Handle(), offset, viewed.size}, slice_size, count, keys, expand);
-				for (uint32_t slice = 0; slice < count && expand; slice++) {
-					m_buffer_cache.MarkColorMetadataChecked(run(slice), mip.size, keys);
+	if (!shadowed && gpu_dirty) {
+		if (allow_gpu_check_clear) {
+			std::array<vk::ClearAttachment, TileManager::ColorClearSlots> clears {};
+			uint32_t keys = 0;
+			for (uint32_t key = 0; key < clears.size(); key++) {
+				clears[key].aspectMask = vk::ImageAspectFlagBits::eColor;
+				if (DecodeColorClear(desc, static_cast<uint8_t>(key << 5u),
+				                     clears[key].clearValue.color)) {
+					keys |= 1u << key;
 				}
-				const auto command = m_scheduler.Current().Handle();
-				const auto area    = BeginColorRendering(image, view.format, view.base_level,
-				                                         image_first, count, nullptr, command);
-				vk::ClearRect rect {.rect = area, .layerCount = 1};
-				for (uint32_t slice = 0; slice < count; slice++) {
-					rect.baseArrayLayer = slice;
-					for (uint32_t key = 0; key < clears.size(); key++) {
-						if ((keys & (1u << key)) != 0) {
-							const vk::ConditionalRenderingBeginInfoEXT predicate {
-							    .buffer = predicates,
-							    .offset = (slice * clears.size() + key) * sizeof(uint32_t)};
-							command.beginConditionalRenderingEXT(&predicate);
-							command.clearAttachments(1, &clears[key], 1, &rect);
-							command.endConditionalRenderingEXT();
+			}
+			// No selected key to clear, or none left since the last check.
+			bool checked = true;
+			for (uint32_t slice = 0; slice < count && checked; slice++) {
+				checked = m_buffer_cache.IsColorMetadataChecked(run(slice), mip.size, keys);
+			}
+			if (checked) {
+				return;
+			}
+			{
+				std::scoped_lock lock {m_lock};
+				auto&            image = m_slot_images[id];
+				if (image.IsMaybeCpuDirty()) {
+					image.ResolveMaybeCpuHash(image.HashGuestEdges());
+				}
+				// Compressed images cannot upload, so they must already hold native contents.
+				const bool native_current = (image.usage.render_target || image.IsGpuModified()) &&
+				                            !image.IsBufferModified() && !image.IsCpuDirty();
+				// 2D-array attachment views select 2D layers or, of a volume, depth slices.
+				if (m_graphics.conditional_rendering_enabled &&
+				    count <= m_graphics.GetPhysicalDeviceProperties().limits.maxFramebufferLayers &&
+				    (image.backing.usage & vk::ImageUsageFlagBits::eColorAttachment) &&
+				    (m_graphics.GetFormatProperties(view.format).optimalTilingFeatures &
+				     vk::FormatFeatureFlagBits::eColorAttachment) &&
+				    (desc.info.metadata.compression == VideoOutCompression::Uncompressed ||
+				     native_current)) {
+					// The GPU selects each slice's clear, so the CPU never waits for the metadata.
+					Common::DebugCounters::Add(Common::DebugCounters::Counter::ColorMetadataChecks);
+					RefreshImage(id);
+					const bool expand = desc.type != BindingType::VideoOut;
+					const auto [buffer, offset] =
+					    m_buffer_cache.ObtainBuffer(viewed.address, viewed.size, expand);
+					const auto predicates = m_tiler.CheckColorClear(
+					    {buffer->Handle(), offset, viewed.size}, slice_size, count, keys, expand);
+					for (uint32_t slice = 0; slice < count && expand; slice++) {
+						m_buffer_cache.MarkColorMetadataChecked(run(slice), mip.size, keys);
+					}
+					const auto command = m_scheduler.Current().Handle();
+					const auto area    = BeginColorRendering(image, view.format, view.base_level,
+					                                         image_first, count, nullptr, command);
+					vk::ClearRect rect {.rect = area, .layerCount = 1};
+					for (uint32_t slice = 0; slice < count; slice++) {
+						rect.baseArrayLayer = slice;
+						for (uint32_t key = 0; key < clears.size(); key++) {
+							if ((keys & (1u << key)) != 0) {
+								const vk::ConditionalRenderingBeginInfoEXT predicate {
+								    .buffer = predicates,
+								    .offset = (slice * clears.size() + key) * sizeof(uint32_t)};
+								command.beginConditionalRenderingEXT(&predicate);
+								command.clearAttachments(1, &clears[key], 1, &rect);
+								command.endConditionalRenderingEXT();
+							}
 						}
 					}
+					command.endRendering();
+					CommitGpuWrite(image);
+					return;
 				}
-				command.endRendering();
-				CommitGpuWrite(image);
-				return;
 			}
 		}
 		// Finish native metadata writes before reading backing bytes. This can submit the
