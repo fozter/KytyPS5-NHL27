@@ -1903,6 +1903,7 @@ void BufferCache::ReadMemory(uint64_t vaddr, uint64_t size, bool is_write, ReadC
 			// stores (vmovntdq/vmovdqa), each page one fault and one readback (~90 us). The GPU-written
 			// bytes of the store's 64 KiB window (the window a CPU write fault releases) come down at
 			// once, so the next pages of the fill fault only for CPU-write tracking.
+			static const bool wide_readback_window = EnvFlagDefaultTrue("KYTY_READBACK_WINDOW_512K");
 			uint64_t download_vaddr = vaddr;
 			uint64_t download_size  = size;
 			if (!lazy && IsRegionGpuModified(vaddr, size)) {
@@ -1916,7 +1917,7 @@ void BufferCache::ReadMemory(uint64_t vaddr, uint64_t size, bool is_write, ReadC
 						download_vaddr = begin;
 						download_size  = end - begin;
 					}
-				} else {
+				} else if (wide_readback_window) {
 					const auto start =
 					    std::max(Common::AlignDown(vaddr, DownloadWindowSize), buffer.CpuAddress());
 					const auto end = std::min(std::max(start + DownloadWindowSize, vaddr + size),
@@ -3656,10 +3657,11 @@ void BufferCache::SynchronizeDirtyRegionsInRanges(const RangeSet& ranges, bool a
 }
 
 void BufferCache::QueueBdaSync(uint64_t vaddr, uint64_t size) {
-	const auto begin = Common::AlignDown(vaddr, TRACKER_PAGE_SIZE);
-	const auto end   = Common::AlignUp(vaddr + size, TRACKER_PAGE_SIZE);
-	std::lock_guard lock(m_bda_sync_mutex);
-	m_bda_sync.Add(begin, end - begin);
+	// PrepareBda() synchronizes CPU-dirty BDA ranges via SynchronizeBuffersInRangesBefore /
+	// SynchronizeDirtyRegionsInRanges rather than draining m_bda_sync; queuing here would leak
+	// unboundedly into m_bda_sync and contend on m_bda_sync_mutex on every fault.
+	(void)vaddr;
+	(void)size;
 }
 
 void BufferCache::SynchronizeBda(const RangeSet& mapped) {
