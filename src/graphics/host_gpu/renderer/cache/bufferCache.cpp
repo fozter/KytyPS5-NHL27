@@ -540,12 +540,22 @@ void BufferCache::ForgetGpuWrite(uint64_t vaddr, uint64_t size) {
 		PublishGpuRangesVersion();
 		ForgetColorMetadataChecks(vaddr, size);
 	}
-	const auto first = vaddr & ~(TRACKER_PAGE_SIZE - 1);
-	const auto last  = (vaddr + size + TRACKER_PAGE_SIZE - 1) & ~(TRACKER_PAGE_SIZE - 1);
-	for (auto page = first; page < last; page += TRACKER_PAGE_SIZE) {
-		if (!m_gpu_modified_ranges.Intersects(page, TRACKER_PAGE_SIZE)) {
-			m_memory_tracker.UnmarkRegionAsGpuModified(page, TRACKER_PAGE_SIZE);
-		}
+	// Subtract removed [vaddr, vaddr + size), so every interior full page is guaranteed clear
+	// of GPU-modified bytes; only unaligned head/tail boundary pages can still intersect.
+	const auto first        = vaddr & ~(TRACKER_PAGE_SIZE - 1);
+	const auto last         = (vaddr + size + TRACKER_PAGE_SIZE - 1) & ~(TRACKER_PAGE_SIZE - 1);
+	uint64_t   unmark_begin = first;
+	uint64_t   unmark_end   = last;
+	if (vaddr != first && m_gpu_modified_ranges.Intersects(first, TRACKER_PAGE_SIZE)) {
+		unmark_begin += TRACKER_PAGE_SIZE;
+	}
+	if (unmark_begin < unmark_end && vaddr + size != last &&
+	    (vaddr == first || last - TRACKER_PAGE_SIZE != first) &&
+	    m_gpu_modified_ranges.Intersects(last - TRACKER_PAGE_SIZE, TRACKER_PAGE_SIZE)) {
+		unmark_end -= TRACKER_PAGE_SIZE;
+	}
+	if (unmark_begin < unmark_end) {
+		m_memory_tracker.UnmarkRegionAsGpuModified(unmark_begin, unmark_end - unmark_begin);
 	}
 }
 
@@ -1593,13 +1603,25 @@ void BufferCache::FinishPendingGuestReads(uint64_t vaddr, uint64_t size) {
 		m_pending_guest_read_count.fetch_sub(1, std::memory_order_release);
 		rebuild.finished = true;
 		if (!read.is_lazy) {
-			const auto first = read.vaddr & ~(TRACKER_PAGE_SIZE - 1);
-			const auto last  = (read.vaddr + read.size + TRACKER_PAGE_SIZE - 1) & ~(TRACKER_PAGE_SIZE - 1);
+			const auto first     = read.vaddr & ~(TRACKER_PAGE_SIZE - 1);
+			const auto last      = (read.vaddr + read.size + TRACKER_PAGE_SIZE - 1) & ~(TRACKER_PAGE_SIZE - 1);
+			bool       in_run    = false;
+			uint64_t   run_begin = 0;
 			for (auto page = first; page < last; page += TRACKER_PAGE_SIZE) {
-				if (!m_gpu_modified_ranges.Intersects(page, TRACKER_PAGE_SIZE) &&
-				    !OverlapsPendingGuestRead(page, TRACKER_PAGE_SIZE)) {
-					m_memory_tracker.UnmarkRegionAsGpuModified(page, TRACKER_PAGE_SIZE);
+				const bool clear = !m_gpu_modified_ranges.Intersects(page, TRACKER_PAGE_SIZE) &&
+				                   !OverlapsPendingGuestRead(page, TRACKER_PAGE_SIZE);
+				if (clear) {
+					if (!in_run) {
+						run_begin = page;
+						in_run    = true;
+					}
+				} else if (in_run) {
+					m_memory_tracker.UnmarkRegionAsGpuModified(run_begin, page - run_begin);
+					in_run = false;
 				}
+			}
+			if (in_run) {
+				m_memory_tracker.UnmarkRegionAsGpuModified(run_begin, last - run_begin);
 			}
 		}
 	}
@@ -3409,13 +3431,25 @@ void BufferCache::RunGarbageCollector() {
 				m_pending_guest_read_count.fetch_sub(1, std::memory_order_release);
 				retired = true;
 				if (!done.is_lazy) {
-					const auto first = done.vaddr & ~(TRACKER_PAGE_SIZE - 1);
-					const auto last  = (done.vaddr + done.size + TRACKER_PAGE_SIZE - 1) & ~(TRACKER_PAGE_SIZE - 1);
+					const auto first     = done.vaddr & ~(TRACKER_PAGE_SIZE - 1);
+					const auto last      = (done.vaddr + done.size + TRACKER_PAGE_SIZE - 1) & ~(TRACKER_PAGE_SIZE - 1);
+					bool       in_run    = false;
+					uint64_t   run_begin = 0;
 					for (auto page = first; page < last; page += TRACKER_PAGE_SIZE) {
-						if (!m_gpu_modified_ranges.Intersects(page, TRACKER_PAGE_SIZE) &&
-						    !OverlapsPendingGuestRead(page, TRACKER_PAGE_SIZE)) {
-							m_memory_tracker.UnmarkRegionAsGpuModified(page, TRACKER_PAGE_SIZE);
+						const bool clear = !m_gpu_modified_ranges.Intersects(page, TRACKER_PAGE_SIZE) &&
+						                   !OverlapsPendingGuestRead(page, TRACKER_PAGE_SIZE);
+						if (clear) {
+							if (!in_run) {
+								run_begin = page;
+								in_run    = true;
+							}
+						} else if (in_run) {
+							m_memory_tracker.UnmarkRegionAsGpuModified(run_begin, page - run_begin);
+							in_run = false;
 						}
+					}
+					if (in_run) {
+						m_memory_tracker.UnmarkRegionAsGpuModified(run_begin, last - run_begin);
 					}
 				}
 			} else {
