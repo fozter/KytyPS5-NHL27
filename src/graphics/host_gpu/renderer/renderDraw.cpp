@@ -2350,9 +2350,12 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
 		const auto& regs = buffer.GetRegisters();
 		const auto& dc   = regs.GetDepthControl();
 		log.state_text   = fmt::format(
-            "    guest_state: rt_mask=0x{:08x} shader_mask=0x{:08x} stencil={} front_func={} back_func={}\n",
+            "    guest_state: rt_mask=0x{:08x} shader_mask=0x{:08x} stencil={} front_func={} back_func={} depth_clear={} stencil_clear={} stencil_compressed={}\n",
             regs.GetRenderTargetMask(), regs.GetShaderRegisters().m_cbShaderMask, dc.stencil_enable,
-            dc.stencilfunc, dc.stencilfunc_bf);
+            dc.stencilfunc, dc.stencilfunc_bf,
+            rendering.depth_stencil_attachment.depth_clear ? 1 : 0,
+            rendering.depth_stencil_attachment.stencil_clear ? 1 : 0,
+            m_targets.depth.desc.info.metadata.stencil_compressed ? 1 : 0);
 		for (uint32_t i = 0; i < m_targets.color_count; ++i) {
 			const auto  slot  = m_targets.colors[i].target_slot;
 			const auto& blend = regs.GetBlendControl(slot);

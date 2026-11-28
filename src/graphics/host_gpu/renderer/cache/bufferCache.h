@@ -239,6 +239,7 @@ public:
 	                                                                   uint64_t tick);
 	void                                       CompletePendingImageDownload(uint64_t seq, uint64_t vaddr,
 	                                                                        uint64_t size);
+	void                                       WaitPendingImageDownloads(uint64_t vaddr, uint64_t size);
 	void                                       DrainCompletedImageDownloads();
 	[[nodiscard]] std::pair<Buffer*, uint64_t> ObtainBufferForImage(uint64_t vaddr, uint64_t size);
 	// A plain read ObtainBufferCached served from `buffer` when the registration generation was

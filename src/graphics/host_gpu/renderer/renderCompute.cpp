@@ -1767,6 +1767,31 @@ void RenderExecutor::DispatchIndirect(uint64_t submit_id, CommandBuffer& buffer,
 		ShaderAccessBarrier(vk_buffer, vk::PipelineStageFlagBits::eComputeShader);
 		BufferCache::PerfCount(BufferCache::PerfEvent::AutoDispatchBarrier);
 	}
+	if (FrameDump::TraceEnabled()) {
+		for (size_t i = 0; i < bindings.images.size() && i < program.info.images.size(); i++) {
+			if (!program.info.images[i].written) continue;
+			const auto& d = bindings.images[i].desc.info.data;
+			FrameDump::TraceWrite("cs-image", d.address, d.address + d.size, "dispatch-indirect",
+			                      program.shader_hash);
+		}
+	}
+	if (FrameDump::TraceCsEnabled(program.shader_hash)) {
+		std::vector<uint8_t> written(bindings.images.size(), 0);
+		for (size_t i = 0; i < written.size() && i < program.info.images.size(); i++) {
+			written[i] = program.info.images[i].written ? 1 : 0;
+		}
+		FrameDump::TraceDispatch(program.shader_hash, 0, 0, 0, bindings, written);
+	}
+	if (FrameDump::Active()) {
+		std::vector<FrameDump::StorageUse> uses(bindings.images.size());
+		for (size_t i = 0; i < uses.size() && i < program.info.images.size(); i++) {
+			uses[i].binding = &bindings.images[i];
+			uses[i].written = program.info.images[i].written;
+			uses[i].storage = program.info.images[i].resource_class ==
+			                  ShaderRecompiler::IR::ImageResourceClass::Storage;
+		}
+		FrameDump::OnDispatch(m_context, buffer, program.shader_hash, 0, 0, 0, true, uses, &bindings);
+	}
 	Common::DebugCounters::Add(Common::DebugCounters::Counter::Dispatches);
 
 	ResetBindings();

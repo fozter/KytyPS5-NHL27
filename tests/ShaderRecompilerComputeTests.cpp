@@ -12575,6 +12575,113 @@ public:
       gc_depth.view_info.usage = vk::ImageUsageFlagBits::eDepthStencilAttachment;
       (void)RunPressureReadback(gc_depth, std::bit_cast<uint32_t>(0.75f));
 
+      // A stale transient GPU image whose interior bytes were later written as a
+      // GPU buffer must be discarded by GC without wiping the newer buffer's GPU
+      // ownership or overwriting guest backing memory with stale image pixels.
+      if (BufferCache::FixImageGcRaceEnabled()) {
+        constexpr uint64_t superseded_offset = 0x2f60000;
+        constexpr uint64_t superseded_size = 0x10000;
+        constexpr uint64_t inner_buffer_offset = superseded_offset + 0x400;
+        constexpr uint32_t stale_image_word = 0x3f800000u;
+        constexpr uint32_t live_buffer_word = 0x11223344u;
+        std::memset(memory + superseded_offset, 0, superseded_size);
+        auto superseded_desc = MakeLinearDesc(
+            base + superseded_offset, superseded_size,
+            vk::Format::eR8G8B8A8Unorm, Prospero::BufferFormat::k8_8_8_8UNorm,
+            Prospero::ImageType::kColor2D, {128, 128, 1}, 1, 4, 1);
+        superseded_desc.type = BindingType::Storage;
+        superseded_desc.info.tile_mode = Prospero::TileMode::kRenderTarget;
+        superseded_desc.info.UpdateSize();
+        superseded_desc.view_info.usage = vk::ImageUsageFlagBits::eStorage;
+        const auto superseded_image = texture_cache.FindImage(superseded_desc);
+        Require(name, "superseded image clear",
+                texture_cache.ClearImageFromBuffer(
+                    command, superseded_desc.info.data.address,
+                    superseded_desc.info.data.size, stale_image_word),
+                "failed to populate the transient GPU image");
+        auto inner_buf = resources.GetBufferCache().ObtainBuffer(
+            base + inner_buffer_offset, sizeof(uint32_t), true);
+        Require(name, "interior GPU buffer allocation",
+                inner_buf.first != nullptr,
+                "failed to allocate interior GPU buffer");
+        inner_buf.first->Fill(inner_buf.second, sizeof(uint32_t),
+                              live_buffer_word);
+        TextureCacheTestAccess::ConfigureGarbageCollection(
+            texture_cache, std::array{superseded_image}, 81, 0);
+        texture_cache.RunGarbageCollector();
+        scheduler.Finish();
+        scheduler.DrainPriorityOperations();
+        const bool still_gpu_dirty =
+            resources.GetBufferCache().HasGpuDirtyBytes(
+                base + inner_buffer_offset, sizeof(uint32_t));
+        resources.GetBufferCache().ReadMemory(base + inner_buffer_offset,
+                                              sizeof(uint32_t));
+        uint32_t readback_inner = 0;
+        Libs::LibKernel::Memory::TryReadBacking(base + inner_buffer_offset,
+                                                &readback_inner,
+                                                sizeof(readback_inner));
+        Require(name, "superseded image GC preserves interior GPU buffer",
+                !TextureCacheTestAccess::Contains(texture_cache,
+                                                  superseded_image) &&
+                    still_gpu_dirty && readback_inner == live_buffer_word,
+                "GC download of a stale image wiped or overwrote a newer "
+                "interior GPU buffer");
+
+        // Binding a depth/stencil target while stencil_compressed is true must
+        // commit GPU ownership on the stencil association so a later bind with
+        // stencil_compressed=false does not upload stale guest stencil bytes.
+        constexpr uint64_t comp_depth_offset = 0x2f80000;
+        constexpr uint64_t comp_stencil_offset = 0x2f90000;
+        std::memset(memory + comp_depth_offset, 0, 16);
+        std::memset(memory + comp_stencil_offset, 0xee, 16);
+        auto comp_depth = MakeLinearDesc(
+            base + comp_depth_offset, 16, vk::Format::eD32SfloatS8Uint,
+            Prospero::BufferFormat::k32Float, Prospero::ImageType::kColor2D,
+            {4, 1, 1}, 1, 4, 1);
+        comp_depth.type = BindingType::DepthTarget;
+        comp_depth.info.stencil = {base + comp_stencil_offset, 4};
+        comp_depth.info.metadata.kind = ImageMetadataKind::Htile;
+        comp_depth.info.metadata.range = {base + 0x2fa0000, 0x1000};
+        comp_depth.info.metadata.stencil_compressed = true;
+        comp_depth.view_info.aspect =
+            vk::ImageAspectFlagBits::eDepth | vk::ImageAspectFlagBits::eStencil;
+        comp_depth.view_info.usage =
+            vk::ImageUsageFlagBits::eDepthStencilAttachment;
+        const auto comp_depth_id = texture_cache.FindImage(comp_depth);
+        ImageId comp_stencil_id{};
+        (void)texture_cache.FindDepthTarget(comp_depth_id, comp_depth,
+                                            &comp_stencil_id);
+        Require(name, "FindDepthTarget commits compressed stencil ownership",
+                comp_stencil_id &&
+                    !texture_cache.GetImage(comp_stencil_id).IsCpuDirty() &&
+                    texture_cache.GetImage(comp_stencil_id).IsGpuModified(),
+                "FindDepthTarget left compressed stencil CPU-dirty");
+        vk::ClearValue comp_clear{};
+        comp_clear.depthStencil.depth = 0.5f;
+        comp_clear.depthStencil.stencil = 0x05u;
+        TextureCacheTestAccess::ClearImage(
+            texture_cache, scheduler.Current(), comp_depth_id,
+            {vk::ImageAspectFlagBits::eDepth | vk::ImageAspectFlagBits::eStencil,
+             0, 1, 0, 1},
+            comp_clear);
+        auto uncomp_depth = comp_depth;
+        uncomp_depth.info.metadata.stencil_compressed = false;
+        (void)texture_cache.FindDepthTarget(comp_depth_id, uncomp_depth);
+        const auto comp_stencil_words =
+            read_texels(comp_depth_id, vk::ImageAspectFlagBits::eStencil);
+        const auto *comp_stencil_bytes =
+            reinterpret_cast<const uint8_t *>(comp_stencil_words.data());
+        bool stencil_preserved = comp_stencil_id &&
+                                 !texture_cache.GetImage(comp_stencil_id).IsCpuDirty();
+        for (uint32_t i = 0; i < 4; ++i) {
+          stencil_preserved &= comp_stencil_bytes[i] == 0x05u;
+        }
+        Require(name, "stencil compressed-to-uncompressed coherency",
+                stencil_preserved,
+                "transitioning stencil_compressed from true to false uploaded "
+                "stale guest stencil bytes over live GPU stencil");
+      }
+
       constexpr uint64_t tile_alias_offset = 0x2000000;
       constexpr uint64_t tile_alias_size = 0x400000;
       constexpr uint32_t tile_alias_extent = 1024;

@@ -885,6 +885,11 @@ void TextureCache::CopyImage(ImageId destination_id, ImageId source_id) {
 	}
 	if (source.IsGpuModified()) {
 		destination.MarkGpuModified();
+		if (!destination.info.data.Empty() && BufferCache::FixImageGcRaceEnabled() &&
+		    m_buffer_cache.HasGpuDirtyBytes(destination.info.data.address,
+		                                    destination.info.data.size)) {
+			m_buffer_cache.ForgetGpuWrite(destination.info.data.address, destination.info.data.size);
+		}
 	}
 	destination.ClearBufferModified();
 }
@@ -904,6 +909,11 @@ void TextureCache::CopyImageMip(ImageId destination_id, ImageId source_id, uint3
 	destination.CopyMip(source, mip, layer);
 	if (source.IsGpuModified()) {
 		destination.MarkGpuModified();
+		if (!destination.info.data.Empty() && BufferCache::FixImageGcRaceEnabled() &&
+		    m_buffer_cache.HasGpuDirtyBytes(destination.info.data.address,
+		                                    destination.info.data.size)) {
+			m_buffer_cache.ForgetGpuWrite(destination.info.data.address, destination.info.data.size);
+		}
 	}
 }
 
@@ -1852,6 +1862,9 @@ ImageId TextureCache::AssociateStencil(ImageId depth_id, GuestRange stencil) {
 		info.data   = stencil;
 		info.extent = depth.info.extent;
 		association = InsertImage(info);
+		if (m_buffer_cache.HasGpuDirtyBytes(stencil.address, stencil.size)) {
+			m_slot_images[association].MarkBufferModified();
+		}
 	}
 	auto& record = m_slot_images[association];
 	TouchImage(record);
@@ -2383,6 +2396,8 @@ vk::ImageView TextureCache::FindDepthTarget(ImageId id, const ImageDesc& desc, I
 		}
 		if (plane) {
 			RefreshImage(plane);
+			TrackImage(plane);
+			CommitGpuWrite(m_slot_images[plane]);
 			if (stencil != nullptr) {
 				*stencil = plane;
 			}
@@ -2417,7 +2432,7 @@ void TextureCache::CommitGpuWrite(Image& image) {
 	// writes were uploaded in RefreshImage/InitializeImage). Drop stale BufferCache GPU ownership
 	// on the image bytes so BufferCache GC cannot overwrite the image with pre-image buffer data
 	// and later image GC downloads can mark backing pages CPU-dirty.
-	if (!image.depth_id && !image.info.data.Empty() && BufferCache::FixImageGcRaceEnabled() &&
+	if (!image.info.data.Empty() && BufferCache::FixImageGcRaceEnabled() &&
 	    m_buffer_cache.HasGpuDirtyBytes(image.info.data.address, image.info.data.size)) {
 		m_buffer_cache.ForgetGpuWrite(image.info.data.address, image.info.data.size);
 	}
@@ -2522,10 +2537,9 @@ void TextureCache::ClearImage(CommandBuffer& command, ImageId id, vk::Format for
 		const auto stencil_id = AssociateStencil(id, image.info.stencil);
 		if (!full_subresources) {
 			RefreshImage(stencil_id);
-		} else {
-			TrackImage(stencil_id);
-			CommitGpuWrite(m_slot_images[stencil_id]);
 		}
+		TrackImage(stencil_id);
+		CommitGpuWrite(m_slot_images[stencil_id]);
 	}
 	command.EndRendering();
 	// Transfer clears use the backing format; aliased clears must encode through their view.
@@ -2731,7 +2745,16 @@ bool TextureCache::DownloadImageMemory(ImageId id, bool tolerant_write) {
 	if (!image.SafeToDownload() || !CanDownload(image)) {
 		return false;
 	}
-	const auto range    = image.info.data;
+	const auto range       = image.info.data;
+	const bool fix_gc_race = BufferCache::FixImageGcRaceEnabled();
+	// Every image GPU-write path already clears stale BufferCache GPU ownership at write time.
+	// If BufferCache now holds GPU-dirty bytes inside [range.address, range.End()), a newer GPU
+	// buffer write (e.g., transient pool reuse at an interior offset that InvalidateMemoryFromGPU
+	// did not invalidate) has superseded this image; never wipe that live buffer or overwrite guest
+	// backing memory with stale image pixels.
+	if (fix_gc_race && m_buffer_cache.HasGpuDirtyBytes(range.address, range.size)) {
+		return false;
+	}
 	auto       download = m_buffer_cache.GetUtilityBuffer(MemoryUsage::Download)
 	                    .MapDownload(range.size, std::max<uint64_t>(image.info.bytes_per_block, 4));
 	if (download.mapped == nullptr) {
@@ -2759,10 +2782,6 @@ bool TextureCache::DownloadImageMemory(ImageId id, bool tolerant_write) {
 	                                               vk::PipelineStageFlagBits::eHost, {}, 0, nullptr,
 	                                               1, &barrier, 0, nullptr);
 	// Only what is still mapped by then (unmaps no longer wait for the publish).
-	const bool fix_gc_race = BufferCache::FixImageGcRaceEnabled();
-	if (fix_gc_race && m_buffer_cache.HasGpuDirtyBytes(range.address, range.size)) {
-		m_buffer_cache.ForgetGpuWrite(range.address, range.size);
-	}
 	const auto     unmap_sequence = m_scheduler.Context().UnmapSequence();
 	const uint64_t download_seq =
 	    fix_gc_race ? m_buffer_cache.AddPendingImageDownload(range.address, range.size,
@@ -3023,6 +3042,8 @@ void TextureCache::RunGarbageCollector() {
 	if (m_total_used_memory < m_trigger_gc_memory) {
 		return;
 	}
+	constexpr size_t MaxTiledDownloadsPerTick = 2;
+	size_t           tiled_downloads          = 0;
 	const auto collect = [&](bool allow_aggressive) {
 		bool           pressured  = m_total_used_memory >= m_pressure_gc_memory;
 		bool           aggressive = allow_aggressive && m_total_used_memory >= m_critical_gc_memory;
@@ -3060,25 +3081,45 @@ void TextureCache::RunGarbageCollector() {
 				// Resolve false-share maybe-dirty state before deciding whether the image is safe
 				// to download; otherwise an unrelated CPU write on the same page causes GC to drop
 				// live GPU-modified image contents without downloading.
-				if (BufferCache::FixImageGcRaceEnabled() && owner->IsMaybeCpuDirty()) {
+				const bool fix_gc_race = BufferCache::FixImageGcRaceEnabled();
+				if (fix_gc_race && owner->IsMaybeCpuDirty()) {
 					(void)owner->ResolveMaybeCpuHash(owner->HashGuestEdges());
 				}
-				// Optional NHL 27 guard (KYTY_GC_KEEP_TILED=1): defer costly tiled GPU-modified
-				// image downloads until critical VRAM pressure (matching nhl27-p8), while keeping
-				// upstream's pressured tiled-GC behavior by default for unit tests.
-				static const bool keep_tiled_until_critical = [] {
-					const char* value = std::getenv("KYTY_GC_KEEP_TILED");
-					return value != nullptr && value[0] == '1';
-				}();
-				const bool defer_tiled =
-				    keep_tiled_until_critical && owner->info.IsTiled() && !aggressive;
-				if (owner->SafeToDownload() &&
-				    (!pressured || defer_tiled || owner->info.HasStencil() ||
-				     !DownloadImageMemory(id))) {
-					if (!defer_tiled || m_total_used_memory < m_critical_gc_memory) {
-						TouchImage(*owner);
+				// If a newer GPU buffer write overlaps this idle image's bytes, its transient
+				// guest memory has already been repurposed: discard the stale image without
+				// downloading or disturbing BufferCache GPU ownership.
+				const bool superseded_by_buffer =
+				    fix_gc_race && !owner->info.data.Empty() &&
+				    m_buffer_cache.HasGpuDirtyBytes(owner->info.data.address, owner->info.data.size);
+				if (!superseded_by_buffer && owner->SafeToDownload()) {
+					// Optional NHL 27 guard (KYTY_GC_KEEP_TILED=1): defer costly tiled GPU-modified
+					// image downloads until critical VRAM pressure (matching nhl27-p8), while
+					// keeping upstream's pressured tiled-GC behavior by default for unit tests.
+					static const bool keep_tiled_until_critical = [] {
+						const char* value = std::getenv("KYTY_GC_KEEP_TILED");
+						return value != nullptr && value[0] == '1';
+					}();
+					const bool defer_tiled =
+					    keep_tiled_until_critical && owner->info.IsTiled() && !aggressive;
+					if (!pressured || defer_tiled || owner->info.HasStencil()) {
+						if (!defer_tiled || m_total_used_memory < m_critical_gc_memory) {
+							TouchImage(*owner);
+						}
+						continue;
 					}
-					continue;
+					// Pace costly tiled readbacks per submission so critical VRAM pressure cannot
+					// trigger 40 tiled GPU downloads per submission, while still freeing clean and
+					// superseded images behind them in the same pass.
+					if (owner->info.IsTiled() && tiled_downloads >= MaxTiledDownloadsPerTick) {
+						continue;
+					}
+					if (!DownloadImageMemory(id)) {
+						TouchImage(*owner);
+						continue;
+					}
+					if (owner->info.IsTiled()) {
+						++tiled_downloads;
+					}
 				}
 			}
 			--deletions;

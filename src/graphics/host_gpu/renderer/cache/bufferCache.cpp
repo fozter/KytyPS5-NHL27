@@ -555,7 +555,26 @@ void BufferCache::ForgetGpuWrite(uint64_t vaddr, uint64_t size) {
 		unmark_end -= TRACKER_PAGE_SIZE;
 	}
 	if (unmark_begin < unmark_end) {
-		m_memory_tracker.UnmarkRegionAsGpuModified(unmark_begin, unmark_end - unmark_begin);
+		if (m_pending_guest_reads.empty()) {
+			m_memory_tracker.UnmarkRegionAsGpuModified(unmark_begin, unmark_end - unmark_begin);
+		} else {
+			bool     in_run    = false;
+			uint64_t run_begin = 0;
+			for (auto page = unmark_begin; page < unmark_end; page += TRACKER_PAGE_SIZE) {
+				if (!OverlapsPendingGuestRead(page, TRACKER_PAGE_SIZE)) {
+					if (!in_run) {
+						run_begin = page;
+						in_run    = true;
+					}
+				} else if (in_run) {
+					m_memory_tracker.UnmarkRegionAsGpuModified(run_begin, page - run_begin);
+					in_run = false;
+				}
+			}
+			if (in_run) {
+				m_memory_tracker.UnmarkRegionAsGpuModified(run_begin, unmark_end - run_begin);
+			}
+		}
 	}
 }
 
@@ -2590,6 +2609,15 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainBuffer(uint64_t vaddr, uint64_t 
                                                        BufferId id) {
 	EXIT_IF(!(GuestRange {vaddr, size}.Valid()));
 
+	if (g_fix_image_gc_race) {
+		if (m_pending_image_download_count.load(std::memory_order_acquire) != 0) {
+			WaitPendingImageDownloads(vaddr, size);
+		}
+		if (m_completed_image_download_count.load(std::memory_order_acquire) != 0) {
+			DrainCompletedImageDownloads();
+		}
+	}
+
 	FrameBreakdown::BdaBatchNoteUsed(vaddr, size);
 	// NHL27BUFFERS2: counted only inside the RebindBuffers lookup scope.
 	const bool bon = FrameBreakdown::BufOn() && FrameBreakdown::g_buf_scope == 1;
@@ -2750,7 +2778,10 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainBuffer(uint64_t vaddr, uint64_t 
 std::pair<Buffer*, uint64_t> BufferCache::ObtainBufferCached(uint64_t vaddr, uint64_t size,
                                                              bool is_written, bool is_texel_buffer,
                                                              BufferId id) {
-	if (is_written || is_texel_buffer || !Common::RuntimeFlags::Current().buffer_fast) {
+	if (is_written || is_texel_buffer || !Common::RuntimeFlags::Current().buffer_fast ||
+	    (g_fix_image_gc_race &&
+	     (m_pending_image_download_count.load(std::memory_order_acquire) != 0 ||
+	      m_completed_image_download_count.load(std::memory_order_acquire) != 0))) {
 		return ObtainBuffer(vaddr, size, is_written, is_texel_buffer, id);
 	}
 	// The slot comes from the high bits of the product: its low bits only depend on the low bits of
@@ -2801,7 +2832,10 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainBufferCached(uint64_t vaddr, uin
 
 bool BufferCache::PlainReadHolds(Buffer& buffer, uint64_t vaddr, uint64_t size, uint64_t& cpu_generation,
                                  uint64_t registration, uint64_t& touched) {
-	if (&buffer == &m_stream_buffer || registration != m_registration_generation) {
+	if (&buffer == &m_stream_buffer || registration != m_registration_generation ||
+	    (g_fix_image_gc_race &&
+	     (m_pending_image_download_count.load(std::memory_order_acquire) != 0 ||
+	      m_completed_image_download_count.load(std::memory_order_acquire) != 0))) {
 		return false;
 	}
 	const auto cpu = m_memory_tracker.CpuModificationGeneration();
@@ -2920,6 +2954,30 @@ void BufferCache::DrainCompletedImageDownloads() {
 	}
 }
 
+void BufferCache::WaitPendingImageDownloads(uint64_t vaddr, uint64_t size) {
+	if (m_pending_image_download_count.load(std::memory_order_acquire) == 0) {
+		return;
+	}
+	bool     has_pending_dl = false;
+	uint64_t pending_tick   = 0;
+	{
+		std::lock_guard lock(m_image_downloads_mutex);
+		const uint64_t  end = vaddr + size;
+		for (const auto& entry : m_pending_image_downloads) {
+			if (entry.address < end && vaddr < entry.address + entry.size) {
+				has_pending_dl = true;
+				pending_tick   = std::max(pending_tick, entry.tick);
+			}
+		}
+	}
+	if (has_pending_dl) {
+		if (pending_tick == m_scheduler.CurrentTick()) {
+			m_scheduler.Wait(pending_tick);
+		}
+		m_scheduler.WaitPriorityOperations(pending_tick);
+	}
+}
+
 std::pair<Buffer*, uint64_t> BufferCache::ObtainBufferForImage(uint64_t vaddr, uint64_t size) {
 	if (!GuestRange {vaddr, size}.Valid()) {
 		EXIT("BufferCache: invalid image source\n");
@@ -2927,26 +2985,7 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainBufferForImage(uint64_t vaddr, u
 	if (g_fix_image_gc_race) {
 		// Ensure any in-flight TextureCache::DownloadImageMemory writing back to this range
 		// finishes publishing to guest backing memory before re-uploading.
-		if (m_pending_image_download_count.load(std::memory_order_acquire) != 0) {
-			bool     has_pending_dl = false;
-			uint64_t pending_tick   = 0;
-			{
-				std::lock_guard lock(m_image_downloads_mutex);
-				const uint64_t  end = vaddr + size;
-				for (const auto& entry : m_pending_image_downloads) {
-					if (entry.address < end && vaddr < entry.address + entry.size) {
-						has_pending_dl = true;
-						pending_tick   = std::max(pending_tick, entry.tick);
-					}
-				}
-			}
-			if (has_pending_dl) {
-				if (pending_tick == m_scheduler.CurrentTick()) {
-					m_scheduler.Wait(pending_tick);
-				}
-				m_scheduler.WaitPriorityOperations(pending_tick);
-			}
-		}
+		WaitPendingImageDownloads(vaddr, size);
 		// Mark completed image download ranges CPU-dirty so cached GPU buffers covering those
 		// pages synchronize the downloaded image bytes instead of returning stale buffer contents.
 		DrainCompletedImageDownloads();
