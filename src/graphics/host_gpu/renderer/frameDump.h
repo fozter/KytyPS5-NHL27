@@ -95,6 +95,12 @@ struct StorageUse {
 	bool                  storage = false;
 };
 
+// KYTY_DBG_FRAME_DUMP_INDIRECT_CS=<hex hash> selects a compute shader whose GPU group counts
+// are copied before dispatch. The frame includes both the raw and effective counts.
+void CaptureIndirectArgs(const CommandBuffer& buffer, uint64_t cs_hash, uint64_t guest_addr,
+                         vk::Buffer source, uint64_t source_offset, vk::Buffer effective,
+                         uint64_t effective_offset);
+
 // Called after a dispatch was recorded; logs it and reads back the storage images it wrote.
 void OnDispatch(RenderContext& context, CommandBuffer& buffer, uint64_t cs_hash, uint32_t gx,
                 uint32_t gy, uint32_t gz, bool indirect, std::span<const StorageUse> images,

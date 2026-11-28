@@ -1862,14 +1862,17 @@ ImageId TextureCache::AssociateStencil(ImageId depth_id, GuestRange stencil) {
 		info.data   = stencil;
 		info.extent = depth.info.extent;
 		association = InsertImage(info);
-		if (m_buffer_cache.HasGpuDirtyBytes(stencil.address, stencil.size)) {
-			m_slot_images[association].MarkBufferModified();
-		}
 	}
 	auto& record = m_slot_images[association];
+	// Always check GPU-dirty buffer writes overlapping the stencil range (not only on creation),
+	// so compute/DMA writes starting at an earlier address still invalidate a reused stencil record.
+	if (m_buffer_cache.HasGpuDirtyBytes(stencil.address, stencil.size)) {
+		record.MarkBufferModified();
+	}
 	TouchImage(record);
 	if (record.depth_id != depth_id || record.stencil_subresources != depth.stencil_subresources) {
 		m_resolve_cache.Invalidate();
+		bool copied_to_depth = false;
 		// A standalone stencil target can become the stencil plane of this combined target.
 		// Preserve its last GPU writes before the record begins referring to its new owner.
 		if (!record.depth_id && record.backing.format == vk::Format::eS8Uint &&
@@ -1883,6 +1886,48 @@ ImageId TextureCache::AssociateStencil(ImageId depth_id, GuestRange stencil) {
 				copy.imageSubresource.baseArrayLayer += depth.stencil_subresources.base_layer;
 			}
 			depth.Upload(copies, linear.buffer, linear.offset, linear.size);
+			copied_to_depth = true;
+		} else if (record.depth_id && record.depth_id != depth_id && record.IsGpuModified() &&
+		           !record.IsBufferModified() && !record.IsCpuDirty()) {
+			// Reparenting a GPU-modified stencil plane onto a different depth image: preserve its
+			// stencil contents on the new depth image instead of leaving it uninitialized.
+			if (auto* old_depth = m_slot_images.try_get(record.depth_id);
+			    old_depth != nullptr && old_depth->backing.image != nullptr &&
+			    depth.backing.image != nullptr && old_depth->backing.samples == 1 &&
+			    depth.backing.samples == 1 &&
+			    old_depth->backing.format == depth.backing.format &&
+			    old_depth->info.extent == depth.info.extent &&
+			    record.stencil_subresources.level_count == depth.stencil_subresources.level_count &&
+			    record.stencil_subresources.layer_count == depth.stencil_subresources.layer_count) {
+				auto& command = m_scheduler.Current();
+				command.EndRendering();
+				const auto native = command.Handle();
+				old_depth->Transit(vk::ImageLayout::eTransferSrcOptimal,
+				                   vk::AccessFlagBits2::eTransferRead,
+				                   record.stencil_subresources, native);
+				depth.Transit(vk::ImageLayout::eTransferDstOptimal,
+				              vk::AccessFlagBits2::eTransferWrite,
+				              depth.stencil_subresources, native);
+				vk::ImageCopy region {};
+				region.srcSubresource = {vk::ImageAspectFlagBits::eStencil,
+				                         record.stencil_subresources.base_level,
+				                         record.stencil_subresources.base_layer,
+				                         record.stencil_subresources.layer_count};
+				region.dstSubresource = {vk::ImageAspectFlagBits::eStencil,
+				                         depth.stencil_subresources.base_level,
+				                         depth.stencil_subresources.base_layer,
+				                         depth.stencil_subresources.layer_count};
+				region.extent         = depth.info.extent;
+				native.copyImage(old_depth->backing.image, vk::ImageLayout::eTransferSrcOptimal,
+				                 depth.backing.image, vk::ImageLayout::eTransferDstOptimal, 1,
+				                 &region);
+				copied_to_depth = true;
+			}
+		}
+		if (!copied_to_depth && depth.backing.samples == 1 && !record.IsCpuDirty()) {
+			// Reattaching a clean or non-S8 record to a new depth target must reload stencil bytes
+			// rather than exposing the new Vulkan image's uninitialized stencil aspect.
+			record.MarkBufferModified();
 		}
 		ImageInfo plane {};
 		plane.data         = stencil;

@@ -91,21 +91,25 @@ static bool PrepareIndirectWriteTargets(RenderContext& context, const PreparedBi
 	return prepared;
 }
 
-bool RenderExecutor::TryConsumeComputeMetaClear(const ShaderComputeInputInfo& input,
-                                                const CommandBuffer&          buffer) {
+void RenderExecutor::UpdateComputeMetaClears(const ShaderComputeInputInfo& input,
+                                             const CommandBuffer&          buffer) {
 	const auto& program   = input.stage.module->info;
 	const auto& resources = *input.stage.resources;
 	if (resources.buffers.size() != program.info.buffers.size()) {
 		EXIT("compute runtime buffer count does not match shader metadata\n");
 	}
+	// A compute shader that accesses images (e.g. a tile material classifier writing to a reused
+	// transient buffer) is not an HTile metadata clear.
+	if (!program.info.images.empty()) {
+		return;
+	}
 	auto& cache = buffer.GetContext().GetTextureCache();
 	for (uint32_t i = 0; i < program.info.buffers.size(); i++) {
 		const auto& resource   = program.info.buffers[i];
 		const auto  descriptor = DecodeNativeDescriptor<ShaderBufferResource>(resources.buffers[i]);
-		// A metadata resource that is also read is not proven to be a full overwrite. Execute it
-		// conservatively instead of replacing the dispatch with a coarse full-surface clear.
+		// A metadata resource that is also read is not proven to be a full overwrite.
 		if ((!resource.written || resource.read) && cache.IsMeta(descriptor.Base48())) {
-			return false;
+			return;
 		}
 	}
 
@@ -115,13 +119,10 @@ bool RenderExecutor::TryConsumeComputeMetaClear(const ShaderComputeInputInfo& in
 			if (resource.written) {
 				const auto descriptor =
 				    DecodeNativeDescriptor<ShaderBufferResource>(resources.buffers[i]);
-				if (cache.ClearMeta(descriptor.Base48())) {
-					return true;
-				}
+				(void)cache.ClearMeta(descriptor.Base48());
 			}
 		}
 	}
-	return false;
 }
 
 // Experiment FillPatterns: a proven fill (resources.uniform_pattern) whose element words differ.
@@ -1142,12 +1143,15 @@ void RenderExecutor::DispatchDirect(uint64_t submit_id, CommandBuffer& buffer,
 		}
 		FillDiag(input_info, "direct", thread_group_x, thread_group_y, thread_group_z, mode, why);
 	}
-	if (resources.specialization_reads.empty() &&
-	    (TryConsumeComputeMetaClear(input_info, buffer) ||
-	     TryConsumeComputeFill(input_info, buffer, thread_group_x, thread_group_y,
-	                           thread_group_z, mode))) {
-		ResetBindings();
-		return;
+	if (resources.specialization_reads.empty()) {
+		// Cached metadata addresses can be reused in transient pools as ordinary buffers or
+		// stencil planes; update logical HTile clear state without suppressing guest writes.
+		UpdateComputeMetaClears(input_info, buffer);
+		if (TryConsumeComputeFill(input_info, buffer, thread_group_x, thread_group_y,
+		                          thread_group_z, mode)) {
+			ResetBindings();
+			return;
+		}
 	}
 	// KYTY_PERF_NO_SYNC_READBACK: a proven uniform dword fill that still executes (e.g. a DCC or
 	// CMASK clear) is remembered so color-clear decoding need not read the metadata back.
@@ -1759,6 +1763,10 @@ void RenderExecutor::DispatchIndirect(uint64_t submit_id, CommandBuffer& buffer,
 	FrameBreakdown::Add(FrameBreakdown::g_counters.dc_handled);
 	BreadcrumbCaptureArgs(vk_buffer, crumb, args_buffer->Handle(), args_offset,
 	                      sizeof(vk::DispatchIndirectCommand));
+	if (FrameDump::Active()) {
+		FrameDump::CaptureIndirectArgs(buffer, program.shader_hash, args_addr, args_buffer->Handle(),
+		                               args_offset, indirect_buffer, indirect_offset);
+	}
 	vk_buffer.dispatchIndirect(indirect_buffer, indirect_offset);
 	BreadcrumbEnd(m_context.GetGraphics(), vk_buffer, crumb);
 	m_context.GetTextureCache().FlushStorageShadows();

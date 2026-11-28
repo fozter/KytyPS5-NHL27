@@ -1008,11 +1008,107 @@ void EmitDispatcherInstruction(ValueEmitContext& ctx, const DispatcherFunctionSt
 	}
 }
 
+enum class SingleWaveLdsPhase : uint8_t { None, Read, Write, Atomic };
+
+bool NeedsSingleWaveLdsSync(const EmitterState& state) {
+	if (!state.program.info.uses_lds || state.program.info.function_lds ||
+	    state.lds_storage_class == spv::StorageClassFunction) {
+		return false;
+	}
+	const auto* workgroup = ShaderWorkgroupInput(state.program.stage, state.input_info);
+	if (workgroup == nullptr) {
+		return false;
+	}
+	const uint64_t lx = workgroup->threads_num[0] != 0u
+	                        ? workgroup->threads_num[0]
+	                        : (state.program.info.compute_derivatives ? 2u : 1u);
+	const uint64_t ly = workgroup->threads_num[1] != 0u
+	                        ? workgroup->threads_num[1]
+	                        : (state.program.info.compute_derivatives ? 2u : 1u);
+	const uint64_t lz = workgroup->threads_num[2] != 0u ? workgroup->threads_num[2] : 1u;
+	const uint64_t guest_threads = lx * ly * lz;
+	return guest_threads > 1u && guest_threads <= state.program.wave_size;
+}
+
+SingleWaveLdsPhase ClassifySingleWaveLdsOp(const ValueEmitContext& ctx, const IR::Inst& inst) {
+	using Op = IR::ValueOpcode;
+	switch (inst.GetOpcode()) {
+		case Op::LoadSharedU8:
+		case Op::LoadSharedU16:
+		case Op::LoadSharedU32:
+		case Op::LoadSharedU32x2:
+		case Op::LoadSharedU32x3:
+		case Op::LoadSharedU32x4:
+			return ctx.Memory(inst).kind == IR::ResourceKind::Lds ? SingleWaveLdsPhase::Read
+			                                                      : SingleWaveLdsPhase::None;
+		case Op::WriteSharedU8:
+		case Op::WriteSharedU16:
+		case Op::WriteSharedU32:
+		case Op::WriteSharedU32x2:
+		case Op::WriteSharedU32x3:
+		case Op::WriteSharedU32x4:
+			return ctx.Memory(inst).kind == IR::ResourceKind::Lds ? SingleWaveLdsPhase::Write
+			                                                      : SingleWaveLdsPhase::None;
+		case Op::SharedAtomicFMin32:
+		case Op::SharedAtomicFMax32:
+		case Op::SharedAtomicSwap32:
+		case Op::SharedAtomicIAdd32:
+		case Op::SharedAtomicIAdd64:
+		case Op::SharedAtomicISub32:
+		case Op::SharedAtomicInc32:
+		case Op::SharedAtomicDec32:
+		case Op::SharedAtomicSMin32:
+		case Op::SharedAtomicUMin32:
+		case Op::SharedAtomicSMax32:
+		case Op::SharedAtomicUMax32:
+		case Op::SharedAtomicUMax64:
+		case Op::SharedAtomicCmpSwap32:
+		case Op::SharedAtomicCmpSwap64:
+		case Op::SharedAtomicAnd32:
+		case Op::SharedAtomicOr32:
+		case Op::SharedAtomicOr64:
+		case Op::SharedAtomicXor32:
+		case Op::SharedAtomicMaskedOr32:
+		case Op::DataAppend:
+		case Op::DataConsume:
+			return ctx.Memory(inst).kind == IR::ResourceKind::Lds ? SingleWaveLdsPhase::Atomic
+			                                                      : SingleWaveLdsPhase::None;
+		case Op::LoadAddressU8:
+		case Op::LoadAddressU16:
+		case Op::LoadAddressU32:
+			return ctx.Memory(inst).kind == IR::ResourceKind::FlatLocal ? SingleWaveLdsPhase::Read
+			                                                            : SingleWaveLdsPhase::None;
+		case Op::StoreAddressU8:
+		case Op::StoreAddressU16:
+		case Op::StoreAddressU32:
+			return ctx.Memory(inst).kind == IR::ResourceKind::FlatLocal ? SingleWaveLdsPhase::Write
+			                                                            : SingleWaveLdsPhase::None;
+		default: return SingleWaveLdsPhase::None;
+	}
+}
+
+void EmitSingleWaveLdsBarrier(EmitterState& state) {
+	// Single-wave RDNA2 workgroups rely on lockstep wave execution and legally omit S_BARRIER
+	// around cross-lane LDS producer-consumer accesses. On Independent Thread Scheduling GPUs
+	// (e.g. NVIDIA warp=32), diverged per-lane stores/atomics can otherwise race ahead of reads.
+	// Emitted at workgroup-uniform guest-instruction boundaries outside per-lane EXEC guards.
+	const auto memory = state.lds_storage_class == spv::StorageClassStorageBuffer
+	                        ? spv::MemorySemanticsUniformMemoryMask
+	                        : spv::MemorySemanticsWorkgroupMemoryMask;
+	state.builder.AddFunction(
+	    spv::OpControlBarrier, ConstantU32(state, spv::ScopeWorkgroup),
+	    ConstantU32(state, spv::ScopeWorkgroup),
+	    ConstantU32(state, spv::MemorySemanticsAcquireReleaseMask | memory));
+}
+
 template <typename EmitInstruction>
 void EmitBlock(ValueEmitContext& ctx, const IR::Block* block, EmitInstruction&& emit_instruction) {
 	ctx.state.current_block = block;
 	EmitLabel(ctx.state, block->Definition());
-	bool emitted_non_phi = false;
+	const bool         single_wave_lds_sync = NeedsSingleWaveLdsSync(ctx.state);
+	SingleWaveLdsPhase lds_phase            = SingleWaveLdsPhase::None;
+	IR::Value          last_write_exec;
+	bool               emitted_non_phi      = false;
 	for (const auto& inst: *block) {
 		if (inst.GetOpcode() == IR::ValueOpcode::Phi) {
 			if (emitted_non_phi) {
@@ -1020,6 +1116,39 @@ void EmitBlock(ValueEmitContext& ctx, const IR::Block* block, EmitInstruction&& 
 			}
 		} else {
 			emitted_non_phi = true;
+		}
+		if (single_wave_lds_sync) {
+			if (inst.GetOpcode() == IR::ValueOpcode::Barrier) {
+				lds_phase       = SingleWaveLdsPhase::None;
+				last_write_exec = {};
+			} else {
+				const auto access = ClassifySingleWaveLdsOp(ctx, inst);
+				if (access == SingleWaveLdsPhase::Read) {
+					if (lds_phase == SingleWaveLdsPhase::Write ||
+					    lds_phase == SingleWaveLdsPhase::Atomic) {
+						EmitSingleWaveLdsBarrier(ctx.state);
+					}
+					lds_phase       = SingleWaveLdsPhase::Read;
+					last_write_exec = {};
+				} else if (access == SingleWaveLdsPhase::Write) {
+					const auto exec =
+					    inst.NumArgs() > 0 ? inst.Arg(inst.NumArgs() - 1).Resolve() : IR::Value {};
+					if (lds_phase == SingleWaveLdsPhase::Read ||
+					    lds_phase == SingleWaveLdsPhase::Atomic ||
+					    (lds_phase == SingleWaveLdsPhase::Write && last_write_exec != exec)) {
+						EmitSingleWaveLdsBarrier(ctx.state);
+					}
+					lds_phase       = SingleWaveLdsPhase::Write;
+					last_write_exec = exec;
+				} else if (access == SingleWaveLdsPhase::Atomic) {
+					if (lds_phase == SingleWaveLdsPhase::Read ||
+					    lds_phase == SingleWaveLdsPhase::Write) {
+						EmitSingleWaveLdsBarrier(ctx.state);
+					}
+					lds_phase       = SingleWaveLdsPhase::Atomic;
+					last_write_exec = {};
+				}
+			}
 		}
 		for (uint32_t half = 0; half < ctx.state.lane_count; half++) {
 			auto& lane          = half == 0 ? ctx : *ctx.other_half;
@@ -1032,6 +1161,13 @@ void EmitBlock(ValueEmitContext& ctx, const IR::Block* block, EmitInstruction&& 
 			}
 		}
 		ctx.state.lane_half = 0;
+	}
+	const bool block_returns =
+	    block->terminator.kind == CFG::TerminatorKind::Return ||
+	    (block->terminator.kind == CFG::TerminatorKind::Branch &&
+	     block->terminator.true_block == nullptr);
+	if (single_wave_lds_sync && lds_phase != SingleWaveLdsPhase::None && !block_returns) {
+		EmitSingleWaveLdsBarrier(ctx.state);
 	}
 }
 
@@ -1403,8 +1539,9 @@ void EmitStructuredFunction(ValueEmitContext& ctx) {
 	// wave64 emulation (each instruction is emitted per half); in continue targets only with
 	// ExecBranchContinue (the selection constructs then lie inside the continue construct, which
 	// the back-edge block, the last of them, still post-dominates).
-	const bool exec_branches = ShaderExecBranches() && ctx.state.lane_count == 1;
-	const bool in_continue   = ShaderExecBranchContinue();
+	const bool single_wave_lds_sync = NeedsSingleWaveLdsSync(ctx.state);
+	const bool exec_branches        = ShaderExecBranches() && ctx.state.lane_count == 1 && !single_wave_lds_sync;
+	const bool in_continue          = ShaderExecBranchContinue();
 	std::unordered_set<const IR::Block*> loop_blocks;
 	if (exec_branches) {
 		for (const auto* block: program.blocks) {
@@ -1428,7 +1565,7 @@ void EmitStructuredFunction(ValueEmitContext& ctx) {
 	// Experiment LaneSkips (KYTY_DBG_LANE_SKIPS=1: per shader the selections on a ballot, those
 	// branching per lane, their repaired merge values and why the others do not, NHL27LANESKIP; =2
 	// also each one kept on its ballot, NHL27LANESKIPNO).
-	if (ShaderLaneSkips() && ctx.state.lane_count == 1) {
+	if (ShaderLaneSkips() && ctx.state.lane_count == 1 && !single_wave_lds_sync) {
 		static const char* lane_skip_env   = std::getenv("KYTY_DBG_LANE_SKIPS");
 		static const bool  lane_skip_debug = lane_skip_env != nullptr;
 		static const bool  lane_skip_each  = lane_skip_env != nullptr && lane_skip_env[0] == '2';

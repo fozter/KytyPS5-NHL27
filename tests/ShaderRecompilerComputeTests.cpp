@@ -635,10 +635,10 @@ struct RenderExecutorTestAccess {
     return executor.TryConsumeComputeFill(input, command, x, y, z, mode);
   }
 
-  static bool TryConsumeComputeMetaClear(RenderExecutor &executor,
-                                         const ShaderComputeInputInfo &input,
-                                         const CommandBuffer &buffer) {
-    return executor.TryConsumeComputeMetaClear(input, buffer);
+  static void UpdateComputeMetaClears(RenderExecutor &executor,
+                                      const ShaderComputeInputInfo &input,
+                                      const CommandBuffer &buffer) {
+    executor.UpdateComputeMetaClears(input, buffer);
   }
 
   static TextureBinding
@@ -7682,19 +7682,39 @@ public:
 
   void CheckComputeMetaClearClassification() {
     constexpr const char *name = "ComputeMetaClearClassification";
+    constexpr uintptr_t base = 0x0000000204200000ull;
+    constexpr uint64_t allocation_size = 0x10000;
     constexpr uint64_t read_only_meta = 0x0000000204201f00ull;
     constexpr uint64_t read_write_meta = 0x0000000204202000ull;
+    constexpr uint64_t image_access_meta = 0x0000000204202080ull;
     constexpr uint64_t write_only_meta = 0x0000000204202100ull;
     EnsureRuntimeContext();
+    int64_t direct_offset = -1;
+    Require(name, "scratch allocation",
+            Libs::LibKernel::Memory::KernelAllocateDirectMemory(
+                0, Libs::LibKernel::Memory::KernelGetDirectMemorySize(),
+                allocation_size, allocation_size, 0, &direct_offset) == 0,
+            "metadata scratch allocation failed");
+    void *mapped = reinterpret_cast<void *>(base);
+    Require(name, "scratch mapping",
+            Libs::LibKernel::Memory::KernelMapDirectMemory(
+                &mapped, allocation_size, 0x3, 0x10, direct_offset,
+                allocation_size) == 0 && mapped == reinterpret_cast<void *>(base),
+            "metadata scratch mapping failed");
+    std::memset(mapped, 0xa5, allocation_size);
     RenderContext context(m_runtime_context);
+    context.InitializeGpu(nullptr);
+    LibKernel::Memory::InstallGpuResources(&context);
     auto &scheduler = context.GetCommandScheduler();
     HW::Context registers{};
     HW::UserConfig user_config{};
     HW::Shader shaders{};
     scheduler.Begin(registers, user_config, shaders);
+    context.MapMemory(base, allocation_size);
     auto &texture_cache = context.GetTextureCache();
     TextureCacheTestAccess::RegisterHtileMeta(texture_cache, read_only_meta);
     TextureCacheTestAccess::RegisterHtileMeta(texture_cache, read_write_meta);
+    TextureCacheTestAccess::RegisterHtileMeta(texture_cache, image_access_meta);
     TextureCacheTestAccess::RegisterHtileMeta(texture_cache, write_only_meta);
 
     // An empty dispatch must not inspect even an unreadable shader address.
@@ -7710,9 +7730,11 @@ public:
     Require(name, "HTile fixture",
             texture_cache.IsMeta(read_only_meta) &&
                 texture_cache.IsMeta(read_write_meta) &&
+                texture_cache.IsMeta(image_access_meta) &&
                 texture_cache.IsMeta(write_only_meta) &&
                 !texture_cache.IsMetaCleared(read_only_meta, 0) &&
                 !texture_cache.IsMetaCleared(read_write_meta, 0) &&
+                !texture_cache.IsMetaCleared(image_access_meta, 0) &&
                 !texture_cache.IsMetaCleared(write_only_meta, 0),
             "test HTile entries were not registered in their initial state");
 
@@ -7751,12 +7773,10 @@ public:
     const auto read_only_input =
         MakeInput(read_only_meta, true, false, read_only_program,
                   read_only_snapshot);
-    const bool read_only_consumed =
-        RenderExecutorTestAccess::TryConsumeComputeMetaClear(
-            executor, read_only_input, command);
-    Require(name, "read-only dispatch preserved",
-            !read_only_consumed &&
-                !texture_cache.IsMetaCleared(read_only_meta, 0),
+    RenderExecutorTestAccess::UpdateComputeMetaClears(
+        executor, read_only_input, command);
+    Require(name, "read-only metadata preserved",
+            !texture_cache.IsMetaCleared(read_only_meta, 0),
             "a metadata read-only dispatch changed logical clear state");
 
     ShaderModule read_write_program;
@@ -7764,28 +7784,82 @@ public:
     const auto read_write_input =
         MakeInput(read_write_meta, true, true, read_write_program,
                   read_write_snapshot);
-    const bool read_write_consumed =
-        RenderExecutorTestAccess::TryConsumeComputeMetaClear(
-            executor, read_write_input, command);
-    Require(name, "read/write dispatch preserved",
-            !read_write_consumed &&
-                !texture_cache.IsMetaCleared(read_write_meta, 0),
-            "a metadata read/modify/write dispatch was replaced by a clear");
+    RenderExecutorTestAccess::UpdateComputeMetaClears(
+        executor, read_write_input, command);
+    Require(name, "read/write metadata preserved",
+            !texture_cache.IsMetaCleared(read_write_meta, 0),
+            "a metadata read/modify/write dispatch changed logical clear state");
+
+    // A compute shader that reads an image (e.g. subtile material classifier) is not an HTile clear.
+    ShaderModule image_access_program;
+    ShaderRecompiler::IR::ResourceSnapshot image_access_snapshot;
+    const auto image_access_input =
+        MakeInput(image_access_meta, false, true, image_access_program,
+                  image_access_snapshot);
+    image_access_program.info.info.images.emplace_back();
+    RenderExecutorTestAccess::UpdateComputeMetaClears(
+        executor, image_access_input, command);
+    Require(name, "image-accessing dispatch ignored",
+            !texture_cache.IsMetaCleared(image_access_meta, 0),
+            "an image-accessing compute shader armed an HTile clear");
 
     ShaderModule write_only_program;
     ShaderRecompiler::IR::ResourceSnapshot write_only_snapshot;
     const auto write_only_input =
         MakeInput(write_only_meta, false, true, write_only_program,
                   write_only_snapshot);
-    const bool write_only_consumed =
-        RenderExecutorTestAccess::TryConsumeComputeMetaClear(
-            executor, write_only_input, command);
-    Require(name, "write-only fill consumed",
-            write_only_consumed &&
-                texture_cache.IsMetaCleared(write_only_meta, 0),
-            "a metadata write-only fill was not consumed as a clear");
-    scheduler.Finish();
-    std::printf("[host]    %-32s ok\n", name);
+    RenderExecutorTestAccess::UpdateComputeMetaClears(
+        executor, write_only_input, command);
+    Require(name, "write-only metadata clear state",
+            texture_cache.IsMetaCleared(write_only_meta, 0),
+            "a metadata write-only dispatch did not update logical clear state");
+
+    context.GetGpu().SendCommandSync([&] {
+      // Scratch reuse retains an old HTile registration, but both native stores
+      // still have to execute without clearing the unwritten adjacent words.
+      TextureCacheTestAccess::RegisterHtileMeta(texture_cache, write_only_meta);
+      std::vector<u32> code;
+      AppendVMovU32(&code, 1, 0);
+      for (const auto offset : {0u, 8u}) {
+        code.push_back(EncodeMubuf0(0x1cu, offset, false, false));
+        code.push_back(EncodeMubuf1(1, 0, 0));
+      }
+      AppendEnd(&code);
+      ShaderMapUserData(reinterpret_cast<uint64_t>(code.data()),
+          {.type = Prospero::ShaderBinaryType::kCs,
+           .code_size_bytes = static_cast<uint32_t>(code.size() * sizeof(u32))});
+      shaders.SetCsShader({.data_addr = reinterpret_cast<uint64_t>(code.data()),
+                           .num_thread_x = 1, .num_thread_y = 1, .num_thread_z = 1,
+                           .wave_size = 64, .user_sgpr = 4});
+      ShaderBufferResource descriptor{};
+      descriptor.UpdateAddress48(write_only_meta);
+      descriptor.fields[2] = 12;
+      descriptor.fields[3] = DstSel(4, 5, 6, 7) |
+          (static_cast<u32>(Prospero::BufferFormat::k32UInt) << 12u);
+      for (u32 i = 0; i < 4; i++) {
+        shaders.SetCsUserSgpr(i, descriptor.fields[i]);
+      }
+      executor.DispatchDirect(scheduler.Current(), 1, 1, 1, 0x41u, false);
+      std::array<u32, 4> actual{};
+      context.GetBufferCache().ReadMemory(write_only_meta, sizeof(actual));
+      Require(name, "metadata scratch stores and guards",
+              Libs::LibKernel::Memory::TryReadBacking(
+                  write_only_meta, actual.data(), sizeof(actual)) &&
+                  actual == std::array<u32, 4>{0, 0xa5a5a5a5u, 0, 0xa5a5a5a5u},
+              "metadata registration suppressed guest stores or erased adjacent data");
+      context.UnmapMemory(base, allocation_size);
+      scheduler.Finish();
+    });
+    LibKernel::Memory::InstallGpuResources(nullptr);
+    context.ShutdownGpu();
+    Require(name, "scratch unmap",
+            Libs::LibKernel::Memory::KernelMunmap(base, allocation_size) == 0,
+            "metadata scratch unmap failed");
+    Require(name, "scratch release",
+            Libs::LibKernel::Memory::KernelReleaseDirectMemory(
+                direct_offset, allocation_size) == 0,
+            "metadata scratch release failed");
+    std::printf("[gpu]     %-32s ok\n", name);
   }
 
   // The fault scan reports each set page once and leaves the pages past its records set.
@@ -43353,6 +43427,54 @@ TestCase Wave64CrossHalfLaneAndLds() {
   return test;
 }
 
+TestCase Wave64SingleWaveLdsNoBarrierSync() {
+  using O = ShaderOpcode;
+  std::vector<u32> code;
+  // Save EXEC, restrict to lane 0, write LDS[0] = 0x13572468 and LDS[1] = 0, then restore EXEC
+  // with NO S_BARRIER (legal on single-wave RDNA2 Wave64, races on warp=32 ITS without barriers).
+  code.push_back(EncodeSop1(0x04, 10, 126));               // s_mov_b64 s[10:11], exec
+  code.push_back(EncodeVopc(0xc2, InlineU32(0), 0));       // v_cmp_eq_u32 vcc, 0, v0
+  code.push_back(EncodeSop1(0x04, 126, 106));              // s_mov_b64 exec, vcc
+  AppendVMovU32(&code, 1, 0x13572468u);                    // v1 = 0x13572468
+  AppendVMovU32(&code, 2, 0u);                             // v2 = 0
+  code.push_back(EncodeDs0(0x0d));                         // ds_write_b32 v2, v1 (LDS[0] = 0x13572468)
+  code.push_back(EncodeDs1(0, 1, 2));
+  AppendVMovU32(&code, 3, 4u);                             // v3 = 4
+  code.push_back(EncodeDs0(0x0d));                         // ds_write_b32 v3, v2 (LDS[1] = 0)
+  code.push_back(EncodeDs1(0, 2, 3));
+  code.push_back(EncodeSop1(0x04, 126, 10));               // s_mov_b64 exec, s[10:11]
+  // All 64 lanes immediately read LDS[0], atomically add 1 to LDS[1], then read final LDS[1].
+  AppendVMovU32(&code, 2, 0u);                             // v2 = 0
+  code.push_back(EncodeDs0(0x36));                         // ds_read_b32 v4, v2
+  code.push_back(EncodeDs1(4, 0, 2));
+  AppendVMovU32(&code, 3, 4u);                             // v3 = 4
+  AppendVMovU32(&code, 5, 1u);                             // v5 = 1
+  code.push_back(EncodeDs0(0x00));                         // ds_add_u32 v3, v5 (LDS[1] += 1)
+  code.push_back(EncodeDs1(0, 5, 3));
+  code.push_back(EncodeDs0(0x36));                         // ds_read_b32 v6, v3 (LDS[1] == 64)
+  code.push_back(EncodeDs1(6, 0, 3));
+  code.push_back(EncodeVop2(0x25, 7, Vgpr(4), 6));         // v7 = v4 + v6
+  AppendStoreVgprAtLaneDwordOffset(&code, 7, 0, 0);
+  AppendEnd(&code);
+
+  TestCase test;
+  test.name = "Wave64SingleWaveLdsNoBarrierSync";
+  test.code = std::move(code);
+  test.initial.resize(64);
+  test.expected.assign(64, 0x13572468u + 64u);
+  test.opcodes = {O::S_MOV_B64, O::V_CMP_EQ_U32, O::V_MOV_B32, O::DS_WRITE_B32,
+                  O::DS_READ_B32, O::DS_ADD_U32, O::V_ADD_NC_U32,
+                  O::BUFFER_STORE_DWORD, O::S_ENDPGM};
+  test.required_spirv = {"OpControlBarrier"};
+  test.ir_counts = {{"Barrier", 0}};
+  test.compute_info.threads_num[0] = 64;
+  test.compute_info.threads_num[1] = 1;
+  test.compute_info.threads_num[2] = 1;
+  test.compute_info.thread_ids_num = 1;
+  test.has_compute_info = true;
+  return test;
+}
+
 void CheckWave64WholeWaveResults() {
   const auto test = Wave64CrossHalfLaneAndLds();
   const auto native = CompileCase(test, 64);
@@ -51920,6 +52042,7 @@ std::vector<TestCase> MakeCases() {
   AddCase(DsBpermuteCapturedExecOffsetAndWrap);
   AddCase(DsBpermuteWave64UsesIndependentHalves);
   AddCase(Wave64CrossHalfLaneAndLds);
+  AddCase(Wave64SingleWaveLdsNoBarrierSync);
   AddCase(Wave64RawMasksAndScalarBranch);
   AddCase(Wave64PartialMultidimensionalWorkgroup);
   AddCase(Wave64AppendConsumeHighHalf);
@@ -60150,6 +60273,7 @@ int main(int argc, char **argv) {
     RunCase(&vulkan, DsPermuteWave64UsesIndependentHalves());
     RunCase(&vulkan, DsBpermuteWave64UsesIndependentHalves());
     RunCase(&vulkan, Wave64CrossHalfLaneAndLds());
+    RunCase(&vulkan, Wave64SingleWaveLdsNoBarrierSync());
     RunCase(&vulkan, Wave64RawMasksAndScalarBranch());
     RunCase(&vulkan, Wave64PartialMultidimensionalWorkgroup());
     RunCase(&vulkan, Wave64AppendConsumeHighHalf());

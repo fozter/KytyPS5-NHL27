@@ -37,6 +37,7 @@ namespace {
 constexpr uint32_t   kMaxImages       = 400;
 constexpr uint32_t   kMinSize         = 8;
 constexpr uint64_t   kMaxPendingBytes = 3ull << 30u;
+constexpr uint32_t   kMaxIndirectSnapshots = 64;
 
 struct Target {
 	vk::Image            image = nullptr;
@@ -105,6 +106,7 @@ std::vector<BufPending>  g_bufpending;
 std::string              g_buflog;
 std::set<std::pair<uint64_t, uint32_t>> g_seen_vol; // (address, draw seq)
 std::set<std::string>    g_seen_buf;
+uint32_t                 g_indirect_snapshots = 0;
 
 // KYTY_DBG_FRAME_DUMP_BUF_PS=<hex ps hash>[,...]|all selects the draws whose buffers/volumes are dumped.
 // Default: the NHL 27 tiled deferred lighting pixel shaders.
@@ -1091,6 +1093,7 @@ void BeginCapture(CommandBuffer& buffer) {
 	g_buflog.clear();
 	g_seen_vol.clear();
 	g_seen_buf.clear();
+	g_indirect_snapshots = 0;
 	g_capturing = true;
 	g_active.store(true, std::memory_order_relaxed);
 	std::printf("NHL27FRAMEDUMP: capturing frame -> %s\n", g_dir.c_str());
@@ -1289,6 +1292,46 @@ void OnEndRendering(const CommandBuffer& buffer, const RenderState& pass) {
 	if (pass.depth_stencil_attachment.has_depth || pass.depth_stencil_attachment.has_stencil) {
 		dump(pass.depth_stencil_attachment.image_view, "depth", true);
 	}
+}
+
+void CaptureIndirectArgs(const CommandBuffer& buffer, uint64_t cs_hash, uint64_t guest_addr,
+                         vk::Buffer source, uint64_t source_offset, vk::Buffer effective,
+                         uint64_t effective_offset) {
+	static const uint64_t selected_shader = []() -> uint64_t {
+		const char* value = std::getenv("KYTY_DBG_FRAME_DUMP_INDIRECT_CS");
+		if (value == nullptr) return 0;
+		char* end = nullptr;
+		errno = 0;
+		const auto hash = std::strtoull(value, &end, 16);
+		return end != value && *end == '\0' && errno != ERANGE ? hash : 0;
+	}();
+	if (selected_shader == 0 || cs_hash != selected_shader) return;
+	std::lock_guard lock(g_mutex);
+	if (!g_capturing || g_indirect_snapshots > kMaxIndirectSnapshots) return;
+	if (g_indirect_snapshots++ == kMaxIndirectSnapshots) {
+		g_buflog += "NOTE: indirect dispatch argument capture limit reached\n";
+		return;
+	}
+	const bool guarded = source != effective || source_offset != effective_offset;
+	char line[192];
+	std::snprintf(line, sizeof(line), "INDIRECT_ARGS #%05u cs=0x%016" PRIx64 " addr=0x%" PRIx64
+	              " guarded=%u\n", g_seq, cs_hash, guest_addr, unsigned(guarded));
+	g_buflog += line;
+	constexpr uint64_t size = sizeof(vk::DispatchIndirectCommand);
+	g_bufreq.push_back({source, source_offset, size, g_seq, "indirect_raw", guest_addr, {}});
+	if (guarded) {
+		g_bufreq.push_back({effective, effective_offset, size, g_seq, "indirect_effective", guest_addr, {}});
+	}
+	const auto command = buffer.Handle();
+	FlushRequests(buffer.GetGraphics(), command);
+	// Finish the snapshot reads before the guest dispatch can overwrite either source.
+	vk::MemoryBarrier2 ready {};
+	ready.srcStageMask = vk::PipelineStageFlagBits2::eTransfer;
+	ready.dstStageMask = vk::PipelineStageFlagBits2::eComputeShader;
+	vk::DependencyInfo dependency {};
+	dependency.memoryBarrierCount = 1;
+	dependency.pMemoryBarriers    = &ready;
+	command.pipelineBarrier2(dependency);
 }
 
 void OnDispatch(RenderContext& context, CommandBuffer& buffer, uint64_t cs_hash, uint32_t gx,
