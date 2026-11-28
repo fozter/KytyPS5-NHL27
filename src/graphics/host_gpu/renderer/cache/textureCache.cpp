@@ -3063,9 +3063,21 @@ void TextureCache::RunGarbageCollector() {
 				if (BufferCache::FixImageGcRaceEnabled() && owner->IsMaybeCpuDirty()) {
 					(void)owner->ResolveMaybeCpuHash(owner->HashGuestEdges());
 				}
+				// Optional NHL 27 guard (KYTY_GC_KEEP_TILED=1): defer costly tiled GPU-modified
+				// image downloads until critical VRAM pressure (matching nhl27-p8), while keeping
+				// upstream's pressured tiled-GC behavior by default for unit tests.
+				static const bool keep_tiled_until_critical = [] {
+					const char* value = std::getenv("KYTY_GC_KEEP_TILED");
+					return value != nullptr && value[0] == '1';
+				}();
+				const bool defer_tiled =
+				    keep_tiled_until_critical && owner->info.IsTiled() && !aggressive;
 				if (owner->SafeToDownload() &&
-				    (!pressured || owner->info.HasStencil() || !DownloadImageMemory(id))) {
-					TouchImage(*owner);
+				    (!pressured || defer_tiled || owner->info.HasStencil() ||
+				     !DownloadImageMemory(id))) {
+					if (!defer_tiled || m_total_used_memory < m_critical_gc_memory) {
+						TouchImage(*owner);
+					}
 					continue;
 				}
 			}
