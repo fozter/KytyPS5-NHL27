@@ -5,8 +5,10 @@
 #include "gpu_blit_shaders/gpu_bvh_walk_spv.h"
 #include "graphics/host_gpu/graphicContext.h"
 #include "graphics/host_gpu/regionDefinitions.h"
+#include "graphics/host_gpu/renderer/bindEpoch.h"
 #include "graphics/host_gpu/renderer/cache/bufferCache.h"
 #include "graphics/host_gpu/renderer/commandScheduler.h"
+#include "graphics/host_gpu/renderer/pipeline/shaderResourceBarrier.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
 #include "graphics/host_gpu/vulkanCommon.h"
 #include "kernel/memory.h"
@@ -609,6 +611,8 @@ vk::DeviceAddress RayTracing::Prepare(uint64_t tlas) {
 		writes[index].descriptorType  = vk::DescriptorType::eStorageBuffer;
 		writes[index].pBufferInfo     = &infos[index];
 	}
+	g_compute_pipeline_epoch.fetch_add(1, std::memory_order_relaxed);
+	InvalidateRedundantBinds();
 	command.pushDescriptorSetKHR(vk::PipelineBindPoint::eCompute, m_layout, 0, writes);
 	const auto dispatch = [&](Mode mode, size_t groups) {
 		const Push push {table, mode};

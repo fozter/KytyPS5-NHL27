@@ -1537,6 +1537,9 @@ void TextureCache::MaterializeColorClear(ImageId id, const ImageDesc& desc,
 		{
 			std::scoped_lock lock {m_lock};
 			auto&            image = m_slot_images[id];
+			if (image.IsMaybeCpuDirty()) {
+				image.ResolveMaybeCpuHash(image.HashGuestEdges());
+			}
 			// Compressed images cannot upload, so they must already hold native contents.
 			const bool native_current = (image.usage.render_target || image.IsGpuModified()) &&
 			                            !image.IsBufferModified() && !image.IsCpuDirty();
@@ -1550,7 +1553,7 @@ void TextureCache::MaterializeColorClear(ImageId id, const ImageDesc& desc,
 			     native_current)) {
 				// The GPU selects each slice's clear, so the CPU never waits for the metadata.
 				Common::DebugCounters::Add(Common::DebugCounters::Counter::ColorMetadataChecks);
-				InitializeImage(id);
+				RefreshImage(id);
 				const bool expand = desc.type != BindingType::VideoOut;
 				const auto [buffer, offset] =
 				    m_buffer_cache.ObtainBuffer(viewed.address, viewed.size, expand);
@@ -1741,10 +1744,7 @@ bool TextureCache::MaterializeColorClearOnGpu(ImageId id, const ImageDesc& desc,
 	    std::span(codes.data(), candidates), expand);
 	std::scoped_lock lock {m_lock};
 	auto&            image = m_slot_images[id];
-	TrackImage(id);
-	if (image.IsBufferModified() || image.IsCpuDirty()) {
-		InitializeImage(id);
-	}
+	RefreshImage(id);
 	const auto       native = command.Handle();
 	const vk::Extent2D extent {std::max(image.info.extent.width >> view.base_level, 1u),
 	                           std::max(image.info.extent.height >> view.base_level, 1u)};
@@ -2506,8 +2506,8 @@ void TextureCache::ClearImage(CommandBuffer& command, ImageId id, vk::Format for
 	                               range.baseArrayLayer == 0 && range.layerCount == layers;
 	const bool full_image = range.aspectMask == aspects && full_subresources;
 	TrackImage(id);
-	if (!full_image && (image.IsBufferModified() || image.IsCpuDirty())) {
-		InitializeImage(id);
+	if (!full_image) {
+		RefreshImage(id);
 		if (image.info.samples == 1 && (image.IsBufferModified() || image.IsCpuDirty())) {
 			EXIT("TextureCache: image clear retained guest ownership\n");
 		}

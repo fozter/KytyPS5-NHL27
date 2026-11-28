@@ -3,6 +3,7 @@
 #include "gpu_blit_shaders/gpu_pssr_linear_spv.h"
 #include "graphics/guest_gpu/pssr.h"
 #include "graphics/host_gpu/graphicContext.h"
+#include "graphics/host_gpu/renderer/bindEpoch.h"
 #include "graphics/host_gpu/renderer/image/image.h"
 #include "graphics/host_gpu/renderer/pipeline/shaderResourceBarrier.h"
 #include "graphics/host_gpu/renderer/render.h"
@@ -289,6 +290,8 @@ void RenderExecutor::ProcessPssr(CommandBuffer& buffer, const Pssr::Request& req
 		                                 : vk::DescriptorType::eStorageImage;
 		writes[i].pImageInfo = &images[i];
 	}
+	g_compute_pipeline_epoch.fetch_add(1, std::memory_order_relaxed);
+	InvalidateRedundantBinds();
 	command.pushDescriptorSetKHR(vk::PipelineBindPoint::eCompute, m_pssr_pipeline_layout,
 	                             0, writes.size(), writes.data());
 	command.bindPipeline(vk::PipelineBindPoint::eCompute, m_pssr_pipeline);

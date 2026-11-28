@@ -651,6 +651,8 @@ vk::Buffer TileManager::CheckColorClear(Result metadata, uint64_t stride, uint32
 	command.pipelineBarrier(vk::PipelineStageFlagBits::eAllCommands,
 	                        vk::PipelineStageFlagBits::eComputeShader, {}, 1, &barrier, 0, nullptr,
 	                        0, nullptr);
+	Libs::Graphics::g_compute_pipeline_epoch.fetch_add(1, std::memory_order_relaxed);
+	InvalidateRedundantBinds();
 	command.bindPipeline(vk::PipelineBindPoint::eCompute, m_color_clear);
 	command.pushDescriptorSetKHR(vk::PipelineBindPoint::eCompute, m_pipeline_layout, 0,
 	                             static_cast<uint32_t>(writes.size()), writes.data());

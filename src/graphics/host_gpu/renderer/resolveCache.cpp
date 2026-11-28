@@ -1,5 +1,6 @@
 #include "graphics/host_gpu/renderer/resolveCache.h"
 
+#include "graphics/host_gpu/renderer/render.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
 
 #include <cstring>
@@ -22,14 +23,17 @@ ResolveStamp ResolveCache::Stamp(const ImageInfo& info, size_t candidates, Image
 		return {};
 	}
 	const auto kind = info.metadata.kind;
-	return {m_epoch, m_context.GetBufferCache().DrawWindow(),
-	        m_context.GetCommandScheduler().CurrentTick(),
+	const auto window =
+	    m_context.GetBufferCache().DrawWindow() + m_context.GetRenderExecutor().DrawWindow();
+	return {m_epoch, window, m_context.GetCommandScheduler().CurrentTick(),
 	        kind == ImageMetadataKind::Dcc || kind == ImageMetadataKind::Cmask};
 }
 
 bool ResolveCache::Reuse(ImageId id, const ResolveStamp& stamp) {
+	const auto window =
+	    m_context.GetBufferCache().DrawWindow() + m_context.GetRenderExecutor().DrawWindow();
 	if (stamp.epoch != m_epoch ||
-	    (stamp.clear_keys && (stamp.window != m_context.GetBufferCache().DrawWindow() ||
+	    (stamp.clear_keys && (stamp.window != window ||
 	                          stamp.tick != m_context.GetCommandScheduler().CurrentTick()))) {
 		return false;
 	}
