@@ -47,7 +47,7 @@ void CheckWaveReduction(VulkanHarness& vulkan) {
       auto& lane = entry->AppendNewInst(ValueOpcode::LaneId);
       auto& odd = entry->AppendNewInst(ValueOpcode::BitwiseAnd32, {Value(&lane), Value(1u)});
       auto& active = entry->AppendNewInst(ValueOpcode::IEqual32, {Value(&odd), Value(0u)});
-      entry->condition = sparse ? Value(&active) : Value(true);
+      entry->SetCondition(sparse ? Value(&active) : Value(true));
       entry->terminator = {.kind = TerminatorKind::ConditionalBranch,
           .true_block = body, .false_block = end, .merge_block = end};
       body->terminator = {.kind = TerminatorKind::Branch, .true_block = end};
