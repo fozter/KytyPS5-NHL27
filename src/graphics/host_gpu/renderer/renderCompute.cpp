@@ -98,29 +98,27 @@ void RenderExecutor::UpdateComputeMetaClears(const ShaderComputeInputInfo& input
 	if (resources.buffers.size() != program.info.buffers.size()) {
 		EXIT("compute runtime buffer count does not match shader metadata\n");
 	}
-	// A compute shader that accesses images (e.g. a tile material classifier writing to a reused
-	// transient buffer) is not an HTile metadata clear.
-	if (!program.info.images.empty()) {
+	if (program.info.has_bitwise_xor || program.has_address_writes || !program.info.images.empty()) {
 		return;
 	}
 	auto& cache = buffer.GetContext().GetTextureCache();
 	for (uint32_t i = 0; i < program.info.buffers.size(); i++) {
 		const auto& resource   = program.info.buffers[i];
 		const auto  descriptor = DecodeNativeDescriptor<ShaderBufferResource>(resources.buffers[i]);
-		// A metadata resource that is also read is not proven to be a full overwrite.
-		if ((!resource.written || resource.read) && cache.IsMeta(descriptor.Base48())) {
+		const bool  meta       = cache.IsMeta(descriptor.Base48());
+		// Only write-only metadata becomes a clear: metadata that is also read is not proven to be
+		// fully overwritten, and writes to other memory must still happen.
+		if (resource.written != meta || (meta && resource.read)) {
 			return;
 		}
 	}
 
-	if (!program.info.has_bitwise_xor) {
-		for (uint32_t i = 0; i < program.info.buffers.size(); i++) {
-			const auto& resource = program.info.buffers[i];
-			if (resource.written) {
-				const auto descriptor =
-				    DecodeNativeDescriptor<ShaderBufferResource>(resources.buffers[i]);
-				(void)cache.ClearMeta(descriptor.Base48());
-			}
+	for (uint32_t i = 0; i < program.info.buffers.size(); i++) {
+		const auto& resource = program.info.buffers[i];
+		if (resource.written) {
+			const auto descriptor =
+			    DecodeNativeDescriptor<ShaderBufferResource>(resources.buffers[i]);
+			(void)cache.ClearMeta(descriptor.Base48());
 		}
 	}
 }

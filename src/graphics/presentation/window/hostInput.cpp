@@ -793,6 +793,12 @@ void HostInputDisconnectGamepad(int id) {
 	HostInputDisconnectGamepadTouchPad(id);
 }
 
+// A new mapping sends no release events for input held by the old mapping.
+void HostInputRemapGamepad(int id) {
+	Controller::ResetControllerInputState(id);
+	HostInputDisconnectGamepad(id);
+}
+
 void HostInputInit(SDL_Window* window) {
 	GetInputMap();
 	if (const auto* path = std::getenv("KYTY_INPUT_FILE"); path != nullptr) {

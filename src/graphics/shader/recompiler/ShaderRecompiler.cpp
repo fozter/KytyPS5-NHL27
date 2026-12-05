@@ -13,6 +13,7 @@
 #include "graphics/shader/recompiler/ir/ShaderIR.h"
 #include "graphics/shader/recompiler/ir/passes/ConstantPropagation.h"
 #include "graphics/shader/recompiler/ir/passes/DeadCodeElimination.h"
+#include "graphics/shader/recompiler/ir/passes/MovRelPruning.h"
 #include "graphics/shader/recompiler/ir/passes/PartialWaveReduction.h"
 #include "graphics/shader/recompiler/ir/passes/RayQueryTraversal.h"
 #include "graphics/shader/recompiler/ir/passes/ReadLaneElimination.h"
@@ -758,14 +759,13 @@ TranslateResult TranslateProgram(const Decoder::Program& decoded, const CompileO
 			            options.shader_hash, StageName(options.stage),
 			            reduction_stats.rewritten_reads);
 			std::fflush(stdout);
-			IR::ConstantPropagationPass(ir.blocks, ir.wave_size);
-			IR::RemoveIdentities(ir);
-			IR::EliminateDeadCode(ir.blocks);
+			simplify();
 		}
 	}
 	if (LaneAuditEnabled()) {
 		LogLaneAudit(ir, options, lane_audit_reductions);
 	}
+	IR::PruneMovRelCandidates(ir.blocks);
 	// Cleanup also exposes profitable folds by removing dead predicate consumers.
 	simplify();
 	if (decoded.has_swap_pc) {

@@ -1451,21 +1451,25 @@ KYTY_CP_OP_PARSER(CpOpSetUconfigReg) {
 		raw_cmd_offset = buffer[0];
 	}
 
-	// Driver user data has R = 1 in a DCB and R = 0 on a compute queue.
-	if ((KYTY_PM4_R(cmd_id) == 1u || cp.IsAsyncComputeQueue()) &&
-	    raw_cmd_offset == Pm4::SQ_THREAD_TRACE_USERDATA_2) {
+	if (raw_cmd_offset == Pm4::SQ_THREAD_TRACE_USERDATA_2) {
 		uint32_t tag = 0;
 		if (!clean_backing || !cp.TryPeekGuest(buffer + 1, &tag, sizeof(tag))) {
 			tag = buffer[1];
 		}
-		switch (tag & 0xff000000u) {
-			case Pm4::USERDATA_TAG_FLIP: return CpFlip(cp, KYTY_PM4_R(cmd_id), buffer, dw);
-			case Pm4::USERDATA_TAG_WAIT_FLIP_DONE: return CpWaitFlipDone(cp, buffer, dw);
-			case Pm4::USERDATA_TAG_RESET_QUEUE:
-				cp.ResetQueue(tag);
-				return KYTY_PM4_LEN(cmd_id) - 1u;
-			default: break;
+		// Tagged driver operations have R = 1 in a DCB and R = 0 on a compute queue.
+		if (KYTY_PM4_R(cmd_id) == 1u || cp.IsAsyncComputeQueue()) {
+			switch (tag & 0xff000000u) {
+				case Pm4::USERDATA_TAG_FLIP: return CpFlip(cp, KYTY_PM4_R(cmd_id), buffer, dw);
+				case Pm4::USERDATA_TAG_WAIT_FLIP_DONE: return CpWaitFlipDone(cp, buffer, dw);
+				case Pm4::USERDATA_TAG_WORKLOAD_ACTIVE: return Pm4::WORKLOAD_ACTIVE_PACKET_DW - 1u;
+				case Pm4::USERDATA_TAG_WORKLOAD_COMPLETE: return Pm4::WORKLOAD_COMPLETE_PACKET_DW - 1u;
+				case Pm4::USERDATA_TAG_RESET_QUEUE:
+					cp.ResetQueue(tag);
+					return KYTY_PM4_LEN(cmd_id) - 1u;
+				default: break;
+			}
 		}
+		// Internal packets, including a DCB semaphore's R = 0 begin tag, are skipped on any queue.
 		if (Agc::AgcIsInternalDataPacket(cmd_id, raw_cmd_offset, tag)) {
 			return KYTY_PM4_LEN(cmd_id) - 1u;
 		}

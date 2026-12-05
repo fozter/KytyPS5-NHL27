@@ -427,7 +427,7 @@ std::string DescribeLaneSkipValue(IR::Value value, int depth) {
 const char* FindLaneSkipRegion(const IR::Block* header, LaneSkip& skip, std::unordered_set<const IR::Block*>& region) {
 	const auto& term = header->terminator;
 	if (term.kind != CFG::TerminatorKind::ConditionalBranch || term.loop_header || term.merge_block == nullptr ||
-	    header->condition.IsEmpty()) {
+	    header->Condition().IsEmpty()) {
 		return "not a selection";
 	}
 	const auto* merge     = term.merge_block;
@@ -435,7 +435,7 @@ const char* FindLaneSkipRegion(const IR::Block* header, LaneSkip& skip, std::uno
 	if (!body_true && term.true_block != merge) return "both targets in the body";
 	const auto* body = body_true ? term.true_block : term.false_block;
 	if (body == nullptr || body == merge) return "no body";
-	auto        condition = header->condition.Resolve();
+	auto        condition = header->Condition().Resolve();
 	bool        negated   = false;
 	const auto* reference = condition.IsImmediate() ? nullptr : condition.TryInstruction();
 	if (reference != nullptr && reference->GetOpcode() == IR::ValueOpcode::LogicalNot) {
@@ -470,7 +470,7 @@ const char* FindLaneSkipRegion(const IR::Block* header, LaneSkip& skip, std::uno
 		if (t.kind == CFG::TerminatorKind::Branch && t.true_block != nullptr) {
 			work.push_back(t.true_block);
 		} else if (t.kind == CFG::TerminatorKind::ConditionalBranch && t.true_block != nullptr &&
-		           t.false_block != nullptr && !block->condition.IsEmpty()) {
+		           t.false_block != nullptr && !block->Condition().IsEmpty()) {
 			work.push_back(t.true_block);
 			work.push_back(t.false_block);
 		} else {
@@ -773,11 +773,11 @@ void EmitStructuredTerminator(ValueEmitContext& ctx, const IR::Block* block, con
 		case CFG::TerminatorKind::ConditionalBranch: {
 			const auto* true_block  = term.true_block;
 			const auto* false_block = term.false_block;
-			if (true_block == nullptr || false_block == nullptr || block->condition.IsEmpty()) {
+			if (true_block == nullptr || false_block == nullptr) {
 				EmitReturn(ctx);
 				return;
 			}
-			auto condition = ctx.Def(block->condition);
+			auto condition = ctx.Def(block->Condition());
 			if (lane_skip != nullptr) {
 				// The true target is the body unless it is the merge.
 				condition = ctx.Def(lane_skip->lane);
@@ -852,7 +852,7 @@ uint32_t EmitDispatcherNextPc(ValueEmitContext& ctx, const DispatcherFunctionSta
 		case CFG::TerminatorKind::ConditionalBranch: {
 			EmitDispatcherTarget(ctx, dispatcher, block, term.true_block);
 			EmitDispatcherTarget(ctx, dispatcher, block, term.false_block);
-			auto condition = ctx.Def(block->condition);
+			auto condition = ctx.Def(block->Condition());
 			if (loop_cap) {
 				const bool true_loops  = DispatcherTargetLoops(block, term.true_block);
 				const bool false_loops = DispatcherTargetLoops(block, term.false_block);
@@ -885,18 +885,15 @@ uint32_t EmitDispatcherNextPc(ValueEmitContext& ctx, const DispatcherFunctionSta
 				EmitDispatcherTarget(ctx, dispatcher, block, target);
 			}
 			uint32_t selected = ConstantU32(ctx.state, UINT32_MAX);
-			if (!block->indirect_target.IsEmpty()) {
-				const auto selector = ctx.Def(block->indirect_target);
-				for (const auto& branch: term.cases) {
-					const auto match = ctx.state.builder.AllocateId();
-					const auto next  = ctx.state.builder.AllocateId();
-					ctx.state.builder.AddFunction(spv::OpIEqual, TypeBool(ctx.state), match,
-					                              selector, ConstantU32(ctx.state, branch.value));
-					ctx.state.builder.AddFunction(spv::OpSelect, TypeU32(ctx.state), next, match,
-					                              ConstantU32(ctx.state, branch.target->id),
-					                              selected);
-					selected = next;
-				}
+			const auto selector = ctx.Def(block->IndirectTarget());
+			for (const auto& branch: term.cases) {
+				const auto match = ctx.state.builder.AllocateId();
+				const auto next  = ctx.state.builder.AllocateId();
+				ctx.state.builder.AddFunction(spv::OpIEqual, TypeBool(ctx.state), match, selector,
+				                              ConstantU32(ctx.state, branch.value));
+				ctx.state.builder.AddFunction(spv::OpSelect, TypeU32(ctx.state), next, match,
+				                              ConstantU32(ctx.state, branch.target->id), selected);
+				selected = next;
 			}
 			return selected;
 		}
@@ -1261,12 +1258,12 @@ std::vector<ExecRun> FindExecRuns(const IR::Block& block) {
 	position.reserve(insts.size());
 	for (size_t i = 0; i < insts.size(); i++) position.emplace(insts[i], i);
 	std::vector<uint8_t> hoisted_at(insts.size(), 0);
-	const auto* condition_inst = block.condition.IsEmpty() || block.condition.IsImmediate()
+	const auto* condition_inst = block.Condition().IsEmpty() || block.Condition().IsImmediate()
 	                                 ? nullptr
-	                                 : block.condition.TryInstruction();
-	const auto* target_inst = block.indirect_target.IsEmpty() || block.indirect_target.IsImmediate()
+	                                 : block.Condition().TryInstruction();
+	const auto* target_inst = block.IndirectTarget().IsEmpty() || block.IndirectTarget().IsImmediate()
 	                              ? nullptr
-	                              : block.indirect_target.TryInstruction();
+	                              : block.IndirectTarget().TryInstruction();
 	const bool  memory_ops     = ExecRunMemoryOps();
 	const auto  is_memory      = [memory_ops](const IR::Inst& inst) {
 		return memory_ops && IR::IsExecPredicatedMemoryOp(inst) && !IR::ReadsNeighborLanesOpcode(inst.GetOpcode());
@@ -2015,10 +2012,6 @@ void EmitProgram(EmitterState& state) {
 					mark_cross_block(inst.Arg(index), consumer);
 				}
 			}
-		}
-		for (size_t index = 0; index < program.blocks.size(); index++) {
-			mark_cross_block(program.blocks[index]->condition, program.blocks[index]);
-			mark_cross_block(program.blocks[index]->indirect_target, program.blocks[index]);
 		}
 		dispatch.header_label       = state.builder.AllocateId();
 		dispatch.select_label       = state.builder.AllocateId();
