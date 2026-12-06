@@ -2,6 +2,7 @@
 #include "graphics/shader/shader.h"
 
 #include <array>
+#include <bit>
 
 namespace Libs::Graphics::ShaderRecompiler::Spirv::Emitter {
 namespace {
@@ -186,18 +187,77 @@ uint32_t TypeF16(EmitterState& state) {
 	return state.builder.Type(spv::OpTypeFloat, 16u);
 }
 
+bool DominatesHalfCache(const ValueEmitContext& ctx, const IR::Block* block,
+                        uint32_t exec_branch_label) {
+	return block == ctx.state.current_block &&
+	       (exec_branch_label == 0u || exec_branch_label == ctx.active_exec_branch_label);
+}
+
+IR::Value UnwrapExecSelect(const ValueEmitContext& ctx, IR::Value value,
+                           IR::Value exec_guard = {}, bool* used_exec_guard = nullptr) {
+	value = value.Resolve();
+	for (uint32_t depth = 0; depth < 4u; ++depth) {
+		const auto* inst = value.IsImmediate() ? nullptr : value.TryInstruction();
+		if (inst == nullptr) break;
+		const auto op = inst->GetOpcode();
+		if ((op == IR::ValueOpcode::SelectU32 || op == IR::ValueOpcode::SelectF32) &&
+		    inst->NumArgs() == 3u) {
+			const auto fallback = inst->Arg(2).Resolve();
+			if (!fallback.IsImmediate()) {
+				const auto* fb_inst = fallback.TryInstruction();
+				if (fb_inst != nullptr && fb_inst->GetOpcode() == IR::ValueOpcode::UndefU32) {
+					value = inst->Arg(1).Resolve();
+					continue;
+				}
+			}
+			const auto cond = inst->Arg(0).Resolve();
+			if (ctx.active_exec_branch_label != 0u && !ctx.active_exec.IsEmpty() &&
+			    cond == ctx.active_exec) {
+				value = inst->Arg(1).Resolve();
+				continue;
+			}
+			if (!exec_guard.IsEmpty() && cond == exec_guard) {
+				if (used_exec_guard != nullptr) *used_exec_guard = true;
+				value = inst->Arg(1).Resolve();
+				continue;
+			}
+		}
+		break;
+	}
+	return value;
+}
+
 // The f16 a U32 holds in its low half, or the lane of an F16LaneExtract's source: a component of
 // the source register viewed as an f16vec2, which the host compiler reads as a register half.
 uint32_t HalfOf(ValueEmitContext& ctx, IR::Value value) {
-	auto&      state    = ctx.state;
-	const auto resolved = value.Resolve();
-	uint32_t   bits     = 0;
-	uint32_t   lane     = 0;
+	auto&       state    = ctx.state;
+	const auto  resolved = UnwrapExecSelect(ctx, value);
 	const auto* producer = resolved.IsImmediate() ? nullptr : resolved.TryInstruction();
+	if (producer != nullptr) {
+		if (const auto found = ctx.low_half_values.find(producer);
+		    found != ctx.low_half_values.end() &&
+		    DominatesHalfCache(ctx, found->second.block, found->second.exec_branch_label)) {
+			return found->second.half_id;
+		}
+	}
+	uint32_t bits = 0;
+	uint32_t lane = 0;
 	if (producer != nullptr && producer->GetOpcode() == IR::ValueOpcode::F16LaneExtract &&
 	    producer->Arg(1).Resolve().IsImmediate()) {
-		bits = ctx.Def(producer->Arg(0));
 		lane = producer->Arg(1).Resolve().U32() & 1u;
+		if (ShaderF16LoadOpt()) {
+			const auto  src_val  = UnwrapExecSelect(ctx, producer->Arg(0));
+			const auto* src_inst = src_val.IsImmediate() ? nullptr : src_val.TryInstruction();
+			if (src_inst != nullptr) {
+				if (const auto found = ctx.pair_half_values.find(src_inst);
+				    found != ctx.pair_half_values.end() &&
+				    DominatesHalfCache(ctx, found->second.block, found->second.exec_branch_label) &&
+				    found->second.lanes[lane] != 0u) {
+					return found->second.lanes[lane];
+				}
+			}
+		}
+		bits = ctx.Def(producer->Arg(0));
 	} else {
 		bits = ctx.Def(value);
 	}
@@ -213,9 +273,71 @@ uint32_t HalfToLow(EmitterState& state, uint32_t half) {
 	return BitcastF16x2ToU32(state, pair);
 }
 
+uint32_t FinishLowHalf(ValueEmitContext& ctx, const IR::Inst& inst, uint32_t half) {
+	if (ShaderF16LoadOpt()) {
+		ctx.low_half_values.insert_or_assign(
+		    &inst, ValueEmitContext::LowHalfValue {ctx.state.current_block,
+		                                           ctx.active_exec_branch_label, half});
+		if (ctx.skip_low_half_pack.contains(&inst) && inst.Definition(ctx.half) == 0u) {
+			return 0u;
+		}
+	}
+	return HalfToLow(ctx.state, half);
+}
+
 uint32_t EmitHalfBinary(ValueEmitContext& ctx, const IR::Inst& inst, spv::Op opcode) {
 	auto& state = ctx.state;
-	return HalfToLow(state, Binary(state, opcode, TypeF16(state), HalfOf(ctx, inst.Arg(0)), HalfOf(ctx, inst.Arg(1))));
+	return FinishLowHalf(
+	    ctx, inst, Binary(state, opcode, TypeF16(state), HalfOf(ctx, inst.Arg(0)), HalfOf(ctx, inst.Arg(1))));
+}
+
+uint32_t TryExactF16(ValueEmitContext& ctx, IR::Value value, IR::Value exec_guard,
+                     bool* used_exec_guard) {
+	if (!ShaderF16LoadOpt() || !ShaderF16Converts()) return 0u;
+	auto& state = ctx.state;
+	value       = UnwrapExecSelect(ctx, value, exec_guard, used_exec_guard);
+	const auto exact_imm = [&](uint32_t bits) -> uint32_t {
+		uint32_t half = 0u;
+		switch (bits) {
+			case 0x00000000u: half = 0x0000u; break;
+			case 0x80000000u: half = 0x8000u; break;
+			case 0x3f800000u: half = 0x3c00u; break;
+			case 0xbf800000u: half = 0xbc00u; break;
+			default: return 0u;
+		}
+		state.builder.RequireCapability(spv::CapabilityFloat16);
+		return state.builder.Constant(spv::OpConstant, TypeF16(state), half);
+	};
+	if (value.IsImmediate() && value.GetType() == IR::Type::F32) {
+		return exact_imm(std::bit_cast<uint32_t>(value.F32Value()));
+	}
+	const auto* inst = value.IsImmediate() ? nullptr : value.TryInstruction();
+	if (inst != nullptr && inst->GetOpcode() == IR::ValueOpcode::BitCastF32U32) {
+		value = UnwrapExecSelect(ctx, inst->Arg(0), exec_guard, used_exec_guard);
+		if (value.IsImmediate() && value.GetType() == IR::Type::U32) {
+			return exact_imm(value.U32());
+		}
+		inst = value.IsImmediate() ? nullptr : value.TryInstruction();
+	}
+	if (inst == nullptr) return 0u;
+	const IR::Inst* source = inst;
+	uint32_t        lane   = 0u;
+	const auto      op     = inst->GetOpcode();
+	if (op == IR::ValueOpcode::CompositeExtractU32x2 ||
+	    op == IR::ValueOpcode::CompositeExtractU32x3 ||
+	    op == IR::ValueOpcode::CompositeExtractU32x4) {
+		const auto idx = inst->Arg(1).Resolve();
+		if (!idx.IsImmediate() || idx.U32() >= 4u) return 0u;
+		const auto vec = inst->Arg(0).Resolve();
+		source         = vec.IsImmediate() ? nullptr : vec.TryInstruction();
+		lane           = idx.U32();
+	}
+	if (source == nullptr) return 0u;
+	const auto found = ctx.exact_f16_vectors.find(source);
+	if (found == ctx.exact_f16_vectors.end()) return 0u;
+	const auto& entry = found->second;
+	if (!DominatesHalfCache(ctx, entry.block, entry.exec_branch_label)) return 0u;
+	return entry.lanes[lane];
 }
 } // namespace
 
@@ -237,9 +359,33 @@ uint32_t EmitF16LaneInsert(ValueEmitContext& ctx, const IR::Inst& inst) {
 		                          ctx.Def(inst.Arg(1)), offset, ConstantU32(state, 16));
 		return result;
 	}
+	const auto half  = HalfOf(ctx, inst.Arg(1));
+	const auto index = lane.U32() & 1u;
+	if (ShaderF16LoadOpt()) {
+		std::array<uint32_t, 2> lanes {};
+		const auto              base_val  = UnwrapExecSelect(ctx, inst.Arg(0));
+		const auto*             base_inst = base_val.IsImmediate() ? nullptr : base_val.TryInstruction();
+		if (base_inst != nullptr) {
+			if (const auto found = ctx.pair_half_values.find(base_inst);
+			    found != ctx.pair_half_values.end() &&
+			    DominatesHalfCache(ctx, found->second.block, found->second.exec_branch_label)) {
+				lanes = found->second.lanes;
+			}
+		}
+		lanes[index] = half;
+		ctx.pair_half_values.insert_or_assign(
+		    &inst, ValueEmitContext::PairHalfValues {state.current_block,
+		                                             ctx.active_exec_branch_label, lanes});
+		if (lanes[1u - index] != 0u) {
+			const auto pair = state.builder.AllocateId();
+			state.builder.AddFunction(spv::OpCompositeConstruct, TypeF16Vector2(state), pair,
+			                          lanes[0], lanes[1]);
+			return BitcastF16x2ToU32(state, pair);
+		}
+	}
 	const auto result = state.builder.AllocateId();
-	state.builder.AddFunction(spv::OpCompositeInsert, TypeF16Vector2(state), result, HalfOf(ctx, inst.Arg(1)),
-	                          BitcastToF16x2(state, ctx.Def(inst.Arg(0))), lane.U32() & 1u);
+	state.builder.AddFunction(spv::OpCompositeInsert, TypeF16Vector2(state), result, half,
+	                          BitcastToF16x2(state, ctx.Def(inst.Arg(0))), index);
 	return BitcastF16x2ToU32(state, result);
 }
 
@@ -257,8 +403,10 @@ uint32_t EmitFPMul16Low(ValueEmitContext& ctx, const IR::Inst& inst) {
 
 uint32_t EmitFPFma16Low(ValueEmitContext& ctx, const IR::Inst& inst) {
 	auto& state = ctx.state;
-	return HalfToLow(state, EmitExt(state, TypeF16(state), GLSLstd450Fma,
-	                                {HalfOf(ctx, inst.Arg(0)), HalfOf(ctx, inst.Arg(1)), HalfOf(ctx, inst.Arg(2))}));
+	return FinishLowHalf(
+	    ctx, inst,
+	    EmitExt(state, TypeF16(state), GLSLstd450Fma,
+	            {HalfOf(ctx, inst.Arg(0)), HalfOf(ctx, inst.Arg(1)), HalfOf(ctx, inst.Arg(2))}));
 }
 
 uint32_t EmitFPUnary16Low(ValueEmitContext& ctx, const IR::Inst& inst) {
@@ -284,15 +432,17 @@ uint32_t EmitFPUnary16Low(ValueEmitContext& ctx, const IR::Inst& inst) {
 		case IR::F16UnaryOp::Fract: result = glsl(GLSLstd450Fract); break;
 		default: EXIT("unknown f16 unary op %u\n", op.U32());
 	}
-	return HalfToLow(state, result);
+	return FinishLowHalf(ctx, inst, result);
 }
 
 uint32_t EmitFPMinMax16Low(ValueEmitContext& ctx, const IR::Inst& inst) {
 	auto&      state = ctx.state;
 	const auto max   = inst.Arg(2).Resolve();
 	EXIT_IF(!max.IsImmediate());
-	return HalfToLow(state, EmitExt(state, TypeF16(state), max.U32() != 0u ? GLSLstd450NMax : GLSLstd450NMin,
-	                                {HalfOf(ctx, inst.Arg(0)), HalfOf(ctx, inst.Arg(1))}));
+	return FinishLowHalf(
+	    ctx, inst,
+	    EmitExt(state, TypeF16(state), max.U32() != 0u ? GLSLstd450NMax : GLSLstd450NMin,
+	            {HalfOf(ctx, inst.Arg(0)), HalfOf(ctx, inst.Arg(1))}));
 }
 
 uint32_t EmitFPMinMax16x2(ValueEmitContext& ctx, const IR::Inst& inst) {
@@ -431,21 +581,78 @@ uint32_t EmitCompositeExtractU32x2(EmitterState& state, uint32_t arg0, IR::Value
 	return EmitNative<spv::OpCompositeExtract, IR::Type::U32>(state, arg0, arg1.U32());
 }
 
-uint32_t EmitPackFloat2x16Rtz(EmitterState& state, uint32_t arg0, uint32_t arg1) {
-	if (ShaderNativePkrtz()) {
-		// One lane per PackHalf2x16, merged with integer ops (see the RDNA4 driver note in
-		// spirvEmitterImage.cpp). The AMD compiler emits v_cvt_pk_rtz_f16_f32 for PackHalf2x16 also in
-		// shaders that declare RoundingModeRTE for f16 (seen in their ISA).
-		const auto pack_lane = [&](uint32_t lane) {
-			const auto pair = state.builder.AllocateId();
-			state.builder.AddFunction(spv::OpCompositeConstruct, TypeF32Vector(state, 2), pair, lane,
-			                          ConstantF32(state, 0));
-			return EmitPackHalf2x16(state, pair);
-		};
-		return Binary(state, spv::OpBitwiseOr, TypeU32(state), pack_lane(arg0),
-		              Binary(state, spv::OpShiftLeftLogical, TypeU32(state), pack_lane(arg1),
-		                     ConstantU32(state, 16)));
+uint32_t EmitPackFloat2x16Rtz(ValueEmitContext& ctx, const IR::Inst& inst) {
+	auto&     state      = ctx.state;
+	IR::Value exec_guard {};
+	if (ShaderF16LoadOpt()) {
+		if (const auto found = ctx.exact_pack_exec_guard.find(&inst);
+		    found != ctx.exact_pack_exec_guard.end()) {
+			exec_guard = found->second;
+		}
 	}
+	bool       used_exec_guard = false;
+	const auto exact0          = TryExactF16(ctx, inst.Arg(0), exec_guard, &used_exec_guard);
+	const auto exact1          = TryExactF16(ctx, inst.Arg(1), exec_guard, &used_exec_guard);
+	if (exact0 != 0u && exact1 != 0u) {
+		// Exact F16 round-trip (e.g. R16G16B16A16_FLOAT load -> F32 -> V_CVT_PKRTZ_F16_F32):
+		// values already widened from f16 pack back with identical bits under RTZ and RTE.
+		state.builder.RequireCapability(spv::CapabilityFloat16);
+		const auto pair = state.builder.AllocateId();
+		state.builder.AddFunction(spv::OpCompositeConstruct, TypeF16Vector2(state), pair, exact0,
+		                          exact1);
+		if (ShaderF16LoadOpt() && !used_exec_guard) {
+			ctx.pair_half_values.insert_or_assign(
+			    &inst, ValueEmitContext::PairHalfValues {state.current_block,
+			                                             ctx.active_exec_branch_label,
+			                                             {exact0, exact1}});
+		}
+		return BitcastF16x2ToU32(state, pair);
+	}
+	if (ShaderNativePkrtz()) {
+		if (g_shader_native_pkrtz.load(std::memory_order_relaxed)) {
+			// AMD: one lane per PackHalf2x16, merged with integer ops (see the RDNA4 driver note
+			// in spirvEmitterImage.cpp). The AMD compiler emits v_cvt_pk_rtz_f16_f32 for
+			// PackHalf2x16 also in shaders that declare RoundingModeRTE for f16.
+			const auto arg0      = ctx.Def(inst.Arg(0));
+			const auto arg1      = ctx.Def(inst.Arg(1));
+			const auto pack_lane = [&](uint32_t lane) {
+				const auto pair = state.builder.AllocateId();
+				state.builder.AddFunction(spv::OpCompositeConstruct, TypeF32Vector(state, 2), pair,
+				                          lane, ConstantF32(state, 0));
+				return EmitPackHalf2x16(state, pair);
+			};
+			return Binary(state, spv::OpBitwiseOr, TypeU32(state), pack_lane(arg0),
+			              Binary(state, spv::OpShiftLeftLogical, TypeU32(state), pack_lane(arg1),
+			                     ConstantU32(state, 16)));
+		}
+		// Non-AMD opt-in (KYTY_NATIVE_PKRTZ=1): emit native f16 conversion directly.
+		if (ShaderF16Converts()) {
+			state.builder.RequireCapability(spv::CapabilityFloat16);
+			const auto h0 = exact0 != 0u
+			                    ? exact0
+			                    : Unary(state, spv::OpFConvert, TypeF16(state), ctx.Def(inst.Arg(0)));
+			const auto h1 = exact1 != 0u
+			                    ? exact1
+			                    : Unary(state, spv::OpFConvert, TypeF16(state), ctx.Def(inst.Arg(1)));
+			const auto pair = state.builder.AllocateId();
+			state.builder.AddFunction(spv::OpCompositeConstruct, TypeF16Vector2(state), pair, h0, h1);
+			if (ShaderF16LoadOpt() && !used_exec_guard) {
+				ctx.pair_half_values.insert_or_assign(
+				    &inst, ValueEmitContext::PairHalfValues {state.current_block,
+				                                             ctx.active_exec_branch_label,
+				                                             {h0, h1}});
+			}
+			return BitcastF16x2ToU32(state, pair);
+		}
+		const auto arg0 = ctx.Def(inst.Arg(0));
+		const auto arg1 = ctx.Def(inst.Arg(1));
+		const auto pair = state.builder.AllocateId();
+		state.builder.AddFunction(spv::OpCompositeConstruct, TypeF32Vector(state, 2), pair, arg0,
+		                          arg1);
+		return EmitPackHalf2x16(state, pair);
+	}
+	const auto arg0 = ctx.Def(inst.Arg(0));
+	const auto arg1 = ctx.Def(inst.Arg(1));
 	return EmitNative<spv::OpBitFieldInsert, IR::Type::U32>(
 	    state, EmitF32BitsToF16RtzBits(state, EmitBitcastF32ToU32(state, arg0)),
 	    EmitF32BitsToF16RtzBits(state, EmitBitcastF32ToU32(state, arg1)),

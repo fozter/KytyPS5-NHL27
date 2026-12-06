@@ -422,9 +422,10 @@ bool GuestReadLog::Read(uint64_t address, void* data, uint64_t size, bool strict
 	               static_cast<const uint8_t*>(data) + size);
 	// Bytes the GPU may own (the backing holds older ones) are always checked; see StillValid. Looked
 	// up per page (a page answer covers every read in it), for the last few pages of this log.
-	bool       unsafe     = !m_base_valid;
-	const auto first_page = address & ~uint64_t {0xfff};
-	if (!unsafe && first_page == ((address + size - 1) & ~uint64_t {0xfff})) {
+	bool       unsafe      = !m_base_valid;
+	const auto first_page  = address & ~uint64_t {0xfff};
+	const bool single_page = first_page == ((address + size - 1) & ~uint64_t {0xfff});
+	if (!unsafe && single_page) {
 		size_t found = m_unsafe_pages.size();
 		for (size_t i = 0; i < m_unsafe_pages.size(); i++) {
 			if (m_unsafe_pages[i] == first_page) {
@@ -452,9 +453,13 @@ bool GuestReadLog::Read(uint64_t address, void* data, uint64_t size, bool strict
 		if (last.strict == strict && last.address + last.size == address &&
 		    last.offset + last.size == offset &&
 		    (!strict || last.size + size <= StrictCheckBytes)) {
-			last.size += static_cast<uint32_t>(size);
-			last.unsafe = last.unsafe || unsafe;
-			if (m_run_head != NoRun && !RunClean(last)) {
+			const uint32_t merged_size   = last.size + static_cast<uint32_t>(size);
+			const bool     merged_unsafe = last.unsafe || unsafe;
+			last.size                    = merged_size;
+			last.unsafe                  = merged_unsafe;
+			if (m_run_head != NoRun &&
+			    (strict || merged_unsafe ||
+			     (last.address >> 12u) != ((last.address + merged_size - 1) >> 12u))) {
 				// The run is checked entry by entry from now on.
 				m_entries[m_run_head].run_count = 0;
 				m_run_head                      = NoRun;
@@ -462,16 +467,20 @@ bool GuestReadLog::Read(uint64_t address, void* data, uint64_t size, bool strict
 			return true;
 		}
 	}
-	m_entries.push_back({address, static_cast<uint32_t>(size), offset, strict, unsafe});
-	auto& entry = m_entries.back();
-	if (!RunClean(entry)) {
+	// Compute clean-run state from registers and construct directly in-place to avoid wide/narrow
+	// store-to-load forwarding stalls on Entry's trailing bool/uint32_t fields.
+	const bool clean     = !strict && !unsafe && single_page;
+	uint32_t   run_count = 0;
+	if (!clean) {
 		m_run_head = NoRun;
-	} else if (m_run_head != NoRun && (m_entries[m_run_head].address >> 12u) == (address >> 12u)) {
+	} else if (m_run_head != NoRun &&
+	           (m_entries[m_run_head].address & ~uint64_t {0xfff}) == first_page) {
 		m_entries[m_run_head].run_count++;
 	} else {
-		m_run_head      = static_cast<uint32_t>(m_entries.size() - 1);
-		entry.run_count = 1;
+		m_run_head = static_cast<uint32_t>(m_entries.size());
+		run_count  = 1;
 	}
+	m_entries.emplace_back(address, static_cast<uint32_t>(size), offset, strict, unsafe, run_count);
 	return true;
 }
 
@@ -886,8 +895,7 @@ ShaderRecompiler::Spirv::Profile SpirvProfile(const GraphicContext& graphics) {
 	// Gate upstream robustBufferAccess2 storage-buffer bounds elision on KYTY_ROBUST_LOADS so
 	// KYTY_ROBUST_LOADS=0 restores software bounds checks on both loads and stores.
 	const bool robust_buffer_access =
-	    graphics.robust_buffer_access_enabled &&
-	    Common::Experiments::Enabled(Common::Experiments::RobustLoads);
+	    graphics.robust_buffer_access_enabled && ShaderRobustBufferAccess();
 	return {.maintenance8           = graphics.maintenance8_enabled,
 	        .native_float_min_max   = graphics.physical_device_properties.vendorID == 0x1002u,
 	        .device_clock_period_ps = graphics.device_clock_period_ps,
@@ -1364,11 +1372,11 @@ ShaderModule PipelineCache::BuildModule(
 	spirv_out = std::move(result.spirv);
 	ShaderModule module {
 	    .id             = id,
-	    .module         = CompileSPV(spirv_out, m_graphics.device),
 	    .info           = std::move(info),
 	    .specialization = specialization,
 	    .function_code  = {function_code.begin(), function_code.end()},
 	};
+	CompilePipelineModule(m_graphics, module, spirv_out);
 	if (key.stage == ShaderType::Pixel &&
 	    options.input_info.pixel->parameter_mode == ShaderPixelParameterMode::Rectangle) {
 		module.rect_parameters = RectListParameters(*options.input_info.pixel, module.info);
@@ -2163,6 +2171,8 @@ PipelineCache::~PipelineCache() {
 	auto destroy = [this](const auto& pipelines) {
 		for (const auto& pipeline: pipelines | std::views::values) {
 			m_graphics.device.destroyPipeline(pipeline.pipeline, nullptr);
+			m_graphics.device.destroyPipeline(pipeline.lds_subgroup_pipeline, nullptr);
+			m_graphics.device.destroyPipeline(pipeline.lane_demand_pipeline, nullptr);
 			m_graphics.device.destroyPipelineLayout(pipeline.pipeline_layout, nullptr);
 			m_graphics.device.destroyDescriptorSetLayout(pipeline.descriptor_set_layout, nullptr);
 		}

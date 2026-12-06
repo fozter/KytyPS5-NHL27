@@ -70,6 +70,21 @@ inline std::atomic<bool> g_shader_robust_buffer_access2 {false};
 	return g_shader_robust_buffer_access2.load(std::memory_order_relaxed) &&
 	       Common::Experiments::Enabled(Common::Experiments::RobustLoads);
 }
+[[nodiscard]] inline int8_t ShaderEnvTriState(const char* name) {
+	const char* value = std::getenv(name);
+	if (value == nullptr || value[0] == '\0') return -1;
+	return value[0] == '0' ? 0 : 1;
+}
+// Fine-grained overrides for robustBufferAccess2 codegen paths; unset falls back to KYTY_ROBUST_LOADS.
+[[nodiscard]] inline bool ShaderRobustBufferAccess() {
+	static const int8_t mode = ShaderEnvTriState("KYTY_ROBUST_BUFFER_ACCESS");
+	return mode >= 0 ? (mode != 0) : Common::Experiments::Enabled(Common::Experiments::RobustLoads);
+}
+[[nodiscard]] inline bool ShaderRobustWordLoads() {
+	static const int8_t mode = ShaderEnvTriState("KYTY_ROBUST_WORD_LOADS");
+	if (!g_shader_robust_buffer_access2.load(std::memory_order_relaxed)) return false;
+	return mode >= 0 ? (mode != 0) : Common::Experiments::Enabled(Common::Experiments::RobustLoads);
+}
 // KYTY_ROBUST_LOADS_KEEP_EXEC=1: robust loads still branch on EXEC (skipping waves with no active
 // lane), dropping only the bounds branches.
 [[nodiscard]] inline bool ShaderRobustLoadsKeepExec() {
@@ -82,20 +97,39 @@ inline std::atomic<bool> g_shader_robust_buffer_access2 {false};
 // Robust loads also cover scalar constant reads (S_BUFFER_LOAD): no bounds branch per dword
 // (code-gen key bit 32; GPU time -6 to -7% per frame in an A/B/A).
 [[nodiscard]] inline bool ShaderRobustConstReads() {
-	return ShaderRobustLoads();
+	static const int8_t mode = ShaderEnvTriState("KYTY_ROBUST_CONST_READS");
+	if (!g_shader_robust_buffer_access2.load(std::memory_order_relaxed)) return false;
+	return mode >= 0 ? (mode != 0) : Common::Experiments::Enabled(Common::Experiments::RobustLoads);
 }
 // Robust loads also drop the bounds branch of storage-buffer stores (out of range writes are
 // discarded on the device); the EXEC branch stays (key bit 64; GPU time -3 to -4% per frame).
 [[nodiscard]] inline bool ShaderRobustStores() {
-	return ShaderRobustLoads();
+	static const int8_t mode = ShaderEnvTriState("KYTY_ROBUST_STORES");
+	if (!g_shader_robust_buffer_access2.load(std::memory_order_relaxed)) return false;
+	return mode >= 0 ? (mode != 0) : Common::Experiments::Enabled(Common::Experiments::RobustLoads);
 }
-// Codegen option: V_CVT_PKRTZ_F16_F32 through GLSL PackHalf2x16, which AMD drivers compile to the
-// same v_cvt_pk_rtz_f16_f32 (round toward zero), instead of about forty integer instructions per
-// half. Set for AMD devices (key bit 128). Paused A/B/A: GPU time per frame -5%; the crowd vertex
-// shaders behind PS f5a3c1b7 halve (46k -> 22k instructions).
+// Codegen option: V_CVT_PKRTZ_F16_F32 through native FP16 conversion (GLSL PackHalf2x16 on AMD,
+// where the compiler emits v_cvt_pk_rtz_f16_f32; OpFConvert/v2half or PackHalf2x16 when opted in
+// on non-AMD via KYTY_NATIVE_PKRTZ=1) instead of ~47 integer instructions per pair (key bit 128).
+// Defaults to AMD only (g_shader_native_pkrtz); KYTY_NATIVE_PKRTZ=0/1 overrides explicitly.
 inline std::atomic<bool> g_shader_native_pkrtz {false};
 [[nodiscard]] inline bool ShaderNativePkrtz() {
-	return g_shader_native_pkrtz.load(std::memory_order_relaxed);
+	static const int8_t mode = ShaderEnvTriState("KYTY_NATIVE_PKRTZ");
+	return mode >= 0 ? (mode != 0) : g_shader_native_pkrtz.load(std::memory_order_relaxed);
+}
+// Codegen option (KYTY_F16_LOAD_OPT=1, shader key 0x4631364c):
+// - Load aligned 16-bit multi-component float formatted buffers (R16G16_FLOAT, R16G16B16A16_FLOAT)
+//   as 32-bit uint words (v2half) instead of scalar 16-bit ushort loads.
+// - Fold exact F16 buffer load -> F32 -> V_CVT_PKRTZ_F16_F32 round-trips directly into v2half
+//   (100% bit-exact RTZ on all GPUs, eliminating 47-inst software pkrtz in morph vertex shaders).
+// - Skip dead F16LaneExtract emissions and redundant HalfToLow/HalfOf round-trips when only
+//   consumed by HalfOf() in the same block.
+[[nodiscard]] inline bool ShaderF16LoadOpt() {
+	static const bool enabled = [] {
+		const char* value = std::getenv("KYTY_F16_LOAD_OPT");
+		return value != nullptr && value[0] == '1';
+	}();
+	return enabled;
 }
 // Codegen option: native scalar f16 ops (ShaderNativeFp16) also for SDWA word-select sources
 // (key bit 256). GPU time unchanged in a paused A/B/A; rounds like the guest (the f32 fallback
@@ -106,14 +140,18 @@ inline std::atomic<bool> g_shader_native_pkrtz {false};
 // Codegen option: robust (branchless) storage-buffer loads, stores and constant reads also in
 // non-pixel shaders that spill guest VGPRs to LDS or scratch (key bit 512; d7cfa519 -3%).
 [[nodiscard]] inline bool ShaderRobustSpillLoads() {
-	return ShaderRobustLoads();
+	static const int8_t mode = ShaderEnvTriState("KYTY_ROBUST_SPILL_LOADS");
+	if (!g_shader_robust_buffer_access2.load(std::memory_order_relaxed)) return false;
+	return mode >= 0 ? (mode != 0) : Common::Experiments::Enabled(Common::Experiments::RobustLoads);
 }
 // Codegen option: formatted buffer loads under robust loads read unconditionally and select the
 // out-of-bounds value instead of branching (key bit 1024). The crowd vertex shaders had ~400 such
 // branches around 16-bit vertex loads: their draws -9.6%, GPU time per frame -4% with these two
 // options in a paused crowd scene (A/B/A).
 [[nodiscard]] inline bool ShaderBranchlessFormattedLoads() {
-	return ShaderRobustLoads();
+	static const int8_t mode = ShaderEnvTriState("KYTY_ROBUST_FORMATTED_LOADS");
+	if (!g_shader_robust_buffer_access2.load(std::memory_order_relaxed)) return false;
+	return mode >= 0 ? (mode != 0) : Common::Experiments::Enabled(Common::Experiments::RobustLoads);
 }
 // Codegen option: experiment ExecBranches (key bit 2048). A guest VGPR write under a partial EXEC
 // selects the new value per lane; runs of lane-wise instructions under one EXEC value run in a
@@ -142,6 +180,20 @@ inline std::atomic<bool> g_shader_native_pkrtz {false};
 [[nodiscard]] inline bool ShaderBdaLoadGroups() {
 	return Common::Experiments::Enabled(Common::Experiments::BdaLoadGroups);
 }
+[[nodiscard]] inline bool ShaderBdaGroupCoalesce() {
+	static const bool enabled = [] {
+		const char* value = std::getenv("KYTY_BDA_GROUP_COALESCE");
+		return value != nullptr && value[0] == '1';
+	}();
+	return enabled && ShaderBdaLoadGroups();
+}
+[[nodiscard]] inline bool ShaderBdaGroupHelpers() {
+	static const bool enabled = [] {
+		const char* value = std::getenv("KYTY_BDA_GROUP_HELPERS");
+		return value != nullptr && value[0] == '1';
+	}();
+	return enabled && ShaderBdaLoadGroups();
+}
 // The device has VK_AMD_shader_early_and_late_fragment_tests (vulkanWindow sets it).
 inline std::atomic<bool> g_shader_early_late_tests {false};
 // The device enabled VK_KHR_shader_maximal_reconvergence (vulkanWindow, only with KYTY_MAXIMAL_RECONVERGENCE=1).
@@ -154,6 +206,13 @@ inline std::atomic<bool> g_shader_maximal_reconvergence {false};
 [[nodiscard]] inline bool ShaderEarlyLateFragmentTests() {
 	return g_shader_early_late_tests.load(std::memory_order_relaxed) &&
 	       Common::Experiments::Enabled(Common::Experiments::EarlyLateFragmentTests);
+}
+[[nodiscard]] inline bool ShaderPixelQuadHoist() {
+	static const bool enabled = [] {
+		const char* value = std::getenv("KYTY_PIXEL_QUAD_HOIST");
+		return value != nullptr && value[0] == '1';
+	}();
+	return enabled;
 }
 // Codegen option: experiment UndefVgprs (key bit 131072). A VGPR the hardware leaves uninitialized
 // read before any write on some path was 0 there: a value written in one branch and read after it
@@ -231,12 +290,22 @@ inline std::atomic<bool> g_shader_storage_align4 {false};
 	return g_shader_native_pkrtz.load(std::memory_order_relaxed) &&
 	       Common::Experiments::Enabled(Common::Experiments::NativeFract);
 }
-// Codegen option: experiment NativeF16Ops (key bit 33554432), AMD devices with native f16 and
-// native min/max: the f16 unary ops and min/max run as the host's f16 instructions (the guest's
-// own: v_rcp_f16, v_pk_max_f16, ...) instead of through f32 with NaN fix-ups.
+// NativeF16Ops (key bit 33554432) defaults to AMD. Other devices can opt in to the
+// portable unary operations when they support the guest's f16 execution modes.
 [[nodiscard]] inline bool ShaderNativeF16Ops() {
-	return ShaderNativeFp16() && ShaderNativeMinMax() && g_shader_native_pkrtz.load(std::memory_order_relaxed) &&
-	       Common::Experiments::Enabled(Common::Experiments::NativeF16Ops);
+	static const int8_t mode = []() -> int8_t {
+		const char* value = std::getenv("KYTY_NATIVE_F16_OPS");
+		const std::string_view setting = value == nullptr ? "" : value;
+		if (setting == "1") return 1;
+		if (setting == "0") return 0;
+		return -1;
+	}();
+	if (mode == 0 || !ShaderNativeFp16() ||
+	    !Common::Experiments::Enabled(Common::Experiments::NativeF16Ops)) return false;
+	if (g_shader_native_pkrtz.load(std::memory_order_relaxed)) return ShaderNativeMinMax();
+	constexpr uint32_t required = kNativeFp16DenormPreserve | kNativeFp16SignedZeroInfNan | kNativeFp16RoundTiesEven;
+	return mode == 1 && ShaderF16LaneViews() &&
+	       (g_shader_native_fp16_modes.load(std::memory_order_relaxed) & required) == required;
 }
 // Codegen option: experiment MovRelArrays (key bit 67108864), with MovRelBounds.
 [[nodiscard]] inline bool ShaderMovRelArrays() {
@@ -249,7 +318,7 @@ inline std::atomic<bool> g_shader_storage_align4 {false};
 [[nodiscard]] inline uint32_t ShaderFloatCodegenKey() {
 	return static_cast<uint32_t>(ShaderNativeFp16()) | (ShaderNativeMinMax() ? 2u : 0u) |
 	       (ShaderFusedMad() ? 4u : 0u) |
-	       (ShaderRobustLoads() ? (ShaderRobustLoadsKeepExec() ? 24u : 8u) : 0u) |
+	       (ShaderRobustWordLoads() ? (ShaderRobustLoadsKeepExec() ? 24u : 8u) : 0u) |
 	       (ShaderRobustConstReads() ? 32u : 0u) | (ShaderRobustStores() ? 64u : 0u) |
 	       (ShaderNativePkrtz() ? 128u : 0u) | (ShaderNativeF16Sdwa() ? 256u : 0u) |
 	       (ShaderRobustSpillLoads() ? 512u : 0u) | (ShaderBranchlessFormattedLoads() ? 1024u : 0u) |

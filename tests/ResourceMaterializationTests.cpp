@@ -1,5 +1,6 @@
 #include "graphics/shader/recompiler/ir/Serialize.h"
 #include "graphics/shader/recompiler/ir/ShaderIR.h"
+#include "common/experiments.h"
 #include "common/runtimeFlags.h"
 #include "graphics/shader/recompiler/ir/passes/ResourceMaterialization.h"
 #include "graphics/shader/recompiler/ir/passes/SrtWalker.h"
@@ -4034,6 +4035,274 @@ static int ProfilePlans(const char* directory, uint64_t iterations, bool compile
 }
 #endif
 
+void TestDirectCfConditionCacheAndCleanFromDirect() {
+  using namespace Libs::Graphics::ShaderRecompiler::IR;
+  using Libs::Graphics::ShaderRecompiler::CFG::TerminatorKind;
+  struct DirectOverrideGuard {
+    DirectOverrideGuard() { SetDirectSrtReadsOverride(1); }
+    ~DirectOverrideGuard() { SetDirectSrtReadsOverride(-1); }
+  } direct_guard;
+
+  const auto branch = [](Block &block, Block &target, Value condition = {}, Block *other = nullptr) {
+    block.terminator.kind = other ? TerminatorKind::ConditionalBranch : TerminatorKind::Branch;
+    block.terminator.true_block = &target;
+    block.terminator.false_block = other;
+    block.condition = condition;
+    block.AddBranch(&target);
+    if (other) block.AddBranch(other);
+  };
+
+  struct TableReader {
+    std::array<uint32_t, 4> words{0x111u, 0x222u, 0x333u, 0x444u};
+    uint32_t plain_calls = 0;
+    uint32_t strict_calls = 0;
+    bool fail_strict = false;
+  };
+  const auto read_plain = +[](void *userdata, uint64_t address, std::span<uint32_t> values) -> bool {
+    auto &state = *static_cast<TableReader *>(userdata);
+    if (address < 0x1000u || address + values.size() * 4u > 0x1010u) return false;
+    ++state.plain_calls;
+    std::copy_n(state.words.begin() + (address - 0x1000u) / 4u, values.size(), values.begin());
+    return true;
+  };
+  const auto read_strict = +[](void *userdata, uint64_t address, std::span<uint32_t> values) -> bool {
+    auto &state = *static_cast<TableReader *>(userdata);
+    if (state.fail_strict) return false;
+    if (address < 0x1000u || address + values.size() * 4u > 0x1010u) return false;
+    ++state.strict_calls;
+    std::copy_n(state.words.begin() + (address - 0x1000u) / 4u, values.size(), values.begin());
+    return true;
+  };
+
+  // Case 1: UndefU1 + uniform guard caches both undecided and decided outcomes with 0 recursive ops on hit.
+  {
+    Program program;
+    program.stage = Libs::Graphics::ShaderType::Compute;
+    program.user_data_count = 3;
+    program.srt_plan_complete = program.resource_tracking_complete = true;
+    for (uint32_t i = 0; i < 4; ++i) AddValueBlock(program);
+    auto &entry = *program.blocks[0];
+    auto &then_b = *program.blocks[1];
+    auto &else_b = *program.blocks[2];
+    auto &exit_b = *program.blocks[3];
+    program.memory_info.push_back({.kind = ResourceKind::ScalarAddress});
+    const auto table = Value(&entry.AppendNewInst(ValueOpcode::GetAddressResource,
+        {Value(&entry.AppendNewInst(ValueOpcode::GetUserData, {Value(ScalarReg(0))})),
+         Value(&entry.AppendNewInst(ValueOpcode::GetUserData, {Value(ScalarReg(1))}))}));
+    const auto flag = Value(&entry.AppendNewInst(ValueOpcode::GetUserData, {Value(ScalarReg(2))}));
+    const auto eq = Value(&entry.AppendNewInst(ValueOpcode::IEqual32, {flag, Value(1u)}));
+    const auto undef = Value(&entry.AppendNewInst(ValueOpcode::UndefU1));
+    const auto cond = Value(&entry.AppendNewInst(ValueOpcode::LogicalAnd, {undef, eq}));
+    const auto add_srt = [&](Block &block, uint32_t offset, uint32_t slot) -> Value {
+      auto &inst = block.AppendNewInst(ValueOpcode::LoadAddressU32, {table, Value(offset), Value(0u), Value(true)});
+      inst.SetFlags(MemoryFlags{.index = 0});
+      program.srt_reads.push_back({Value(&inst), slot});
+      block.AppendNewInst(ValueOpcode::ReadConst,
+                          {Value(&block.AppendNewInst(ValueOpcode::GetSrtResource)), Value(slot)});
+      return Value(&inst);
+    };
+    add_srt(then_b, 0u, 0u);
+    add_srt(else_b, 4u, 1u);
+    branch(entry, then_b, cond, &else_b);
+    branch(then_b, exit_b);
+    branch(else_b, exit_b);
+    exit_b.terminator.kind = TerminatorKind::Return;
+    auto plan = Extract(program);
+
+    TableReader reader;
+    std::array<uint32_t, 3> ud{0x1000u, 0u, 1u};
+    SrtEvaluationCounts counts{};
+    SrtRuntime runtime{
+        .user_data = ud,
+        .read_memory = read_plain,
+        .userdata = &reader,
+        .read_specialization_memory = read_strict,
+        .batch_reads = true,
+        .evaluation_counts = &counts,
+    };
+    const auto run_once = [&](std::vector<uint32_t> &flat) {
+      counts = {};
+      SrtRuntime clean_rt = runtime;
+      clean_rt.read_memory = runtime.read_specialization_memory;
+      SrtWalker clean(plan, clean_rt);
+      SrtWalker walker(plan, runtime, {}, &clean);
+      Check(walker.RefreshFlatBuffer(flat), "direct CF Undef refresh failed");
+    };
+    std::vector<uint32_t> flat;
+    run_once(flat);
+    Check(flat == std::vector<uint32_t>({0x111u, 0x222u}) && counts.recursive_ops > 0,
+          "UndefU1 && true did not evaluate undecided on first draw");
+    run_once(flat);
+    Check(flat == std::vector<uint32_t>({0x111u, 0x222u}) && counts.recursive_ops == 0,
+          "UndefU1 && true did not hit direct CF undecided cache");
+    ud[2] = 0u;
+    run_once(flat);
+    Check(flat == std::vector<uint32_t>({0u, 0x222u}) && counts.recursive_ops > 0,
+          "UndefU1 && false did not decide false when uniform input changed");
+    run_once(flat);
+    Check(flat == std::vector<uint32_t>({0u, 0x222u}) && counts.recursive_ops == 0,
+          "UndefU1 && false did not hit direct CF decided cache");
+  }
+
+  // Case 2: Phi in control_phi_predecessors caches via VisitedBlock leaves and updates when path changes.
+  {
+    Program program;
+    program.stage = Libs::Graphics::ShaderType::Compute;
+    program.user_data_count = 3;
+    program.srt_plan_complete = program.resource_tracking_complete = true;
+    for (uint32_t i = 0; i < 7; ++i) AddValueBlock(program);
+    auto &entry = *program.blocks[0];
+    auto &left = *program.blocks[1];
+    auto &right = *program.blocks[2];
+    auto &merge = *program.blocks[3];
+    auto &t_blk = *program.blocks[4];
+    auto &f_blk = *program.blocks[5];
+    auto &exit_b = *program.blocks[6];
+    program.memory_info.push_back({.kind = ResourceKind::ScalarAddress});
+    const auto table = Value(&entry.AppendNewInst(ValueOpcode::GetAddressResource,
+        {Value(&entry.AppendNewInst(ValueOpcode::GetUserData, {Value(ScalarReg(0))})),
+         Value(&entry.AppendNewInst(ValueOpcode::GetUserData, {Value(ScalarReg(1))}))}));
+    const auto flag = Value(&entry.AppendNewInst(ValueOpcode::GetUserData, {Value(ScalarReg(2))}));
+    const auto entry_cond = Value(&entry.AppendNewInst(ValueOpcode::IEqual32, {flag, Value(1u)}));
+    auto &phi = merge.AppendNewInst(ValueOpcode::Phi);
+    phi.SetFlags(Type::U1);
+    phi.AddPhiOperand(&left, Value(true));
+    phi.AddPhiOperand(&right, Value(false));
+    const auto add_srt = [&](Block &block, uint32_t offset, uint32_t slot) -> Value {
+      auto &inst = block.AppendNewInst(ValueOpcode::LoadAddressU32, {table, Value(offset), Value(0u), Value(true)});
+      inst.SetFlags(MemoryFlags{.index = 0});
+      program.srt_reads.push_back({Value(&inst), slot});
+      block.AppendNewInst(ValueOpcode::ReadConst,
+                          {Value(&block.AppendNewInst(ValueOpcode::GetSrtResource)), Value(slot)});
+      return Value(&inst);
+    };
+    add_srt(t_blk, 0u, 0u);
+    add_srt(f_blk, 4u, 1u);
+    branch(entry, left, entry_cond, &right);
+    branch(left, merge);
+    branch(right, merge);
+    branch(merge, t_blk, Value(&phi), &f_blk);
+    branch(t_blk, exit_b);
+    branch(f_blk, exit_b);
+    exit_b.terminator.kind = TerminatorKind::Return;
+    auto plan = Extract(program);
+
+    TableReader reader;
+    std::array<uint32_t, 3> ud{0x1000u, 0u, 1u};
+    SrtEvaluationCounts counts{};
+    SrtRuntime runtime{
+        .user_data = ud,
+        .read_memory = read_plain,
+        .userdata = &reader,
+        .read_specialization_memory = read_strict,
+        .batch_reads = true,
+        .evaluation_counts = &counts,
+    };
+    const auto run_once = [&](std::vector<uint32_t> &flat) {
+      counts = {};
+      SrtRuntime clean_rt = runtime;
+      clean_rt.read_memory = runtime.read_specialization_memory;
+      SrtWalker clean(plan, clean_rt);
+      SrtWalker walker(plan, runtime, {}, &clean);
+      Check(walker.RefreshFlatBuffer(flat), "direct CF Phi refresh failed");
+    };
+    std::vector<uint32_t> flat;
+    run_once(flat);
+    Check(flat == std::vector<uint32_t>({0x111u, 0u}) && counts.recursive_ops > 0,
+          "Phi direct CF did not take true branch on left path");
+    run_once(flat);
+    Check(flat == std::vector<uint32_t>({0x111u, 0u}) && counts.recursive_ops == 0,
+          "Phi direct CF did not hit cache on repeated left path");
+    ud[2] = 0u;
+    run_once(flat);
+    Check(flat == std::vector<uint32_t>({0u, 0x222u}) && counts.recursive_ops > 0,
+          "Phi direct CF did not switch to false branch on right path");
+    run_once(flat);
+    Check(flat == std::vector<uint32_t>({0u, 0x222u}) && counts.recursive_ops == 0,
+          "Phi direct CF did not hit cache on repeated right path");
+  }
+
+  // Case 3: CleanFromDirect seeds m_clean_evaluator for LoadAddressU32 direct reads, and a transient
+  // reader failure in RefreshDirectControlFlow never caches an undecided result.
+  {
+    Program program;
+    program.stage = Libs::Graphics::ShaderType::Compute;
+    program.user_data_count = 2;
+    program.srt_plan_complete = program.resource_tracking_complete = true;
+    for (uint32_t i = 0; i < 4; ++i) AddValueBlock(program);
+    auto &entry = *program.blocks[0];
+    auto &then_b = *program.blocks[1];
+    auto &else_b = *program.blocks[2];
+    auto &exit_b = *program.blocks[3];
+    program.memory_info.push_back({.kind = ResourceKind::ScalarAddress});
+    const auto table = Value(&entry.AppendNewInst(ValueOpcode::GetAddressResource,
+        {Value(&entry.AppendNewInst(ValueOpcode::GetUserData, {Value(ScalarReg(0))})),
+         Value(&entry.AppendNewInst(ValueOpcode::GetUserData, {Value(ScalarReg(1))}))}));
+    const auto add_srt = [&](Block &block, uint32_t offset, uint32_t slot) -> Value {
+      auto &inst = block.AppendNewInst(ValueOpcode::LoadAddressU32, {table, Value(offset), Value(0u), Value(true)});
+      inst.SetFlags(MemoryFlags{.index = 0});
+      program.srt_reads.push_back({Value(&inst), slot});
+      block.AppendNewInst(ValueOpcode::ReadConst,
+                          {Value(&block.AppendNewInst(ValueOpcode::GetSrtResource)), Value(slot)});
+      return Value(&inst);
+    };
+    const auto w0 = add_srt(entry, 0u, 0u);
+    add_srt(then_b, 4u, 1u);
+    add_srt(else_b, 8u, 2u);
+    const auto cond = Value(&entry.AppendNewInst(ValueOpcode::IEqual32, {w0, Value(0x111u)}));
+    branch(entry, then_b, cond, &else_b);
+    branch(then_b, exit_b);
+    branch(else_b, exit_b);
+    exit_b.terminator.kind = TerminatorKind::Return;
+    auto plan = Extract(program);
+
+    TableReader reader;
+    std::array<uint32_t, 2> ud{0x1000u, 0u};
+    SrtRuntime runtime{
+        .user_data = ud,
+        .read_memory = read_plain,
+        .userdata = &reader,
+        .read_specialization_memory = read_strict,
+        .batch_reads = true,
+    };
+    std::vector<uint32_t> flat;
+    const bool clean_from_direct = Common::Experiments::Enabled(Common::Experiments::CleanFromDirect);
+    if (clean_from_direct) {
+      SrtRuntime clean_rt = runtime;
+      clean_rt.read_memory = runtime.read_specialization_memory;
+      SrtWalker clean(plan, clean_rt);
+      SrtWalker walker(plan, runtime, {}, &clean);
+      Check(walker.RefreshFlatBuffer(flat) && flat == std::vector<uint32_t>({0x111u, 0x222u, 0u}),
+            "CleanFromDirect LoadAddressU32 refresh failed");
+      uint32_t word = 0;
+      Check(clean.Evaluate(plan.srt_reads[0].value, word) && word == 0x111u && reader.strict_calls == 0,
+            "CleanFromDirect failed to seed m_clean_evaluator for LoadAddressU32");
+    } else {
+      reader.fail_strict = true;
+      {
+        SrtRuntime clean_rt = runtime;
+        clean_rt.read_memory = runtime.read_specialization_memory;
+        SrtWalker clean(plan, clean_rt);
+        SrtWalker walker(plan, runtime, {}, &clean);
+        Check(walker.RefreshFlatBuffer(flat) && flat == std::vector<uint32_t>({0x111u, 0x222u, 0x333u}),
+              "failed strict read did not take both paths");
+        Check(!plan.direct_cf_conditions[0].has_last,
+              "transient strict read failure was wrongly cached in DirectCfCondition");
+      }
+      reader.fail_strict = false;
+      {
+        SrtRuntime clean_rt = runtime;
+        clean_rt.read_memory = runtime.read_specialization_memory;
+        SrtWalker clean(plan, clean_rt);
+        SrtWalker walker(plan, runtime, {}, &clean);
+        Check(walker.RefreshFlatBuffer(flat) && flat == std::vector<uint32_t>({0x111u, 0x222u, 0u}) &&
+                  plan.direct_cf_conditions[0].has_last && plan.direct_cf_conditions[0].last_decided,
+              "DirectCfCondition did not recover after transient strict read failure");
+      }
+    }
+  }
+}
+
 int main(int argc, char **argv) {
   Common::RuntimeFlags::Refresh(true);
   // The legacy cases assert exact reader-call counts; the compiled executor merges adjacent loads.
@@ -4160,6 +4429,7 @@ int main(int argc, char **argv) {
   for (const bool atomic64 : {false, true}) TestUnreachedImageIgnoresSharedDescriptor(atomic64);
   for (const bool mixed : {false, true}) TestIndirectImageSamplerClasses(mixed);
   TestShaderCacheRecords();
+  TestDirectCfConditionCacheAndCleanFromDirect();
   std::puts("ResourceMaterializationTests: all cases passed");
   return 0;
 }

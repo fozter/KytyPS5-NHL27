@@ -12711,7 +12711,8 @@ void TestNewShaderRecompilerStageInputInfo() {
 void TestSportsPixelQuad() {
   const uint32_t shader[] = {
       EncodeVop1(0x01, 1, 250), EncodeVop1Dpp(0, 0x1b),
-      EncodeExp0(0x00, 0x1), EncodeExp1(1, 0, 0, 0), EncodeSopp(0x01),
+      EncodeVop1(0x01, 2, 250), EncodeVop1Dpp(1, 0xb1),
+      EncodeExp0(0x00, 0x1), EncodeExp1(2, 0, 0, 0), EncodeSopp(0x01),
   };
   ShaderPixelInputInfo pixel{};
   pixel.ps_pos_x = true;
@@ -12731,7 +12732,14 @@ void TestSportsPixelQuad() {
       if ((result.spirv[word] & 0xffffu) == spv::OpGroupNonUniformQuadBroadcast) ++quads;
       word += count;
     }
-    Check(enabled ? quads >= 4 : quads == 0, "pixel quad path not controlled by static state");
+    Check(enabled ? quads >= 8 : quads == 0, "pixel quad path not controlled by static state");
+    const auto position_floors = SpirvExtInstCount(result.spirv, GLSLstd450Floor);
+    if (enabled && !ShaderPixelQuadHoist()) {
+      Check(position_floors >= 4u, "the baseline must exercise repeated quad-coordinate calculations");
+    } else {
+      Check(position_floors == (enabled ? 2u : 0u),
+            "DPP instructions must share one pair of fragment-coordinate calculations");
+    }
     const auto key = MakeStageStaticKey(pixel);
     if (!enabled) previous_key = key;
     else Check(previous_key != key, "pixel quad mode aliases old shader permutations");

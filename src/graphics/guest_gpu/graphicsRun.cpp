@@ -28,6 +28,7 @@
 #include "graphics/presentation/window.h"
 #include "graphics/shader/shader.h"
 #include "kernel/memory.h"
+#include "kernel/pthread.h"
 #include "libs/errno.h"
 
 #include <algorithm>
@@ -53,6 +54,8 @@
 namespace Libs::Graphics {
 
 static thread_local CommandProcessor* g_current_processor = nullptr;
+static thread_local uint64_t t_cp_queue_full = 0;
+static thread_local uint64_t t_cp_queue_wait_ns = 0;
 static thread_local Pm4Execution*     g_current_execution = nullptr;
 static thread_local bool              g_gpu_thread        = false;
 // Execution thread: the operation being executed (see GuestGpu::CurrentExecOp).
@@ -389,7 +392,17 @@ CommandProcessor& GuestGpu::GetProcessor(uint32_t queue_id) {
 uint64_t GuestGpu::EmitOperation(GpuOperation&& operation) {
 	const auto sequence = ++m_emitted;
 	operation.sequence  = sequence;
-	m_operations.Push(std::move(operation));
+	if (StageStats::Enabled()) {
+		if (!m_operations.TryPush(operation)) {
+			const auto start = std::chrono::steady_clock::now();
+			m_operations.Push(std::move(operation));
+			++t_cp_queue_full;
+			t_cp_queue_wait_ns += static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+			    std::chrono::steady_clock::now() - start).count());
+		}
+	} else {
+		m_operations.Push(std::move(operation));
+	}
 	return sequence;
 }
 
@@ -650,6 +663,39 @@ bool GuestGpu::TryReadProtectedForCp(uint64_t address, void* value, size_t size)
 // CommandProcessor::BufferFlush() requests by site (KYTY_DBG_STAGE_STATS).
 static std::array<std::atomic<uint64_t>, static_cast<size_t>(CommandProcessor::FlushSite::Count)> g_buffer_flush_emits {};
 
+struct SnapshotReuseStats {
+	uint64_t reuses = 0;
+	uint64_t pending = 0;
+	uint64_t wait_ns = 0;
+	uint64_t max_wait_ns = 0;
+	uint64_t target_lag_sum = 0;
+	uint64_t max_target_lag = 0;
+};
+static thread_local std::array<SnapshotReuseStats, 3> t_snapshot_reuse_stats {};
+
+static void PrintSnapshotReuseStats() {
+	static thread_local auto last = std::chrono::steady_clock::now();
+	const auto now = std::chrono::steady_clock::now();
+	if (now - last < std::chrono::seconds(5)) {
+		return;
+	}
+	const auto window_us = std::chrono::duration_cast<std::chrono::microseconds>(now - last).count();
+	const auto guest_us = LibKernel::KernelGetProcessTime();
+	last = now;
+	constexpr std::array names {"context", "user-config", "shader"};
+	for (size_t i = 0; i < names.size(); i++) {
+		const auto& stats = t_snapshot_reuse_stats[i];
+		fmt::print("NHL27SNAPWAIT: guest_us={} window_us={} ring={} reuses={} pending={} wait_ns={} max_wait_ns={} "
+		           "target_lag_sum={} max_target_lag={}\n",
+		           guest_us, window_us, names[i], stats.reuses, stats.pending, stats.wait_ns, stats.max_wait_ns,
+		           stats.target_lag_sum, stats.max_target_lag);
+	}
+	t_snapshot_reuse_stats = {};
+	fmt::print("NHL27CPQUEUE: guest_us={} window_us={} full={} wait_ns={}\n", guest_us, window_us,
+	           std::exchange(t_cp_queue_full, 0), std::exchange(t_cp_queue_wait_ns, 0));
+	std::fflush(stdout);
+}
+
 // KYTY_DBG_STAGE_STATS: every 5 s (checked when the execution thread runs out of operations).
 static void PrintStageStats() {
 	static auto     last       = std::chrono::steady_clock::now();
@@ -672,13 +718,15 @@ static void PrintStageStats() {
 	last_items           = ops;
 	const double   busy  = 1000.0 - ms[StageStats::ExecIdle];
 	std::printf("NHL27STALLS mask=%llu ops/s=%.0f exec busy=%.1f idle=%.1f lock=%.1f ms/s busy/op=%.2f us"
-	            " (%.2f us without lock waits) | resolve lock=%.1f queue-full=%.1f idle=%.1f busy=%.1f ms/s\n",
+	            " (%.2f us without lock waits) | resolve lock=%.1f queue-full=%.1f idle=%.1f busy=%.1f ms/s"
+	            " guest_us=%llu window_us=%.0f\n",
 	            static_cast<unsigned long long>(Common::Experiments::Mask()), static_cast<double>(items) / seconds, busy,
 	            ms[StageStats::ExecIdle], ms[StageStats::ExecProgramLock],
 	            items != 0 ? busy * 1e3 * seconds / static_cast<double>(items) : 0.0,
 	            items != 0 ? (busy - ms[StageStats::ExecProgramLock]) * 1e3 * seconds / static_cast<double>(items) : 0.0,
 	            ms[StageStats::ResolveProgramLock], ms[StageStats::ResolveQueueFull], ms[StageStats::ResolveIdle],
-	            1000.0 - ms[StageStats::ResolveQueueFull] - ms[StageStats::ResolveIdle]);
+	            1000.0 - ms[StageStats::ResolveQueueFull] - ms[StageStats::ResolveIdle],
+	            static_cast<unsigned long long>(LibKernel::KernelGetProcessTime()), seconds * 1e6);
 	std::printf("NHL27EXECIDLE ms/s: resolve=%.1f draw-slot=%.1f dispatch-slot=%.1f (after flips %.1f) cp-busy=%.1f "
 	            "no-submission=%.1f blocked=%.1f cp-decision-wait=%.1f cp-other-wait=%.1f | bda syncs/s=%.0f flushes/s=%.0f (callbacks %.0f batch %.0f guest-reads %.0f flips %.0f)"
 	            " | asked by other %.0f submission %.0f interrupt %.0f suspend %.0f split %.0f\n",
@@ -1351,22 +1399,45 @@ template <typename T>
 const T* CommandProcessor::Snapshot(SnapshotRing<T>& ring, const T& live, bool& dirty,
                                     uint64_t sequence, uint64_t* id) {
 	static_assert(std::is_trivially_copyable_v<T>);
-	if (dirty || ring.current == SnapshotRing<T>::Size) {
+	const size_t capacity = std::is_same_v<T, HW::Shader> ? m_pipeline->m_shader_snapshot_capacity : SnapshotRing<T>::Size;
+	if (dirty || ring.slots == nullptr) {
 		if (ring.slots == nullptr) {
-			ring.slots = std::make_unique<typename SnapshotRing<T>::Slot[]>(SnapshotRing<T>::Size);
-			ring.last_use = std::make_unique<uint64_t[]>(SnapshotRing<T>::Size);
+			ring.slots = std::make_unique<typename SnapshotRing<T>::Slot[]>(capacity);
+			ring.last_use = std::make_unique<uint64_t[]>(capacity);
 		}
 		auto& slot = ring.slots[ring.next];
 		// The execution thread publishes the sequence of an operation after it stops reading the
 		// operation's snapshots; the wait acquires that.
 		{
 			StageStats::CpStateScope state(StageStats::CpState::WaitOther);
-			m_pipeline->WaitForExecution(ring.last_use[ring.next]);
+			static_assert(std::is_same_v<T, HW::Context> || std::is_same_v<T, HW::UserConfig> || std::is_same_v<T, HW::Shader>);
+			constexpr size_t index = std::is_same_v<T, HW::Context> ? 0 : std::is_same_v<T, HW::UserConfig> ? 1 : 2;
+			const uint64_t target = ring.last_use[ring.next];
+			uint64_t lag = 0;
+			if (StageStats::Enabled() && target != 0) {
+				++t_snapshot_reuse_stats[index].reuses;
+				const uint64_t completed = m_pipeline->m_executed.Load();
+				if (completed < target) {
+					lag = target - completed;
+				}
+			}
+			const auto start = lag != 0 ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point {};
+			m_pipeline->WaitForExecution(target);
+			if (lag != 0) {
+				auto& stats = t_snapshot_reuse_stats[index];
+				const auto ns = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+				    std::chrono::steady_clock::now() - start).count());
+				++stats.pending;
+				stats.wait_ns += ns;
+				stats.max_wait_ns = std::max(stats.max_wait_ns, ns);
+				stats.target_lag_sum += lag;
+				stats.max_target_lag = std::max(stats.max_target_lag, lag);
+			}
 		}
 		slot.value   = live;
 		slot.id      = s_snapshot_ids.fetch_add(1, std::memory_order_relaxed) + 1;
 		ring.current = ring.next;
-		ring.next    = (ring.next + 1) % SnapshotRing<T>::Size;
+		ring.next    = (ring.next + 1) & (capacity - 1);
 		dirty        = false;
 	}
 	// The operation built from this state is the next one the command processor emits.
@@ -2193,6 +2264,28 @@ struct QueueTimeScope {
 };
 } // namespace
 
+void GuestGpu::RefreshShaderSnapshotCapacity() {
+	const size_t capacity = Common::RuntimeFlags::Current().shader_snapshot_1024
+	                            ? 1024 : CommandProcessor::SnapshotRing<HW::Shader>::Size;
+	const auto previous = m_shader_snapshot_capacity;
+	if (capacity == previous) return;
+
+	const auto sequence = m_emitted;
+	if (previous != 0) {
+		WaitForExecution(sequence);
+		m_gfx_cp->m_sh_ctx_snapshots = {};
+		for (auto& cp: m_compute_cp) {
+			if (cp != nullptr) cp->m_sh_ctx_snapshots = {};
+		}
+	}
+	m_shader_snapshot_capacity = capacity;
+	fmt::print("NHL27SNAPSLOTS: shader={} context={} user-config={} previous={} drained_through={} guest_us={}\n",
+	           capacity, CommandProcessor::SnapshotRing<HW::Context>::Size,
+	           CommandProcessor::SnapshotRing<HW::UserConfig>::Size, previous, sequence,
+	           LibKernel::KernelGetProcessTime());
+	std::fflush(stdout);
+}
+
 void GuestGpu::ThreadRun(void* data) {
 	auto* gpu = static_cast<GuestGpu*>(data);
 	EXIT_IF(gpu == nullptr);
@@ -2214,6 +2307,12 @@ void GuestGpu::ThreadRun(void* data) {
 	bool                                                  spin_blocked = false;
 
 	for (;;) {
+		if (gpu->m_pipelined) {
+			gpu->RefreshShaderSnapshotCapacity();
+			if (StageStats::Enabled()) {
+				PrintSnapshotReuseStats();
+			}
+		}
 		Submission                   submission;
 		Common::UniqueFunction<void> command;
 		bool                         has_submission = false;

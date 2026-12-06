@@ -81,16 +81,22 @@ public:
 private:
 	static constexpr uint64_t StrictCheckBytes = 64;
 	struct Entry {
-		uint64_t address = 0;
-		uint32_t size    = 0;
-		uint32_t offset  = 0;
-		bool     strict  = false;
+		uint64_t address   = 0;
+		uint32_t size      = 0;
+		uint32_t offset    = 0;
+		bool     strict    = false;
 		// The bytes may have been GPU-dirty when read (read-protected page, pending download):
 		// always checked.
-		bool unsafe = false;
+		bool     unsafe    = false;
 		// The first entry of a clean run (consecutive single-page entries on one page, neither
 		// strict nor possibly GPU-owned): the run's length; 0 for the other entries.
 		uint32_t run_count = 0;
+
+		Entry() = default;
+		Entry(uint64_t address_, uint32_t size_, uint32_t offset_, bool strict_, bool unsafe_,
+		      uint32_t run_count_) noexcept
+		    : address(address_), size(size_), offset(offset_), strict(strict_), unsafe(unsafe_),
+		      run_count(run_count_) {}
 	};
 	std::vector<Entry>   m_entries;
 	// The clean run the last entry extends (StillValid checks a clean run with one lookup).
@@ -233,6 +239,9 @@ struct ShaderModule {
 	std::vector<RectListParameter>               rect_parameters;
 	// Indirect mesh draw: a task shader reads the records and launches the groups.
 	bool                                         mesh_task = false;
+	bool                                         lds_barrier_test = false;
+	std::vector<uint32_t>                        lds_subgroup_spirv;
+	std::vector<uint32_t>                        lane_demand_spirv;
 };
 
 // A draw's depth target and its first color_count color targets.
@@ -303,6 +312,8 @@ public:
 	struct Pipeline {
 		vk::PipelineLayout      pipeline_layout       = nullptr;
 		vk::Pipeline            pipeline              = nullptr;
+		vk::Pipeline            lds_subgroup_pipeline = nullptr;
+		vk::Pipeline            lane_demand_pipeline  = nullptr;
 		vk::DescriptorSetLayout descriptor_set_layout = nullptr;
 		// The push constant range's stages, which every update names.
 		vk::ShaderStageFlags    push_stages;
@@ -512,6 +523,8 @@ private:
 std::filesystem::path ShaderStorePath();
 // Host capabilities that change the emitted SPIR-V.
 ShaderRecompiler::Spirv::Profile SpirvProfile(const GraphicContext& graphics);
+void CompilePipelineModule(const GraphicContext& graphics, ShaderModule& module,
+                           std::span<const uint32_t> spirv);
 
 // Stages are indexed like GraphicsPipelineKey::stage_ids.
 void CreatePipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline& pipeline,

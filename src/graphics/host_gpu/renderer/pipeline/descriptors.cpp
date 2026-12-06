@@ -1775,7 +1775,58 @@ void RenderExecutor::RebindBuffers(PreparedBindings& prepared) {
 	prepared.buffers.resize(layout.descriptor_counts[static_cast<size_t>(BindingKind::Buffers)]);
 	std::fill(prepared.shader_data.begin() + layout.memory_offset_dword,
 	          prepared.shader_data.end(), 0);
-	auto pack_memory_offset = [&](uint32_t index, uint32_t offset, uint64_t size) {
+	// NVIDIA Ampere reports robustStorageBufferAccessSizeAlignment == 1 yet still loads/stores all
+	// 4 (or 2) bytes of a partial tail word when VkDescriptorBufferInfo.range is not a multiple of
+	// the element size, whereas software bounds checks floor access.length by element size. Floor
+	// each bound descriptor range to the shader's minimum buffer element size (keeping unfloored
+	// ranges in the shared memos so narrower-element shaders sharing the same range stay exact).
+	static const bool align_robust_range = [] {
+		const char* value = std::getenv("KYTY_ROBUST_ALIGN_RANGE");
+		return value == nullptr || value[0] != '0';
+	}();
+	static const bool audit_robust_range = [] {
+		const char* value = std::getenv("KYTY_DBG_RBA_AUDIT");
+		return value != nullptr && value[0] == '1';
+	}();
+	const uint64_t range_align = program.info.buffer_u8 ? 1u : (program.info.buffer_u16 ? 2u : 4u);
+	const uint64_t range_mask  = range_align - 1u;
+	auto assign_buffer = [&](uint32_t index, const vk::DescriptorBufferInfo& raw_info,
+	                         uint32_t offset, uint64_t size) {
+		vk::DescriptorBufferInfo bound = raw_info;
+		if (align_robust_range && range_mask != 0u && bound.buffer != nullptr &&
+		    bound.range != vk::WholeSize && (bound.range & range_mask) != 0u) {
+			const uint64_t floored = bound.range & ~range_mask;
+			if (floored == 0u) {
+				bound = {nullptr, 0, vk::WholeSize};
+			} else {
+				bound.range = floored;
+			}
+		}
+		prepared.buffers[index] = bound;
+		if (audit_robust_range && raw_info.buffer != nullptr && raw_info.range != vk::WholeSize) {
+			const bool odd_range = (raw_info.range & 3u) != 0u;
+			const bool odd_adj   = (offset & 3u) != 0u;
+			const bool huge      = raw_info.range >= (uint64_t {1} << 30u);
+			if (odd_range || odd_adj || huge) {
+				static std::mutex              audit_mutex;
+				static std::unordered_set<uint64_t> seen;
+				const uint64_t key = program.shader_hash ^ (uint64_t {index} * 0x9e3779b97f4a7c15ull) ^
+				                     ((raw_info.range & 3u) << 56u) ^ (uint64_t {odd_adj} << 58u) ^
+				                     (uint64_t {huge} << 59u);
+				std::lock_guard lock(audit_mutex);
+				if (seen.insert(key).second) {
+					std::printf("NHL27RBAAUDIT stage=%u shader=0x%016" PRIx64
+					            " slot=%u raw_range=0x%" PRIx64 " bound_range=0x%" PRIx64
+					            " size=0x%" PRIx64 " adj=%u u8=%d u16=%d align=%llu\n",
+					            static_cast<unsigned>(program.stage), program.shader_hash, index,
+					            static_cast<uint64_t>(raw_info.range),
+					            static_cast<uint64_t>(bound.range), size, offset,
+					            program.info.buffer_u8 ? 1 : 0, program.info.buffer_u16 ? 1 : 0,
+					            static_cast<unsigned long long>(range_align));
+					std::fflush(stdout);
+				}
+			}
+		}
 		const auto dword = layout.memory_offset_dword + index / 4u;
 		const auto shift = (index % 4u) * 8u;
 		prepared.shader_data[dword] |= offset << shift;
@@ -1815,8 +1866,7 @@ void RenderExecutor::RebindBuffers(PreparedBindings& prepared) {
 			    return cache.PlainReadHolds(*memo.buffer, source.address, source.size, memo.cpu_generation,
 			                                memo.registration, memo.touched);
 		    })) {
-			prepared.buffers[index] = memo.info;
-			pack_memory_offset(index, memo.buffer_offset, source.size);
+			assign_buffer(index, memo.info, memo.buffer_offset, source.size);
 			FrameBreakdown::VAdd(FrameBreakdown::g_counters.slot_hit[0]);
 			ExecRegions::NoteOp(ExecRegions::BufferMemoHits);
 			ExecRegions::InOp(ExecRegions::BuffersMemo, ExecRegions::DBufPlain);
@@ -1827,8 +1877,7 @@ void RenderExecutor::RebindBuffers(PreparedBindings& prepared) {
 		    cache.WrittenBindHolds(*memo.buffer, source.address, source.size, memo.ranges_version,
 		                           memo.registration)) {
 			m_context.GetTextureCache().InvalidateMemoryFromGPU(source.address, source.size);
-			prepared.buffers[index] = memo.info;
-			pack_memory_offset(index, memo.buffer_offset, source.size);
+			assign_buffer(index, memo.info, memo.buffer_offset, source.size);
 			FrameBreakdown::VAdd(FrameBreakdown::g_counters.slot_hit[1]);
 			ExecRegions::NoteOp(ExecRegions::BufferMemoHits);
 			ExecRegions::InOp(ExecRegions::BuffersMemo, ExecRegions::DBufWritten);
@@ -1838,8 +1887,7 @@ void RenderExecutor::RebindBuffers(PreparedBindings& prepared) {
 		    memo.size == source.size &&
 		    cache.TexelReadHolds(*memo.buffer, source.address, source.size, memo.cpu_generation,
 		                         memo.registration, memo.image_version, memo.touched)) {
-			prepared.buffers[index] = memo.info;
-			pack_memory_offset(index, memo.buffer_offset, source.size);
+			assign_buffer(index, memo.info, memo.buffer_offset, source.size);
 			FrameBreakdown::VAdd(FrameBreakdown::g_counters.slot_hit[2]);
 			ExecRegions::NoteOp(ExecRegions::BufferMemoHits);
 			ExecRegions::InOp(ExecRegions::BuffersMemo, ExecRegions::DBufTexel);
@@ -1860,8 +1908,7 @@ void RenderExecutor::RebindBuffers(PreparedBindings& prepared) {
 			                                       global.registration, global.image_version, global.touched);
 			if (holds) {
 				if (kind == 2) m_context.GetTextureCache().InvalidateMemoryFromGPU(source.address, source.size);
-				prepared.buffers[index] = global.info;
-				pack_memory_offset(index, global.buffer_offset, source.size);
+				assign_buffer(index, global.info, global.buffer_offset, source.size);
 				memo = global;
 				FrameBreakdown::VAdd(FrameBreakdown::g_counters.slot_global_hit[kind - 1]);
 				ExecRegions::NoteOp(ExecRegions::BufferGlobalHits);
@@ -1898,8 +1945,8 @@ void RenderExecutor::RebindBuffers(PreparedBindings& prepared) {
 		const auto registration  = cache.RegistrationGeneration();
 		const auto image_version = texel ? cache.TexelImageVersion(source.address) : 0;
 		Buffer*    obtained      = nullptr;
-		prepared.buffers[index]  = NativeStorageBuffer(m_context, source, resource, buffer_offset, &obtained);
-		pack_memory_offset(index, buffer_offset, source.size);
+		const auto raw_info      = NativeStorageBuffer(m_context, source, resource, buffer_offset, &obtained);
+		assign_buffer(index, raw_info, buffer_offset, source.size);
 		if ((plain || written || texel) && obtained != nullptr && !cache.IsStreamBuffer(obtained) &&
 		    registration == cache.RegistrationGeneration() &&
 		    (!texel || (image_version == cache.TexelImageVersion(source.address) &&
@@ -1912,7 +1959,7 @@ void RenderExecutor::RebindBuffers(PreparedBindings& prepared) {
 			        .ranges_version = cache.GpuRangesVersion(),
 			        .written        = written,
 			        .image_version  = image_version,
-			        .info           = prepared.buffers[index],
+			        .info           = raw_info,
 			        .buffer_offset  = buffer_offset};
 			bind_memo = {memo, kind};
 		} else {
@@ -2423,7 +2470,7 @@ void RenderExecutor::CommitBindings(CommandBuffer&                     buffer,
 		for (auto mask = program.bindings.descriptor_mask; mask != 0; mask &= mask - 1) {
 			const auto index = std::countr_zero(mask);
 			const auto kind = static_cast<BindingKind>(index);
-			vk::WriteDescriptorSet write {};
+			auto& write = m_descriptor_writes.emplace_back();
 			write.dstBinding = ShaderRecompiler::IR::NativeBinding(program.stage, kind);
 			write.descriptorType = NativeDescriptorType(kind);
 			write.descriptorCount = program.bindings.descriptor_counts[index];
@@ -2475,7 +2522,6 @@ void RenderExecutor::CommitBindings(CommandBuffer&                     buffer,
 			if (image_cursor != image_start) {
 				write.pImageInfo = m_descriptor_images.data() + image_start;
 			}
-			m_descriptor_writes.push_back(write);
 		}
 		for (uint32_t i = 0; i < program.info.images.size(); ++i) {
 			const auto& resource = program.info.images[i];

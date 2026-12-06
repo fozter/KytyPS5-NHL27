@@ -18,6 +18,7 @@
 #include "graphics/host_gpu/renderer/renderTarget.h"
 #include "graphics/host_gpu/vulkanCommon.h"
 #include "graphics/shader/recompiler/BufferFormat.h"
+#include "graphics/shader/recompiler/backend/spirv/spirvHalfLanes.h"
 #include "graphics/shader/recompiler/ir/ShaderIR.h"
 #include "graphics/shader/rectListShader.h"
 #include "graphics/shader/shader.h"
@@ -25,6 +26,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cstdio>
+#include <cstdlib>
 #include <array>
 
 #include <bit>
@@ -34,8 +36,79 @@
 #include <limits>
 #include <span>
 #include <vector>
+#include <xxhash.h>
 
 namespace Libs::Graphics {
+
+static void PrepareLaneDemandVariant(ShaderModule& module, std::span<const uint32_t> spirv) {
+	struct Target {
+		uint64_t shader;
+		uint64_t original;
+		uint64_t optimized;
+		uint32_t replacements;
+		bool faster_in_replay;
+	};
+	constexpr std::array targets {
+	    Target {0xfb39f5b52977394c, 0xecb0bb5741ed2613, 0x15445f2df213a904, 338, true},
+	    Target {0x21dfe29550e398a0, 0x84d6efba44664e1b, 0xac7a91210f0aed51, 1304, true},
+	    Target {0x546f109cba124599, 0x2c26c6113625fd74, 0xfa6216d5995ccd19, 305, false}};
+	static const bool fast_only = [] {
+		const char* value = std::getenv("KYTY_DBG_LANE_DEMAND_FAST_ONLY");
+		return value != nullptr && std::strcmp(value, "1") == 0;
+	}();
+	const auto target = std::ranges::find(targets, module.info.shader_hash, &Target::shader);
+	if (target == targets.end() || (fast_only && !target->faster_in_replay) ||
+	    XXH3_64bits(spirv.data(), spirv.size_bytes()) != target->original) {
+		return;
+	}
+	std::vector<uint32_t> variant(spirv.begin(), spirv.end());
+	const auto replaced = ShaderRecompiler::Spirv::RewriteLaneDemand(variant);
+	if (replaced != target->replacements ||
+	    XXH3_64bits(variant.data(), variant.size() * sizeof(uint32_t)) != target->optimized) {
+		EXIT("Lane-demand A/B rewrite differs from the validated module");
+	}
+	module.lane_demand_spirv = std::move(variant);
+	std::printf("NHL27LANEAB: shader=%016llx replaced=%u\n",
+	            static_cast<unsigned long long>(target->shader), replaced);
+	std::fflush(stdout);
+}
+
+void CompilePipelineModule(const GraphicContext& graphics, ShaderModule& module,
+                           std::span<const uint32_t> spirv) {
+	if (graphics.lane_demand_ab_enabled && module.info.stage == ShaderType::Compute) {
+		PrepareLaneDemandVariant(module, spirv);
+	}
+	constexpr uint64_t ShaderHash = 0xfb39f5b52977394c;
+	constexpr uint64_t ModuleHash = 0xecb0bb5741ed2613;
+	const auto test = graphics.single_subgroup_lds_test;
+	if (test == SingleSubgroupLdsTest::Off || module.info.stage != ShaderType::Compute ||
+	    module.info.shader_hash != ShaderHash) {
+		module.module = CompileSPV(spirv, graphics.device);
+		return;
+	}
+	if (spirv.size_bytes() != 376580 || XXH3_64bits(spirv.data(), spirv.size_bytes()) != ModuleHash) {
+		std::printf("NHL27LDSAB: target module differs from the measured module, scope unchanged\n");
+		std::fflush(stdout);
+		module.module = CompileSPV(spirv, graphics.device);
+		return;
+	}
+
+	module.lds_barrier_test = true;
+	if (test != SingleSubgroupLdsTest::Workgroup) {
+		// In this module ID 34 is the existing Subgroup scope constant. Change only the execution
+		// scope operands of the two barriers. Pipeline creation requires one full 32-lane subgroup.
+		constexpr uint32_t SubgroupScopeId = 34;
+		std::vector<uint32_t> variant(spirv.begin(), spirv.end());
+		variant[35004] = SubgroupScopeId;
+		variant[83638] = SubgroupScopeId;
+		if (test == SingleSubgroupLdsTest::Subgroup) {
+			module.module = CompileSPV(variant, graphics.device);
+			return;
+		}
+		module.lds_subgroup_spirv = std::move(variant);
+	}
+	module.module = CompileSPV(spirv, graphics.device);
+}
 
 static vk::BlendFactor GetBlendFactor(uint32_t factor) {
 	switch (static_cast<Prospero::BlendFactor>(factor)) {
@@ -597,6 +670,9 @@ void CreatePipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline& p
 		comp_subgroup_size.requiredSubgroupSize = wave_size;
 		comp_shader_stage_info.pNext            = &comp_subgroup_size;
 	}
+	if (module.lds_barrier_test) {
+		comp_shader_stage_info.flags |= vk::PipelineShaderStageCreateFlagBits::eRequireFullSubgroups;
+	}
 
 	std::vector<vk::DescriptorSetLayoutBinding> descriptor_bindings;
 	AddLayoutBindings(descriptor_bindings, module.info, vk::ShaderStageFlagBits::eCompute);
@@ -638,6 +714,36 @@ void CreatePipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline& p
 		}
 	}
 	EXIT_NOT_IMPLEMENTED(result != vk::Result::eSuccess);
+
+	if (module.lds_barrier_test) {
+		std::printf("NHL27LDSAB: shader=fb39f5b52977394c scope=%s full_subgroup=32 barriers=2\n",
+		            graphics.single_subgroup_lds_test == SingleSubgroupLdsTest::Subgroup
+		                ? "subgroup" : "workgroup");
+		std::fflush(stdout);
+	}
+	const auto create_variant = [&](std::span<const uint32_t> spirv, vk::Pipeline& variant,
+	                                const char* kind) {
+		const auto shader = CompileSPV(spirv, graphics.device);
+		info.stage.module = shader;
+		const auto result = graphics.device.createComputePipelines(
+		    stats ? nullptr : driver_cache, 1, &info, nullptr, &variant);
+		graphics.device.destroyShaderModule(shader, nullptr);
+		RequireVulkanSuccess(result, kind);
+		if (stats) {
+			ReportPipelineStats(graphics, variant, kind, stats_cs, 0);
+		}
+	};
+	if (!module.lds_subgroup_spirv.empty()) {
+		create_variant(module.lds_subgroup_spirv, pipeline.lds_subgroup_pipeline, "cs-subgroup");
+		std::puts("NHL27LDSAB: shader=fb39f5b52977394c scope=subgroup full_subgroup=32 barriers=2");
+		std::fflush(stdout);
+	}
+	if (!module.lane_demand_spirv.empty()) {
+		create_variant(module.lane_demand_spirv, pipeline.lane_demand_pipeline, "cs-lane-demand");
+		std::printf("NHL27LANEAB: shader=%016llx pipelines=control,lane-demand\n",
+		            static_cast<unsigned long long>(stats_cs));
+		std::fflush(stdout);
+	}
 }
 
 } // namespace Libs::Graphics

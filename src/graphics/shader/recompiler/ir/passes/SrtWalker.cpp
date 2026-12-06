@@ -2046,28 +2046,40 @@ bool SrtWalker::IsSourceActive(uint32_t source) const {
 }
 
 bool SrtWalker::IsImageActive(uint32_t image) const {
-	return m_active_images.empty() ||
-	       (image < m_active_images.size() && m_active_images[image] != 0u);
+	return m_program.active_images.empty() ||
+	       (image < m_program.active_images.size() && m_program.active_images[image] != 0u);
 }
 
 void SrtWalker::InitActiveImages() {
-	if (std::ranges::none_of(m_program.control_flow, [](const ResourceBlock& block) {
-		    return !block.images.empty();
-		})) {
-		m_active_images.clear();
-		return;
-	}
-	m_active_images.assign(m_program.info.images.size(), 1u);
-	for (const auto& block: m_program.control_flow) {
-		for (const auto image: block.images) {
-			if (image < m_active_images.size()) m_active_images[image] = 0u;
+	if (m_program.has_block_images < 0) {
+		const bool has = std::ranges::any_of(m_program.control_flow, [](const ResourceBlock& block) {
+			return !block.images.empty();
+		});
+		m_program.has_block_images = has ? 1 : 0;
+		if (has) {
+			m_program.init_active_images.assign(m_program.info.images.size(), 1u);
+			for (const auto& block: m_program.control_flow) {
+				for (const auto image: block.images) {
+					if (image < m_program.init_active_images.size()) {
+						m_program.init_active_images[image] = 0u;
+					}
+				}
+			}
+		} else {
+			m_program.init_active_images.clear();
 		}
 	}
+	if (m_program.has_block_images == 0) {
+		m_program.active_images.clear();
+		return;
+	}
+	m_program.active_images = m_program.init_active_images;
 }
 
 void SrtWalker::ActivateImages(const ResourceBlock& block) {
+	if (m_program.active_images.empty()) return;
 	for (const auto image: block.images) {
-		if (image < m_active_images.size()) m_active_images[image] = 1u;
+		if (image < m_program.active_images.size()) m_program.active_images[image] = 1u;
 	}
 }
 
@@ -2358,6 +2370,7 @@ bool SrtWalker::EvaluateRawRead(const Inst& inst, uint64_t& result) {
 	const auto reader = vector ? m_runtime.read_specialization_memory : m_runtime.read_memory;
 	if (reader != nullptr) {
 		if (!reader(m_runtime.userdata, address, {&word, 1})) {
+			m_read_failed = true;
 			return false;
 		}
 	} else {
@@ -3179,7 +3192,7 @@ bool SrtWalker::VerifyCfgRefresh(std::vector<uint32_t>& flat) {
 	}
 	const auto original_flat = flat;
 	const auto original_active = m_program.active_sources;
-	const auto original_active_images = m_active_images;
+	const auto original_active_images = m_program.active_images;
 	const auto original_cycles = m_cycle_count;
 	const auto original_clean_cycles = m_clean_evaluator != nullptr ? m_clean_evaluator->m_cycle_count : 0;
 	const auto restore_inputs = [&] {
@@ -3217,6 +3230,7 @@ bool SrtWalker::VerifyCfgRefresh(std::vector<uint32_t>& flat) {
 	m_runtime = original_runtime;
 	if (m_clean_evaluator != nullptr) m_clean_evaluator->m_runtime = original_clean_runtime;
 	const auto tape_active = m_program.active_sources;
+	const auto tape_active_images = m_program.active_images;
 	// Observed readers are always callbacks, even when the original reader is
 	// absent, so capture can never fall through to direct-pointer memory. Pure
 	// arithmetic CFGs still verify without a reader; attempted opaque reads fail.
@@ -3225,7 +3239,7 @@ bool SrtWalker::VerifyCfgRefresh(std::vector<uint32_t>& flat) {
 		restore_inputs();
 		flat = original_flat;
 		m_program.active_sources = original_active;
-		m_active_images = original_active_images;
+		m_program.active_images = original_active_images;
 		disable("missing_capture_reader", false);
 		return false;
 	}
@@ -3233,7 +3247,7 @@ bool SrtWalker::VerifyCfgRefresh(std::vector<uint32_t>& flat) {
 		restore_inputs();
 		flat = original_flat;
 		m_program.active_sources = original_active;
-		m_active_images = original_active_images;
+		m_program.active_images = original_active_images;
 		disable("unstable_capture", false);
 		return false;
 	}
@@ -3268,8 +3282,9 @@ bool SrtWalker::VerifyCfgRefresh(std::vector<uint32_t>& flat) {
 	std::vector<uint32_t> recursive_flat;
 	const bool recursive_ok = replay_walker.RefreshFlatBuffer(recursive_flat);
 	const auto recursive_active = m_program.active_sources;
+	const auto recursive_active_images = m_program.active_images;
 	bool mismatch = tape_ok != recursive_ok || flat != recursive_flat || tape_active != recursive_active ||
-	                m_active_images != replay_walker.m_active_images;
+	                tape_active_images != recursive_active_images;
 	const auto& tape = m_program.cfg_srt_tapes[m_clean_evaluator != nullptr ? 1 : 0];
 	if (!replay.inconclusive && tape_ok && recursive_ok) {
 		for (size_t index = 0; index < tape.ops.size(); ++index) {
@@ -3297,7 +3312,7 @@ bool SrtWalker::VerifyCfgRefresh(std::vector<uint32_t>& flat) {
 		restore_inputs();
 		flat = original_flat;
 		m_program.active_sources = original_active;
-		m_active_images = original_active_images;
+		m_program.active_images = original_active_images;
 		disable("unmatched_replay", false);
 		return false;
 	}
@@ -3309,11 +3324,12 @@ bool SrtWalker::VerifyCfgRefresh(std::vector<uint32_t>& flat) {
 		m_context.refreshed_flat = nullptr;
 		if (m_clean_evaluator != nullptr) m_clean_evaluator->m_context.refreshed_flat = nullptr;
 		m_program.active_sources = recursive_active;
-		m_active_images = std::move(replay_walker.m_active_images);
+		m_program.active_images = recursive_active_images;
 		disable("value_or_activation_mismatch", true);
 		return recursive_ok;
 	}
 	m_program.active_sources = tape_active;
+	m_program.active_images = tape_active_images;
 	g_tape_stats.cfg_matched.fetch_add(1, std::memory_order_relaxed);
 	return tape_ok;
 }
@@ -3554,6 +3570,30 @@ bool SrtWalker::DirectReadRun(uint32_t slot, uint32_t count, std::vector<uint32_
 	for (uint32_t i = 0; i < count; ++i) {
 		values[direct[slot + i].evaluation_index] = {words[i], evaluator.m_context.generation};
 	}
+	if (m_clean_evaluator != nullptr) {
+		if (!head.clean && Common::Experiments::Enabled(Common::Experiments::CleanFromDirect)) {
+			// Experiment CleanFromDirect: ExtractResourcePlan replaces ReadConst with its
+			// LoadAddressU32, so seed the strict evaluator's value memo too.
+			auto& clean_values = m_clean_evaluator->m_context.values;
+			if (clean_values.size() < m_program.evaluation_value_count) {
+				clean_values.resize(m_program.evaluation_value_count);
+			}
+			const auto clean_gen = m_clean_evaluator->m_context.generation;
+			for (uint32_t i = 0; i < count; ++i) {
+				clean_values[direct[slot + i].evaluation_index] = {words[i], clean_gen};
+			}
+		} else if (head.clean) {
+			// Strict reads are valid for ordinary evaluations too.
+			auto& plain_values = m_context.values;
+			if (plain_values.size() < m_program.evaluation_value_count) {
+				plain_values.resize(m_program.evaluation_value_count);
+			}
+			const auto plain_gen = m_context.generation;
+			for (uint32_t i = 0; i < count; ++i) {
+				plain_values[direct[slot + i].evaluation_index] = {words[i], plain_gen};
+			}
+		}
+	}
 	return true;
 }
 
@@ -3643,12 +3683,24 @@ bool CollectConditionLeaves(const ResourcePlan& program, Value root,
 				if (!found) return false;
 				break;
 			}
-			case ValueOpcode::Phi:
+			case ValueOpcode::Phi: {
+				const auto found = program.control_phi_predecessors.find(inst);
+				if (found == program.control_phi_predecessors.end()) return false;
+				const auto& preds = found->second;
+				for (size_t i = 0; i < inst->NumArgs() && i < preds.size(); ++i) {
+					if (!add({Kind::VisitedBlock, preds[i]})) return false;
+					if (!push(inst->Arg(i))) return false;
+				}
+				break;
+			}
+			case ValueOpcode::UndefU1:
+			case ValueOpcode::UndefU32:
+				// Constant unknown leaves have no runtime inputs; caching captures both decided
+				// and undecided outcomes as a pure function of the remaining uniform leaves.
+				break;
 			case ValueOpcode::ReadFirstLane:
 			case ValueOpcode::ReadConstBuffer:
-			case ValueOpcode::LoadBufferU32:
-			case ValueOpcode::UndefU1:
-			case ValueOpcode::UndefU32: return false;
+			case ValueOpcode::LoadBufferU32: return false;
 			default:
 				for (size_t i = 0; i < inst->NumArgs(); ++i) {
 					if (!push(inst->Arg(i))) return false;
@@ -3756,7 +3808,8 @@ bool SrtWalker::RefreshDirectControlFlow(std::vector<uint32_t>& flat) {
 		uint32_t condition = 0;
 		bool     decided   = false;
 		if (!block.condition.IsEmpty() && m_runtime.read_specialization_memory != nullptr) {
-			// A condition whose inputs all equal the last ones has the last result.
+			// A condition whose inputs all equal the last ones has the last result (including
+			// permanently undecided trees containing opaque Undef leaves).
 			auto&    cache = m_program.direct_cf_conditions[index];
 			uint64_t now[ResourcePlan::DirectCfCondition::MaxLeaves];
 			bool     ready = cache.cacheable;
@@ -3772,27 +3825,28 @@ bool SrtWalker::RefreshDirectControlFlow(std::vector<uint32_t>& flat) {
 				} else if (leaf.kind == Kind::Flat) {
 					ready  = leaf.index < filled.size() && filled[leaf.index] != 0u;
 					now[i] = ready ? flat[leaf.index] : 0;
+				} else if (leaf.kind == Kind::VisitedBlock) {
+					now[i] = leaf.index < visited.size() ? visited[leaf.index] : 0u;
 				} else {
 					now[i] = m_runtime.shader_base;
 				}
 			}
 			if (ready && cache.has_last &&
 			    std::equal(cache.last_values.begin(), cache.last_values.end(), now)) {
+				decided   = cache.last_decided;
 				condition = cache.last_result;
-				decided   = true;
-			} else if ([&] {
-				           const bool nonblocking =
-				               Common::Experiments::Enabled(Common::Experiments::GpuConditionsBothPaths);
-				           if (nonblocking) SetConditionReadsNonBlocking(true);
-				           const bool ok = predicate.Evaluate(block.condition, condition);
-				           if (nonblocking) SetConditionReadsNonBlocking(false);
-				           return ok;
-			           }()) {
-				decided = true;
-				if (ready) {
+			} else {
+				const bool nonblocking =
+				    Common::Experiments::Enabled(Common::Experiments::GpuConditionsBothPaths);
+				if (nonblocking) SetConditionReadsNonBlocking(true);
+				const bool ok = predicate.Evaluate(block.condition, condition);
+				if (nonblocking) SetConditionReadsNonBlocking(false);
+				decided = ok;
+				if (ready && !predicate.m_read_failed) {
 					std::copy(now, now + cache.leaves.size(), cache.last_values.begin());
-					cache.last_result = condition;
-					cache.has_last    = true;
+					cache.last_decided = ok;
+					cache.last_result  = ok ? condition : 0u;
+					cache.has_last     = true;
 				}
 			}
 		}

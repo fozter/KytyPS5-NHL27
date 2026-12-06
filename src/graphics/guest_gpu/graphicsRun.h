@@ -140,6 +140,7 @@ private:
 	void              Enqueue(Submission submission);
 	void              ProcessCommands();
 	void              ExecutionThread();
+	void              RefreshShaderSnapshotCapacity();
 	void              ResolveThread();
 	void              DispatchResolveThread();
 	// Experiment DispatchResolver (resolve thread): hands the dispatch to the dispatch resolver.
@@ -213,6 +214,7 @@ private:
 	Common::SpscQueue<GpuOperation> m_resolved;
 	Common::ProgressCounter         m_executed;
 	uint64_t                        m_emitted = 0;
+	size_t                          m_shader_snapshot_capacity = 0;
 	// Command processor thread: a ring of the writes of operations that may not have executed
 	// yet, oldest first. It holds more writes than operations can be queued.
 	static constexpr size_t PendingWriteCapacity = 16384;

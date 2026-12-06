@@ -319,6 +319,7 @@ private:
 	SnapshotRing<HW::Context>    m_ctx_snapshots;
 	SnapshotRing<HW::UserConfig> m_ucfg_snapshots;
 	SnapshotRing<HW::Shader>     m_sh_ctx_snapshots;
+	friend class GuestGpu;
 
 	uint64_t m_submit_id      = 0;
 	bool     m_predicate_skip = false;

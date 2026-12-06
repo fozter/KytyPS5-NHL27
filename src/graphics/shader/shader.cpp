@@ -498,6 +498,11 @@ private:
 	uint32_t                  m_size = 0;
 };
 
+void AppendBdaGroupOptions(StaticKeyBuilder& words) {
+	if (ShaderBdaGroupCoalesce()) words.push_back(0x42444331u);
+	if (ShaderBdaGroupHelpers()) words.push_back(0x42444831u);
+}
+
 // The part of each raw buffer format a vertex module depends on: its channel count and, for
 // integer formats, its component type (Float otherwise).
 constexpr auto kVertexFetchFormats = [] {
@@ -536,6 +541,8 @@ void BuildStageStaticKey(const ShaderVertexInputInfo& info, std::vector<uint32_t
 	if (ShaderFastMinMax()) words.push_back(0x464d4d31u);
 	if (ShaderNanClamp()) words.push_back(0x4e434c31u);
 	if (ShaderSkipBoundsChecks()) words.push_back(0x53424331u);
+	if (ShaderF16LoadOpt()) words.push_back(0x4631364cu);
+	AppendBdaGroupOptions(words);
 	if (ShaderRecompiler::Spirv::HalfVectorEnabled()) words.push_back(0x48564331u);
 	if (ShaderRecompiler::Spirv::LaneDemandEnabled()) words.push_back(0x4c444d31u);
 	if (ShaderRecompiler::Spirv::LaneRegionsEnabled()) {
@@ -602,7 +609,10 @@ void BuildStageStaticKey(const ShaderVertexInputInfo& info, std::vector<uint32_t
 void BuildStageStaticKey(const ShaderPixelInputInfo& info, std::vector<uint32_t>& key) {
 	EXIT_IF(info.input_num > std::size(info.interpolator_settings));
 	StaticKeyBuilder words;
-	words.push_back(info.pixel_quad_correct);
+	constexpr uint32_t PixelQuadPositionReuseBit = 2;
+	const uint32_t pixel_quad_hoist =
+	    info.pixel_quad_correct && ShaderPixelQuadHoist() ? PixelQuadPositionReuseBit : 0u;
+	words.push_back(static_cast<uint32_t>(info.pixel_quad_correct) | pixel_quad_hoist);
 	words.push_back(info.scratch_size_dwords);
 	words.push_back(info.lds_size_dwords);
 	words.push_back(info.input_num);
@@ -649,6 +659,8 @@ void BuildStageStaticKey(const ShaderPixelInputInfo& info, std::vector<uint32_t>
 	if (ShaderFastMinMax()) words.push_back(0x464d4d31u);
 	if (ShaderNanClamp()) words.push_back(0x4e434c31u);
 	if (ShaderSkipBoundsChecks()) words.push_back(0x53424331u);
+	if (ShaderF16LoadOpt()) words.push_back(0x4631364cu);
+	AppendBdaGroupOptions(words);
 	if (ShaderRecompiler::Spirv::HalfVectorEnabled()) words.push_back(0x48564331u);
 	if (ShaderRecompiler::Spirv::LaneDemandEnabled()) words.push_back(0x4c444d31u);
 	if (ShaderRecompiler::Spirv::LaneRegionsEnabled()) {
@@ -677,6 +689,8 @@ void BuildStageStaticKey(const ShaderComputeInputInfo& info, std::vector<uint32_
 	if (ShaderFastMinMax()) words.push_back(0x464d4d31u);
 	if (ShaderNanClamp()) words.push_back(0x4e434c31u);
 	if (ShaderSkipBoundsChecks()) words.push_back(0x53424331u);
+	if (ShaderF16LoadOpt()) words.push_back(0x4631364cu);
+	AppendBdaGroupOptions(words);
 	if (ShaderRecompiler::Spirv::HalfVectorEnabled()) words.push_back(0x48564331u);
 	if (ShaderRecompiler::Spirv::LaneDemandEnabled()) words.push_back(0x4c444d31u);
 	if (ShaderRecompiler::Spirv::LaneRegionsEnabled()) {

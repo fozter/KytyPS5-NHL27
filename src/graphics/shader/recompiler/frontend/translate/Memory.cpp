@@ -1,6 +1,7 @@
 #include "common/assert.h"
 #include "graphics/shader/recompiler/frontend/translate/Translator.h"
 #include "graphics/shader/recompiler/frontend/decode/ImageOps.h"
+#include "graphics/shader/shader.h"
 
 #include <algorithm>
 #include <array>
@@ -94,6 +95,9 @@ IR::MemoryInfo MemoryInfoFromDecoded(const Decoder::Instruction& decoded) {
 	memory.coherent = (memory.kind == ResourceKind::Buffer || memory.kind == ResourceKind::Flat ||
 	                   memory.kind == ResourceKind::Global) &&
 	                  !buffer_atomic && (decoded.glc || decoded.dlc);
+	if (memory.kind == ResourceKind::ScalarAddress && decoded.glc && ShaderBdaGroupCoalesce()) {
+		memory.coherent = true;
+	}
 	memory.resource      = ResourceIndexFromOperand(decoded.src1);
 	memory.sampler       = ResourceIndexFromOperand(decoded.src2);
 	if (memory.kind == ResourceKind::ScalarBuffer) {
@@ -573,13 +577,25 @@ void Translator::FLAT_LOAD(const Decoder::Instruction& inst) {
 	const auto address = ReadAddressOperands(inst, 0);
 	const auto active  = ir.GetExec();
 	const auto count   = bits == 32u ? std::min(memory.data_dwords, 4u) : 1u;
-	for (uint32_t index = 0; index < count; index++) {
+	const auto load    = [&](uint32_t index) {
 		auto component = memory;
 		component.offset += index * 4u;
 		component.data_dwords     = 1u;
 		component.component_index = index;
-		const auto loaded = ir.Emit(opcode, {address.resource, address.low, address.high, active},
-		                            AddMemoryInfo(component, inst.pc));
+		return ir.Emit(opcode, {address.resource, address.low, address.high, active},
+		               AddMemoryInfo(component, inst.pc));
+	};
+	if (ShaderBdaGroupCoalesce() && count > 1 && !memory.coherent &&
+	    (memory.kind == ResourceKind::Flat || memory.kind == ResourceKind::Global)) {
+		std::array<IR::Value, 4> loaded {};
+		for (uint32_t index = 0; index < count; index++) loaded[index] = load(index);
+		for (uint32_t index = 0; index < count; index++) {
+			WriteOperand(OffsetOperand(inst.dst, index), loaded[index]);
+		}
+		return;
+	}
+	for (uint32_t index = 0; index < count; index++) {
+		const auto loaded = load(index);
 		WriteOperand(OffsetOperand(inst.dst, index),
 		             bits == 32u ? loaded : WidenSubdword(loaded, bits, sign));
 	}

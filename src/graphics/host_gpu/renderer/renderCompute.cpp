@@ -1427,16 +1427,35 @@ void RenderExecutor::DispatchDirect(uint64_t submit_id, CommandBuffer& buffer,
 		}
 	}
 	FrameBreakdown::Timer record_timer(FrameBreakdown::g_counters.dc_record_ns);
+	const bool subgroup_lds = pipeline.lds_subgroup_pipeline &&
+	                          Common::RuntimeFlags::Current().lds_subgroup_active;
+	const bool lane_demand = pipeline.lane_demand_pipeline &&
+	                         Common::RuntimeFlags::Current().lane_demand_active;
+	auto compute_pipeline = subgroup_lds ? pipeline.lds_subgroup_pipeline : pipeline.pipeline;
+	if (lane_demand) {
+		compute_pipeline = pipeline.lane_demand_pipeline;
+	}
 	{
 		FrameBreakdown::Timer cs_bind_timer(FrameBreakdown::g_pl.cs_bind_ns, FrameBreakdown::Verbose());
-		if (ShouldBindComputePipeline(m_context, vk_buffer, pipeline.pipeline)) {
+		if (ShouldBindComputePipeline(m_context, vk_buffer, compute_pipeline)) {
 			FrameBreakdown::VAdd(FrameBreakdown::g_pl.cs_binds);
-			vk_buffer.bindPipeline(vk::PipelineBindPoint::eCompute, pipeline.pipeline);
+			vk_buffer.bindPipeline(vk::PipelineBindPoint::eCompute, compute_pipeline);
 		}
 	}
 	// GPU timing tells dispatches from the guest's compute rings apart ("dispatch-acq").
+	const bool compute_ring = GuestGpu::CurrentQueue() != 0;
+	const char* dispatch_kind =
+	    subgroup_lds ? (compute_ring ? "dispatch-acq-subgroup" : "dispatch-subgroup")
+	                 : (compute_ring ? "dispatch-acq" : "dispatch");
+	if (pipeline.lane_demand_pipeline) {
+		if (lane_demand) {
+			dispatch_kind = compute_ring ? "dispatch-acq-lane-demand" : "dispatch-lane-demand";
+		} else {
+			dispatch_kind = compute_ring ? "dispatch-acq-lane-control" : "dispatch-lane-control";
+		}
+	}
 	const auto crumb = BreadcrumbBegin(m_context.GetGraphics(), vk_buffer,
-	                                   GuestGpu::CurrentQueue() != 0 ? "dispatch-acq" : "dispatch",
+	                                   dispatch_kind,
 	                                   program.shader_hash,
 	                                   (static_cast<uint64_t>(thread_group_x) << 40u) |
 	                                       (static_cast<uint64_t>(thread_group_y) << 20u) |

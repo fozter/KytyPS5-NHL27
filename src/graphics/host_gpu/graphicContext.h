@@ -19,6 +19,8 @@ struct VulkanImage;
 
 inline constexpr uint32_t VULKAN_TARGET_API_VERSION = VK_API_VERSION_1_3;
 
+enum class SingleSubgroupLdsTest { Off, Workgroup, Subgroup, Live };
+
 struct GraphicContext {
 	bool pixel_quad_supported = false;
 	vk::Instance                       instance                              = nullptr;
@@ -30,6 +32,8 @@ struct GraphicContext {
 	VmaAllocator                       allocator                             = nullptr;
 	bool                               memory_budget_ext_enabled             = false;
 	bool                               compute_subgroup_size_control_enabled = false;
+	SingleSubgroupLdsTest              single_subgroup_lds_test              = SingleSubgroupLdsTest::Off;
+	bool                               lane_demand_ab_enabled                = false;
 	bool                               shader_image_int64_atomics_enabled    = false;
 	bool                               attachment_feedback_loop_enabled      = false;
 	bool                               provoking_vertex_last_enabled         = false;

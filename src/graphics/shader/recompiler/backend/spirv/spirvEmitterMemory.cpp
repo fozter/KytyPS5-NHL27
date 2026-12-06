@@ -318,6 +318,8 @@ uint32_t LoadBda(ValueEmitContext& ctx, uint32_t address, uint32_t active, uint3
 bool BdaGroupable(const ValueEmitContext& ctx, const IR::Inst& inst) {
 	if (inst.GetOpcode() != IR::ValueOpcode::LoadAddressU32) return false;
 	const auto& mem = ctx.Memory(inst);
+	if (ShaderBdaGroupCoalesce() && (ctx.state.program.info.bvh || mem.data_bits != 32u ||
+	    mem.data_dwords != 1u || mem.formatted || mem.typed)) return false;
 	return !mem.planning_only && !mem.coherent &&
 	       (mem.kind == IR::ResourceKind::ScalarAddress || mem.kind == IR::ResourceKind::Flat ||
 	        mem.kind == IR::ResourceKind::Global);
@@ -331,28 +333,66 @@ int64_t BdaImmediate(const IR::MemoryInfo& mem) {
 }
 
 // Whether `next` loads the DWORD after `previous`'s with the same address operands.
-bool BdaGroupContinues(const ValueEmitContext& ctx, const IR::Inst& previous, const IR::Inst& next) {
+bool BdaGroupContinues(const ValueEmitContext& ctx, const IR::Inst& previous, const IR::Inst& next,
+                       bool coalesce) {
 	const auto& a = ctx.Memory(previous);
 	const auto& b = ctx.Memory(next);
 	if (a.kind != b.kind || a.address_is_full != b.address_is_full ||
 	    previous.NumArgs() != next.NumArgs() || BdaImmediate(b) != BdaImmediate(a) + 4) {
 		return false;
 	}
+	if (coalesce) {
+		const auto pc = previous.Flags<IR::MemoryFlags>().pc;
+		const auto next_pc = next.Flags<IR::MemoryFlags>().pc;
+		if (next_pc == pc) {
+			if (a.component_count != b.component_count || b.component_index != a.component_index + 1u) return false;
+		} else if (uint64_t(pc) + 2u * sizeof(uint32_t) != next_pc ||
+		           a.component_index + 1u != a.component_count || b.component_index != 0u) {
+			return false;
+		}
+	}
 	for (size_t arg = 0; arg < previous.NumArgs(); arg++) {
-		if (!(previous.Arg(arg).Resolve() == next.Arg(arg).Resolve())) return false;
+		const auto lhs = previous.Arg(arg).Resolve();
+		const auto rhs = next.Arg(arg).Resolve();
+		if (lhs == rhs) continue;
+		if (!coalesce || arg != 0) return false;
+		const auto* left = lhs.TryInstruction();
+		const auto* right = rhs.TryInstruction();
+		if (left == nullptr || right == nullptr || left->GetOpcode() != IR::ValueOpcode::GetAddressResource ||
+		    right->GetOpcode() != IR::ValueOpcode::GetAddressResource || left->NumArgs() != 2u || right->NumArgs() != 2u ||
+		    left->Arg(0).Resolve() != right->Arg(0).Resolve() || left->Arg(1).Resolve() != right->Arg(1).Resolve()) {
+			return false;
+		}
 	}
 	return true;
+}
+
+bool BdaGroupTransparent(IR::ValueOpcode op) {
+	switch (op) {
+		case IR::ValueOpcode::SelectU32:
+		case IR::ValueOpcode::GetAddressResource:
+		case IR::ValueOpcode::BitwiseAnd32:
+		case IR::ValueOpcode::IAdd32: return true;
+		default: return false;
+	}
 }
 
 const std::unordered_map<const IR::Inst*, std::vector<const IR::Inst*>>&
 BdaLoadGroups(ValueEmitContext& ctx) {
 	auto& state = ctx.state;
-	if (state.bda_load_groups_built) return state.bda_load_groups;
-	state.bda_load_groups_built = true;
+	const bool coalesce = ShaderBdaGroupCoalesce();
+	if (coalesce) {
+		if (ctx.bda_scanned_block == state.current_block) return state.bda_load_groups;
+		ctx.bda_scanned_block = state.current_block;
+		state.bda_load_groups.clear();
+	} else {
+		if (state.bda_load_groups_built) return state.bda_load_groups;
+		state.bda_load_groups_built = true;
+	}
 	constexpr size_t MaxGroup = 16;
 	static const bool debug = std::getenv("KYTY_DBG_BDA_GROUPS") != nullptr;
 	size_t            loads = 0;
-	for (const auto* block: state.program.blocks) {
+	const auto scan = [&](const IR::Block* block) {
 		std::vector<const IR::Inst*> group;
 		const auto close = [&]() {
 			if (group.size() >= 2) {
@@ -363,16 +403,22 @@ BdaLoadGroups(ValueEmitContext& ctx) {
 			group.clear();
 		};
 		for (const auto& inst: *block) {
+			if (coalesce && ctx.bda_exec_boundaries.contains(&inst)) close();
 			if (!BdaGroupable(ctx, inst)) {
-				close();
+				if (!coalesce || !BdaGroupTransparent(inst.GetOpcode())) close();
 				continue;
 			}
-			if (group.empty() || group.size() == MaxGroup || !BdaGroupContinues(ctx, *group.back(), inst)) {
+			if (group.size() == MaxGroup || (!group.empty() && !BdaGroupContinues(ctx, *group.back(), inst, coalesce))) {
 				close();
 			}
 			group.push_back(&inst);
 		}
 		close();
+	};
+	if (coalesce) {
+		scan(state.current_block);
+	} else {
+		for (const auto* block: state.program.blocks) scan(block);
 	}
 	if (debug && !state.bda_load_groups.empty()) {
 		std::printf("NHL27BDAGROUP: hash=0x%016llx stage=%u groups=%zu loads=%zu\n",
@@ -383,14 +429,25 @@ BdaLoadGroups(ValueEmitContext& ctx) {
 	return state.bda_load_groups;
 }
 
-uint32_t LoadPhysicalDword(EmitterState& state, uint32_t address) {
+uint32_t LoadPhysicalDwords(EmitterState& state, uint32_t address, uint32_t components = 1u) {
 	const auto pointer = state.builder.AllocateId();
-	state.builder.AddFunction(spv::OpConvertUToPtr, TypePhysicalU32Pointer(state), pointer, address);
+	const auto type    = TypeU32Composite(state, components);
+	state.builder.AddFunction(spv::OpConvertUToPtr,
+	                          TypePointer(state, spv::StorageClassPhysicalStorageBuffer, type), pointer, address);
 	const auto         value     = state.builder.AllocateId();
 	constexpr uint32_t alignment = sizeof(uint32_t);
-	state.builder.AddFunction(spv::OpLoad, TypeU32(state), value, pointer,
+	state.builder.AddFunction(spv::OpLoad, type, value, pointer,
 	                          spv::MemoryAccessAlignedMask, alignment);
 	return value;
+}
+
+void ExtractDwords(EmitterState& state, uint32_t composite, uint32_t count,
+                   std::vector<uint32_t>& values) {
+	for (uint32_t index = 0; index < count; ++index) {
+		const auto word = state.builder.AllocateId();
+		state.builder.AddFunction(spv::OpCompositeExtract, TypeU32(state), word, composite, index);
+		values.push_back(word);
+	}
 }
 
 // "if (condition) values = then(); else values = otherwise();" with a phi per value; without
@@ -462,8 +519,35 @@ std::vector<uint32_t> LoadCrossingScalarGroup(EmitterState& state, uint32_t addr
 		const auto found = Binary(state, spv::OpLogicalOr, boolean, Binary(state, spv::OpLogicalAnd, boolean, on_first, first_found),
 		                          Binary(state, spv::OpLogicalAnd, boolean, Unary(state, spv::OpLogicalNot, boolean, on_first),
 		                                 last_found));
-		values.push_back(EmitValueOrZeroIfCondition(state, found, [&]() { return LoadPhysicalDword(state, host); }));
+		values.push_back(EmitValueOrZeroIfCondition(state, found, [&]() { return LoadPhysicalDwords(state, host); }));
 	}
+	return values;
+}
+
+std::vector<uint32_t> LoadCrossingGroup(ValueEmitContext& ctx, uint32_t address, bool scalar, uint32_t count) {
+	auto& state = ctx.state;
+	if (scalar && ShaderBdaTwoLookups()) return LoadCrossingScalarGroup(state, address, count);
+	std::vector<uint32_t> values;
+	for (uint32_t index = 0; index < count; ++index) {
+		const auto component = index == 0 ? address : Binary(state, spv::OpIAdd, TypeU64(state), address,
+		                                                      ConstantU64(state, 4u * index));
+		values.push_back(scalar ? LoadBdaDword(ctx, component)
+		                        : LoadBda(ctx, component, ConstantBool(state, true), 32u));
+	}
+	return values;
+}
+
+uint32_t BdaGroupResultType(EmitterState& state, uint32_t count) {
+	return state.builder.Type(spv::OpTypeArray, TypeU32(state), ConstantU32(state, count));
+}
+
+std::vector<uint32_t> CallBdaCrossingFunction(EmitterState& state, uint32_t address, bool scalar, uint32_t count) {
+	auto& function = state.bda_crossing_functions[{scalar, count}];
+	if (function == 0) function = state.builder.AllocateId();
+	const auto result = state.builder.AllocateId();
+	state.builder.AddFunction(spv::OpFunctionCall, BdaGroupResultType(state, count), result, function, address);
+	std::vector<uint32_t> values;
+	ExtractDwords(state, result, count, values);
 	return values;
 }
 
@@ -473,6 +557,7 @@ std::vector<uint32_t> LoadBdaGroup(ValueEmitContext& ctx, const std::vector<cons
 	const auto& mem     = ctx.Memory(leader);
 	const bool  scalar  = mem.kind == IR::ResourceKind::ScalarAddress;
 	const auto  count   = static_cast<uint32_t>(group.size());
+	const bool  helpers = ShaderBdaGroupHelpers() && !state.program.info.bvh;
 	const auto  u64     = TypeU64(state);
 	const auto  address = GuestAddress(ctx, leader, mem);
 	const auto  offset  = [&](uint32_t base, uint32_t bytes) {
@@ -483,7 +568,8 @@ std::vector<uint32_t> LoadBdaGroup(ValueEmitContext& ctx, const std::vector<cons
 		const auto aligned =
 		    scalar ? address
 		           : Binary(state, spv::OpBitwiseAnd, u64, address, ConstantU64(state, ~uint64_t {3}));
-		const auto last      = offset(aligned, 4u * (scalar ? count - 1u : count));
+		const auto last      = helpers && !scalar ? offset(address, 4u * count - 1u)
+		                                          : offset(aligned, 4u * (scalar ? count - 1u : count));
 		const auto same_page = Binary(state, spv::OpIEqual, TypeBool(state), BdaPageIndex(state, aligned),
 		                              BdaPageIndex(state, last));
 		return EmitValuesIfElse(
@@ -494,8 +580,17 @@ std::vector<uint32_t> LoadBdaGroup(ValueEmitContext& ctx, const std::vector<cons
 			                                ConstantU64(state, 0));
 			    return EmitValuesOrZerosIfCondition(state, present, count, [&]() {
 				    std::vector<uint32_t> dwords;
-				    for (uint32_t index = 0; index < count + (scalar ? 0u : 1u); index++) {
-					    dwords.push_back(LoadPhysicalDword(state, offset(bda, 4u * index)));
+				    const auto words = count + (!helpers && !scalar ? 1u : 0u);
+				    uint32_t index = 0;
+				    if (helpers) {
+					    // The whole span is in a present page, but its start may only be DWORD aligned.
+					    for (; index + 4u <= words; index += 4u) {
+						    const auto packed = LoadPhysicalDwords(state, offset(bda, 4u * index), 4u);
+						    ExtractDwords(state, packed, 4u, dwords);
+					    }
+				    }
+				    for (; index < words; ++index) {
+					    dwords.push_back(LoadPhysicalDwords(state, offset(bda, 4u * index)));
 				    }
 				    if (scalar) return dwords;
 				    // As LoadBda merges the two DWORDs an unaligned address spans.
@@ -505,6 +600,11 @@ std::vector<uint32_t> LoadBdaGroup(ValueEmitContext& ctx, const std::vector<cons
 				                              ConstantU32(state, 3));
 				    const auto crosses =
 				        Binary(state, spv::OpINotEqual, TypeBool(state), byte, ConstantU32(state, 0));
+				    if (helpers) {
+					    dwords.push_back(EmitValueOrZeroIfCondition(state, crosses, [&]() {
+						    return LoadPhysicalDwords(state, offset(bda, 4u * count));
+					    }));
+				    }
 				    const auto shift = Binary(state, spv::OpShiftLeftLogical, u32, byte, ConstantU32(state, 3));
 				    const auto upper_shift = Binary(
 				        state, spv::OpShiftLeftLogical, u32,
@@ -524,16 +624,8 @@ std::vector<uint32_t> LoadBdaGroup(ValueEmitContext& ctx, const std::vector<cons
 			    });
 		    },
 		    [&]() {
-			    if (scalar && ShaderBdaTwoLookups()) {
-				    return LoadCrossingScalarGroup(state, address, count);
-			    }
-			    std::vector<uint32_t> values;
-			    for (uint32_t index = 0; index < count; index++) {
-				    const auto component = offset(address, 4u * index);
-				    values.push_back(scalar ? LoadBdaDword(ctx, component)
-				                            : LoadBda(ctx, component, ConstantBool(state, true), 32u));
-			    }
-			    return values;
+			    return helpers ? CallBdaCrossingFunction(state, address, scalar, count)
+			                   : LoadCrossingGroup(ctx, address, scalar, count);
 		    });
 	};
 	if (scalar) return load();
@@ -626,10 +718,14 @@ uint32_t LoadSubwordInBounds(ValueEmitContext& ctx, const MemoryResourceAccess& 
 // Experiment RobustLoads: storage-buffer reads out of range return zero on the device itself.
 // Shaders that spill guest VGPRs (to LDS or scratch) keep their branches: unconditional loads made
 // the one such NHL 27 pixel shader 16-27% slower (more live values), the others 8-23% faster.
-bool RobustLoad(const EmitterState& state, IR::ResourceKind kind) {
+bool RobustSpillEligible(const EmitterState& state, IR::ResourceKind kind) {
 	const bool spills = state.program.info.function_lds || state.program.scratch_dwords != 0;
-	return (kind == IR::ResourceKind::Buffer || kind == IR::ResourceKind::ScalarBuffer) && ShaderRobustLoads() &&
+	return (kind == IR::ResourceKind::Buffer || kind == IR::ResourceKind::ScalarBuffer) &&
 	       (!spills || (ShaderRobustSpillLoads() && state.program.stage != ShaderType::Pixel));
+}
+
+bool RobustLoad(const EmitterState& state, IR::ResourceKind kind) {
+	return RobustSpillEligible(state, kind) && ShaderRobustWordLoads();
 }
 
 bool CanBypassBufferAccess(const EmitterState& state, const IR::MemoryInfo& mem) {
@@ -936,7 +1032,7 @@ void StoreSubwordPrepared(ValueEmitContext& ctx, const IR::Inst& inst, const IR:
 	// 32-bit views merge subwords in a compare-exchange loop, and out-of-range atomics return
 	// undefined values.
 	const bool robust_plain = resource.element_bits < 32u &&
-	                          RobustLoad(ctx.state, resource.kind) && ShaderRobustStores();
+	                          RobustSpillEligible(ctx.state, resource.kind) && ShaderRobustStores();
 	const auto in_bounds = resource.element_bits < 32u
 	                           ? (robust_plain
 	                                  ? ConstantBool(ctx.state, true)
@@ -1011,7 +1107,7 @@ void StoreWordPrepared(ValueEmitContext& ctx, const IR::Inst& inst, const IR::Me
 	if (resource.object_pointer == 0u) return;
 	const auto index = DwordIndex(ctx, inst, mem, resource.byte_offset);
 	const auto storage_in_bounds =
-	    (RobustLoad(ctx.state, resource.kind) && ShaderRobustStores())
+	    (RobustSpillEligible(ctx.state, resource.kind) && ShaderRobustStores())
 	        ? ConstantBool(ctx.state, true)
 	        : EmitStorageElementInBounds(ctx.state, resource, index);
 	const auto in_bounds = BufferIndexInBounds(ctx, inst, mem, resource, storage_in_bounds);
@@ -1149,7 +1245,7 @@ uint32_t FormattedOutOfBoundsValue(ValueEmitContext& ctx, const IR::MemoryInfo& 
 // loads (the crowd vertex shaders had ~400 such branches around 16-bit vertex loads). Lanes outside
 // EXEC load too; the register write discards their result.
 bool BranchlessFormattedLoad(const EmitterState& state, const IR::MemoryInfo& mem) {
-	return RobustLoad(state, mem.kind) && !ShaderRobustLoadsKeepExec() &&
+	return RobustSpillEligible(state, mem.kind) && !ShaderRobustLoadsKeepExec() &&
 	       ShaderBranchlessFormattedLoads() && CanBypassBufferAccess(state, mem);
 }
 
@@ -1169,9 +1265,100 @@ uint32_t LoadFormattedInBounds(ValueEmitContext& ctx, const IR::MemoryInfo& mem,
 	    });
 }
 
-uint32_t FormattedLoadSelect(ValueEmitContext& ctx, const IR::MemoryInfo& mem,
-                             const MemoryResourceAccess& resource,
+bool CanLoadFormattedF16Words(const EmitterState& state, const IR::MemoryInfo& mem,
+                              const MemoryResourceAccess& resource,
+                              const Format::BufferFormatInfo& info) {
+	return ShaderF16LoadOpt() && ShaderF16Converts() &&
+	       mem.kind == IR::ResourceKind::Buffer &&
+	       mem.data_bits != 16u &&
+	       resource.object_pointer != 0u &&
+	       !info.packed_bitfield &&
+	       info.type == Format::ComponentType::Float &&
+	       info.component_bits[0] == 16u &&
+	       (info.component_count == 2u || info.component_count == 4u) &&
+	       state.storage_buffers[2].variable != 0u;
+}
+
+uint32_t LoadFormattedF16Words(ValueEmitContext& ctx, const IR::Inst& inst,
+                               const IR::MemoryInfo& mem, const MemoryResourceAccess& resource,
+                               const PreparedFormattedMemory& plan, uint32_t components,
+                               bool branchless) {
+	auto& state = ctx.state;
+	std::array<FormattedSource, 4> sources {};
+	std::array<bool, 2>            need_pair {};
+	for (uint32_t output = 0; output < components; ++output) {
+		sources[output] = ResolveFormattedSource(ctx, mem, plan.info, output);
+		if (sources[output].kind == FormattedSourceKind::Memory) {
+			need_pair[sources[output].component >> 1u] = true;
+		}
+	}
+	auto& word_buf = state.storage_buffers[2];
+	if (word_buf.pointer_type == 0) {
+		word_buf.pointer_type = TypePointer(state, spv::StorageClassStorageBuffer, word_buf.type);
+	}
+	MemoryResourceAccess word_res = resource;
+	word_res.element_bits         = 32u;
+	if (need_pair[0] || need_pair[1]) {
+		word_res.object_pointer = state.builder.AllocateId();
+		state.builder.AddFunction(spv::OpAccessChain, word_buf.pointer_type,
+		                          word_res.object_pointer, word_buf.variable,
+		                          resource.descriptor_index);
+		if (resource.non_uniform) {
+			state.builder.AddAnnotation(spv::OpDecorate, word_res.object_pointer,
+			                            spv::DecorationNonUniform);
+		}
+	}
+	state.builder.RequireCapability(spv::CapabilityFloat16);
+	const auto half_type   = state.builder.Type(spv::OpTypeFloat, 16u);
+	const auto v2half_type = state.builder.Type(spv::OpTypeVector, half_type, 2u);
+	std::array<uint32_t, 2> vec_f16 {};
+	for (uint32_t pair = 0; pair < 2u; ++pair) {
+		if (!need_pair[pair]) continue;
+		const auto addr = pair == 0u
+		                      ? plan.base
+		                      : Binary(state, spv::OpIAdd, TypeU32(state), plan.base,
+		                               ConstantU32(state, 4u));
+		const auto index = Binary(state, spv::OpShiftRightLogical, TypeU32(state), addr,
+		                          ConstantU32(state, 2u));
+		auto word = LoadWordInBounds(ctx, word_res, index);
+		if (branchless) {
+			word = Select(state, TypeU32(state), plan.in_bounds, word, ConstantU32(state, 0u));
+		}
+		vec_f16[pair] = Unary(state, spv::OpBitcast, v2half_type, word);
+	}
+	std::array<uint32_t, 4> values {};
+	std::array<uint32_t, 4> half_lanes {};
+	for (uint32_t output = 0; output < components; ++output) {
+		const auto src = sources[output];
+		if (src.kind == FormattedSourceKind::Memory) {
+			const auto half = state.builder.AllocateId();
+			state.builder.AddFunction(spv::OpCompositeExtract, half_type, half,
+			                          vec_f16[src.component >> 1u], src.component & 1u);
+			half_lanes[output] = half;
+			const auto f32     = Unary(state, spv::OpFConvert, TypeF32(state), half);
+			values[output]     = Unary(state, spv::OpBitcast, TypeU32(state), f32);
+		} else if (src.kind == FormattedSourceKind::One) {
+			half_lanes[output] = state.builder.Constant(spv::OpConstant, half_type, 0x3c00u);
+			values[output]     = ConstantU32(state, 0x3f800000u);
+		} else {
+			half_lanes[output] = state.builder.Constant(spv::OpConstant, half_type, 0x0000u);
+			values[output]     = ConstantU32(state, 0u);
+		}
+	}
+	if (branchless) {
+		ctx.exact_f16_vectors.insert_or_assign(
+		    &inst, ValueEmitContext::ExactF16Vector {state.current_block,
+		                                             ctx.active_exec_branch_label, half_lanes});
+	}
+	return ConstructU32Composite(state, components, values);
+}
+
+uint32_t FormattedLoadSelect(ValueEmitContext& ctx, const IR::Inst& inst,
+                             const IR::MemoryInfo& mem, const MemoryResourceAccess& resource,
                              const PreparedFormattedMemory& plan, uint32_t components) {
+	if (CanLoadFormattedF16Words(ctx.state, mem, resource, plan.info)) {
+		return LoadFormattedF16Words(ctx, inst, mem, resource, plan, components, true);
+	}
 	std::array<uint32_t, 4> values {};
 	for (uint32_t component = 0; component < components; component++) {
 		const auto loaded = LoadFormattedInBounds(ctx, mem, resource, plan, component);
@@ -1188,7 +1375,7 @@ uint32_t FormattedLoad(ValueEmitContext& ctx, const IR::Inst& inst, const IR::Me
 		const auto info     = Format::GetFormatInfo(BufferFormat(ctx, mem));
 		if (info.type != Format::ComponentType::Unknown) {
 			const auto plan  = PrepareFormattedMemory(ctx, inst, mem, resource, info);
-			const auto value = FormattedLoadSelect(ctx, mem, resource, plan, 1u);
+			const auto value = FormattedLoadSelect(ctx, inst, mem, resource, plan, 1u);
 			if (mem.data_bits != 16u) {
 				return value;
 			}
@@ -1237,6 +1424,9 @@ uint32_t LoadFormattedPrepared(ValueEmitContext& ctx, const IR::Inst& inst,
 	const auto out_of_bounds = FormattedOutOfBoundsValue(ctx, mem, plan, count);
 	const auto value = resource.object_pointer == 0u ? out_of_bounds : EmitValueOrDefaultIfCondition(
 	    state, plan.in_bounds, TypeU32Composite(state, count), out_of_bounds, [&]() {
+		    if (CanLoadFormattedF16Words(state, mem, resource, info)) {
+			    return LoadFormattedF16Words(ctx, inst, mem, resource, plan, count, false);
+		    }
 		    return LoadFormattedComponents(ctx, mem, info, count, [&](uint32_t component) {
 			    return LoadWordInBounds(ctx, resource, FormattedComponentAddress(state, plan, component).second);
 		    }, [&](uint32_t component, uint32_t bits) {
@@ -1708,7 +1898,7 @@ uint32_t LoadBuffer(ValueEmitContext& ctx, const IR::Inst& inst, uint32_t compon
 		const auto resource = PrepareMemoryResourceAccess(state, mem);
 		const auto info     = Format::GetFormatInfo(BufferFormat(ctx, mem));
 		if (info.type != Format::ComponentType::Unknown) {
-			return FormattedLoadSelect(ctx, mem, resource, PrepareFormattedMemory(ctx, inst, mem, resource, info), components);
+			return FormattedLoadSelect(ctx, inst, mem, resource, PrepareFormattedMemory(ctx, inst, mem, resource, info), components);
 		}
 	}
 	return EmitValueOrDefaultIfCondition(
@@ -1883,6 +2073,26 @@ uint32_t GetBdaPointer(EmitterState& state, uint32_t address) {
 	state.builder.AddFunction(spv::OpFunctionCall, TypeU64(state), result,
 	                          state.bda_pointer_function, address);
 	return result;
+}
+
+void DefineBdaCrossingFunctions(ValueEmitContext& ctx) {
+	auto& state = ctx.state;
+	for (const auto& [key, function]: state.bda_crossing_functions) {
+		const auto [scalar, count] = key;
+		const auto result_type = BdaGroupResultType(state, count);
+		const auto signature = state.builder.Type(spv::OpTypeFunction, result_type, TypeU64(state));
+		const auto name = std::string(scalar ? "bda_crossing_scalar_" : "bda_crossing_vector_") + std::to_string(count);
+		state.builder.AddName(function, name.c_str());
+		state.builder.AddFunction(spv::OpFunction, result_type, function, spv::FunctionControlDontInlineMask, signature);
+		const auto address = state.builder.AllocateId();
+		state.builder.AddFunction(spv::OpFunctionParameter, TypeU64(state), address);
+		EmitLabel(state, state.builder.AllocateId());
+		const auto words = LoadCrossingGroup(ctx, address, scalar, count);
+		const auto result = state.builder.AllocateId();
+		state.builder.AddFunction(spv::OpCompositeConstruct, result_type, result, std::span<const uint32_t>(words));
+		state.builder.AddFunction(spv::OpReturnValue, result);
+		state.builder.AddFunction(spv::OpFunctionEnd);
+	}
 }
 
 void DefineIndirectBufferLoads(ValueEmitContext& ctx) {
@@ -2173,7 +2383,7 @@ void EmitReadConstBuffer(ValueEmitContext& ctx, const IR::Inst& inst) {
 	                 Binary(state, spv::OpShiftRightLogical, TypeU32(state), access.byte_offset,
 	                        ConstantU32(state, 2)));
 	const bool robust_const =
-	    (RobustLoad(state, mem.kind) && ShaderRobustConstReads()) || ShaderSkipBoundsChecks();
+	    (RobustSpillEligible(state, mem.kind) && ShaderRobustConstReads()) || ShaderSkipBoundsChecks();
 	// The device computes byte offsets in 32 bits, so elements from 2^30 on would wrap back into
 	// the range; the host prefix adds at most 63.
 	constexpr uint32_t last_element = UINT32_MAX >> 2u;

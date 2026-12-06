@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <fmt/format.h>
@@ -86,7 +87,8 @@ template <class S, class Key> void IoKey(S& io, Key& key) {
 
 template <class S, class Module> void IoModule(S& io, Module& stage) {
 	// The handle comes from the SPIR-V; stored programs have no function code.
-	auto& [id, handle, info, specialization, function_code, rect_parameters, mesh_task] = stage;
+	auto& [id, handle, info, specialization, function_code, rect_parameters, mesh_task,
+	       lds_barrier_test, lds_subgroup_spirv, lane_demand_spirv] = stage;
 	IoAll(io, id, info, specialization, rect_parameters, mesh_task);
 }
 
@@ -204,6 +206,15 @@ void PipelineCache::WarmUp(const std::filesystem::path& path) {
 	    std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() -
 	                                                          start)
 	        .count()));
+	if (const char* exit_flag = std::getenv("KYTY_EXIT_AFTER_WARMUP");
+	    exit_flag != nullptr && exit_flag[0] == '1' &&
+	    (m_graphics.single_subgroup_lds_test != SingleSubgroupLdsTest::Off ||
+	     m_graphics.lane_demand_ab_enabled)) {
+		std::puts("NHL27WARMUP_DONE");
+		std::fflush(stdout);
+		std::fflush(stderr);
+		std::_Exit(0);
+	}
 }
 
 bool PipelineCache::LoadRecord(std::span<const uint8_t>& records) {
@@ -247,7 +258,7 @@ bool PipelineCache::LoadRecord(std::span<const uint8_t>& records) {
 				m_program_cache.erase(program);
 				return false;
 			}
-			module.module = CompileSPV(spirv, m_graphics.device);
+			CompilePipelineModule(m_graphics, module, spirv);
 			program->second.modules.push_back(std::move(module));
 			break;
 		}

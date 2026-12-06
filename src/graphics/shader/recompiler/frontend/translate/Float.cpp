@@ -142,17 +142,26 @@ bool Translator::NativeF16Unary(const Decoder::Instruction& inst, IR::F16UnaryOp
 	if (!ShaderNativeF16Ops() || !ShaderF16LaneViews() || inst.dst.omod != 0u || !NativeScalarF16Source(inst.src0)) {
 		return false;
 	}
+	if (!g_shader_native_pkrtz.load(std::memory_order_relaxed) &&
+	    (inst.dst.clamp || op == IR::F16UnaryOp::Fract || op == IR::F16UnaryOp::Sqrt ||
+	     op == IR::F16UnaryOp::RecipSqrt || op == IR::F16UnaryOp::Log2 || op == IR::F16UnaryOp::Exp2)) {
+		return false;
+	}
 	WriteNativeF16Lane(inst, IR::U32(ir.Emit(IR::ValueOpcode::FPUnary16Low,
 	                                         {NativeF16Lane(inst.src0), IR::Value(static_cast<uint32_t>(op))})));
 	fp16_native = true;
 	return true;
 }
 
+static bool NativeAmdF16MinMax() {
+	return ShaderNativeF16Ops() && g_shader_native_pkrtz.load(std::memory_order_relaxed);
+}
+
 // Experiment NativeF16Ops: V_MIN/MAX_F16 and V_PK_MIN/MAX_F16 as NMin/NMax on f16 (the host's
 // v_min_f16 / v_pk_max_f16; as with NativeMinMax for f32, only signalling NaNs and the sign of
 // equal zeros may differ).
 bool Translator::NativeF16MinMax(const Decoder::Instruction& inst, bool max, bool packed) {
-	if (!ShaderNativeF16Ops() || !ShaderF16LaneViews() || inst.dst.omod != 0u || inst.src_count != 2u) {
+	if (!NativeAmdF16MinMax() || !ShaderF16LaneViews() || inst.dst.omod != 0u || inst.src_count != 2u) {
 		return false;
 	}
 	if (packed) {
@@ -368,7 +377,7 @@ void Translator::Float16Ternary(const Decoder::Instruction& inst, IR::ValueOpcod
                                 bool accumulator, bool mix) {
 	// Experiment NativeF16Ops: V_MIN3/MAX3_F16 as two f16 NMin/NMax (the host's v_min3_f16).
 	if ((opcode == IR::ValueOpcode::FPMinTri32 || opcode == IR::ValueOpcode::FPMaxTri32) && !accumulator && !mix &&
-	    ShaderNativeF16Ops() && ShaderF16LaneViews() && inst.dst.omod == 0u && inst.src_count == 3u &&
+	    NativeAmdF16MinMax() && ShaderF16LaneViews() && inst.dst.omod == 0u && inst.src_count == 3u &&
 	    NativeScalarF16Source(inst.src0) && NativeScalarF16Source(inst.src1) && NativeScalarF16Source(inst.src2)) {
 		const auto max   = IR::Value(opcode == IR::ValueOpcode::FPMaxTri32 ? 1u : 0u);
 		const auto first = IR::U32(ir.Emit(IR::ValueOpcode::FPMinMax16Low,

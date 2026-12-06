@@ -14,7 +14,7 @@
 
 namespace Common::RuntimeFlags {
 inline constexpr int64_t kIntervalMs = 250;
-inline constexpr unsigned kRevisionShift = 37;
+inline constexpr unsigned kRevisionShift = 40;
 inline constexpr uint64_t kFlagMask = (uint64_t{1} << kRevisionShift) - 1;
 inline constexpr uint64_t kUnpinnedBits = uint64_t{1} << kRevisionShift;
 static_assert(kRevisionShift <= 48, "flag bits and the unpinned sentinel must fit uint64_t and leave revision bits");
@@ -58,6 +58,9 @@ struct FlagSet {
  bool aged_writeback = false;
  bool compute_resolve_ahead = false;
  bool fsr1 = false;
+ bool shader_snapshot_1024 = false;
+ bool lds_subgroup_active = false;
+ bool lane_demand_active = false;
 };
 inline constexpr const char* kSwitchableFlags[] = {
  "KYTY_RESOURCE_DYNAMIC_DEPS",
@@ -96,7 +99,10 @@ inline constexpr const char* kSwitchableFlags[] = {
  "KYTY_WRITE_COVER_SKIP",
  "KYTY_AGED_WRITEBACK",
  "KYTY_COMPUTE_RESOLVE_AHEAD",
- "KYTY_FSR1"
+ "KYTY_FSR1",
+ "KYTY_SHADER_SNAPSHOT_1024",
+ "KYTY_DBG_LDS_SUBGROUP_ACTIVE",
+ "KYTY_DBG_LANE_DEMAND_ACTIVE"
 };
 static_assert(sizeof(kSwitchableFlags) / sizeof(kSwitchableFlags[0]) == kRevisionShift, "one bit per switchable flag");
 inline constexpr uint64_t Bits(const FlagSet& f) {
@@ -136,7 +142,10 @@ inline constexpr uint64_t Bits(const FlagSet& f) {
   (uint64_t(f.write_cover_skip)<<33) |
   (uint64_t(f.aged_writeback)<<34) |
   (uint64_t(f.compute_resolve_ahead)<<35) |
-  (uint64_t(f.fsr1)<<36);
+  (uint64_t(f.fsr1)<<36) |
+  (uint64_t(f.shader_snapshot_1024)<<37) |
+  (uint64_t(f.lds_subgroup_active)<<38) |
+  (uint64_t(f.lane_demand_active)<<39);
 }
 // Bit positions for the few call sites that test g_published directly without decoding a FlagSet.
 inline constexpr unsigned kBitIdleTrace = 15;
@@ -224,6 +233,9 @@ inline FlagSet Current() {
  f.aged_writeback=(bits>>34&1u)!=0;
  f.compute_resolve_ahead=(bits>>35&1u)!=0;
  f.fsr1=(bits>>36&1u)!=0;
+ f.shader_snapshot_1024=(bits>>37&1u)!=0;
+ f.lds_subgroup_active=(bits>>38&1u)!=0;
+ f.lane_demand_active=(bits>>39&1u)!=0;
  return f;
 }
 inline uint64_t Revision() { return g_published.load(std::memory_order_relaxed)>>kRevisionShift; }
@@ -276,6 +288,9 @@ inline bool* FieldFor(FlagSet& f,const char* name) {
  if (!std::strcmp(name,kSwitchableFlags[34])) return &f.aged_writeback;
  if (!std::strcmp(name,kSwitchableFlags[35])) return &f.compute_resolve_ahead;
  if (!std::strcmp(name,kSwitchableFlags[36])) return &f.fsr1;
+ if (!std::strcmp(name,kSwitchableFlags[37])) return &f.shader_snapshot_1024;
+ if (!std::strcmp(name,kSwitchableFlags[38])) return &f.lds_subgroup_active;
+ if (!std::strcmp(name,kSwitchableFlags[39])) return &f.lane_demand_active;
  return nullptr;
 }
 inline void Trim(std::string& s) {
@@ -285,6 +300,8 @@ inline void Trim(std::string& s) {
 }
 inline FlagSet BuildLocked() {
  FlagSet f; // defaults come from the FlagSet initializers
+ const char* snapshot_slots=std::getenv("KYTY_SHADER_SNAPSHOT_SLOTS");
+ f.shader_snapshot_1024=snapshot_slots && !std::strcmp(snapshot_slots,"1024");
  for (auto* name:kSwitchableFlags) {
   // Environment: only an explicit 0 or 1 overrides the default (unset or anything else keeps it).
   const char* v=std::getenv(name);

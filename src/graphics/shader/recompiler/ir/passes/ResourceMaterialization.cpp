@@ -3243,7 +3243,8 @@ template <class S, class P> void IoPlan(S& io, P& plan) {
 	       srt_plan_complete, resource_tracking_complete, info, uniform_fill, uniform_copy,
 	       // Derived on load.
 	       srt_code, srt_user_data, srt_captures, srt_scratch, evaluation_contexts, evaluation_depth,
-	       evaluation_value_count, active_sources, visited_blocks, reachable_blocks, pending_blocks,
+	       evaluation_value_count, active_sources, active_images, init_active_images,
+	       has_block_images, visited_blocks, reachable_blocks, pending_blocks,
 	       material_keys, srt_evaluation_indices, direct_srt_state, direct_srt_reads,
 	       direct_descriptor_offsets, direct_filled, direct_cf_runs, direct_cf_run_begin,
 	       direct_cf_active, direct_cf_batch, direct_cf_valid, direct_cf_conditions, srt_tapes,

@@ -936,7 +936,9 @@ void Invoke(Return (*emit)(Context&, Args...), ValueEmitContext& ctx, const IR::
 			call();
 		} else {
 			static_assert(std::is_same_v<Return, uint32_t>);
-			ctx.Define(inst, call());
+			if (const auto id = call(); id != 0u) {
+				ctx.Define(inst, id);
+			}
 		}
 	}(std::index_sequence_for<Args...> {});
 }
@@ -944,6 +946,10 @@ void Invoke(Return (*emit)(Context&, Args...), ValueEmitContext& ctx, const IR::
 void EmitDirectInstruction(ValueEmitContext& ctx, const IR::Inst& inst) {
 	using Op = IR::ValueOpcode;
 	const auto op = inst.GetOpcode();
+	if (op == Op::F16LaneExtract && ctx.skip_f16_lane_extract.contains(&inst) &&
+	    inst.Definition(ctx.half) == 0u) {
+		return;
+	}
 	if (ctx.half != 0 &&
 	    (op == Op::Ballot || op == Op::ReadFirstLane || op == Op::SubgroupReduceU32 ||
 	     op == Op::ReadConstBuffer || op == Op::ReadRealtimeClock ||
@@ -1449,6 +1455,8 @@ void EmitExecRun(ValueEmitContext& ctx, StructuredFunctionState& structured, con
 	builder.AddFunction(spv::OpSelectionMerge, merge_label, spv::SelectionControlMaskNone);
 	builder.AddFunction(spv::OpBranchConditional, condition, then_label, merge_label);
 	EmitLabel(state, then_label);
+	ctx.active_exec_branch_label = then_label;
+	ctx.active_exec              = run.exec.Resolve();
 	const auto* exec_inst = run.exec.TryInstruction();
 	const auto  exec_def  = exec_inst != nullptr ? exec_inst->Definition(0) : 0u;
 	if (exec_inst != nullptr && run.memory) {
@@ -1473,6 +1481,8 @@ void EmitExecRun(ValueEmitContext& ctx, StructuredFunctionState& structured, con
 	}
 	const auto then_exit = state.current_label;
 	builder.AddFunction(spv::OpBranch, merge_label);
+	ctx.active_exec_branch_label = 0u;
+	ctx.active_exec              = {};
 	EmitLabel(state, merge_label);
 	std::vector<std::pair<const IR::Inst*, uint32_t>> new_values;
 	for (const auto* inst: run.live_out) new_values.emplace_back(inst, inst->Definition(0));
@@ -1490,6 +1500,13 @@ void EmitExecRun(ValueEmitContext& ctx, StructuredFunctionState& structured, con
 void EmitBlockWithExecRuns(ValueEmitContext& ctx, StructuredFunctionState& structured, const IR::Block* block,
                            const std::vector<ExecRun>& runs) {
 	ctx.state.current_block = block;
+	if (ShaderBdaGroupCoalesce()) {
+		// The load scanner sees IR order. Split at the actual EXEC branches and their merges.
+		for (const auto& run: runs) {
+			ctx.bda_exec_boundaries.insert(run.begin);
+			if (run.end != nullptr) ctx.bda_exec_boundaries.insert(run.end);
+		}
+	}
 	EmitLabel(ctx.state, block->Definition());
 	size_t      next = 0;
 	const auto& insts = block->Instructions();
@@ -1504,6 +1521,7 @@ void EmitBlockWithExecRuns(ValueEmitContext& ctx, StructuredFunctionState& struc
 		EmitStructuredInstruction(ctx, structured, *it);
 		++it;
 	}
+	ctx.bda_exec_boundaries.clear();
 }
 
 void PatchStructuredPhis(ValueEmitContext& ctx, StructuredFunctionState& structured) {
@@ -1665,6 +1683,11 @@ void EmitStructuredFunction(ValueEmitContext& ctx) {
 					stat_branch += run.branch.size();
 					stat_phis += run.live_out.size();
 					stat_hoisted += run.hoisted.size();
+					for (const auto* out: run.live_out) {
+						ctx.skip_f16_lane_extract.erase(out);
+						ctx.skip_low_half_pack.erase(out);
+						ctx.exact_pack_exec_guard.erase(out);
+					}
 				}
 				EmitBlockWithExecRuns(ctx, structured, block, runs);
 				structured.block_exit_labels.emplace(block, ctx.state.current_label);
@@ -2021,6 +2044,88 @@ void EmitProgram(EmitterState& state) {
 		ctx.dispatcher_spills       = &dispatch.spills[0];
 		high.dispatcher_spills      = &dispatch.spills[1];
 	}
+	if (ShaderF16LoadOpt()) {
+		const auto prepare_half_skips = [&](ValueEmitContext& lane) {
+			using Op = IR::ValueOpcode;
+			const auto is_low_half_producer = [](Op op) {
+				return op == Op::FPAdd16Low || op == Op::FPSub16Low || op == Op::FPMul16Low ||
+				       op == Op::FPFma16Low || op == Op::FPUnary16Low || op == Op::FPMinMax16Low;
+			};
+			const auto is_half_of_slot = [](const IR::Inst& user, size_t arg) {
+				switch (user.GetOpcode()) {
+					case Op::FPAdd16Low:
+					case Op::FPSub16Low:
+					case Op::FPMul16Low:
+					case Op::FPMinMax16Low: return arg <= 1u;
+					case Op::FPFma16Low: return arg <= 2u;
+					case Op::FPUnary16Low: return arg == 0u;
+					case Op::F16LaneInsert: return arg == 1u && user.Arg(2).Resolve().IsImmediate();
+					default: return false;
+				}
+			};
+			for (const auto* block: program.blocks) {
+				for (const auto& inst: *block) {
+					if (lane.dispatcher_spills != nullptr && lane.dispatcher_spills->contains(&inst)) {
+						continue;
+					}
+					if (inst.GetOpcode() == Op::F16LaneExtract && inst.Arg(1).Resolve().IsImmediate()) {
+						lane.skip_f16_lane_extract.insert(&inst);
+					} else if (is_low_half_producer(inst.GetOpcode())) {
+						lane.skip_low_half_pack.insert(&inst);
+					}
+				}
+			}
+			std::unordered_set<const IR::Inst*> disqualified_pack_guards;
+			const auto disqualify = [&](IR::Value value) {
+				value = value.Resolve();
+				if (const auto* def = value.IsImmediate() ? nullptr : value.TryInstruction()) {
+					lane.skip_f16_lane_extract.erase(def);
+					lane.skip_low_half_pack.erase(def);
+					lane.exact_pack_exec_guard.erase(def);
+					disqualified_pack_guards.insert(def);
+				}
+			};
+			for (const auto* block: program.blocks) {
+				for (const auto& user: *block) {
+					for (size_t i = 0; i < user.NumArgs(); i++) {
+						const auto  value = user.Arg(i).Resolve();
+						const auto* def   = value.IsImmediate() ? nullptr : value.TryInstruction();
+						if (def == nullptr) continue;
+						const bool ok = user.Parent() == def->Parent() && is_half_of_slot(user, i);
+						if (!ok) {
+							lane.skip_f16_lane_extract.erase(def);
+							lane.skip_low_half_pack.erase(def);
+						}
+						if (def->GetOpcode() == Op::PackFloat2x16Rtz) {
+							const bool guarded_select =
+							    user.Parent() == def->Parent() && user.GetOpcode() == Op::SelectU32 &&
+							    user.NumArgs() == 3u && i == 1u &&
+							    (lane.dispatcher_spills == nullptr ||
+							     !lane.dispatcher_spills->contains(def));
+							if (guarded_select && !disqualified_pack_guards.contains(def)) {
+								const auto cond = user.Arg(0).Resolve();
+								const auto [it, inserted] =
+								    lane.exact_pack_exec_guard.emplace(def, cond);
+								if (!inserted && !(it->second == cond)) {
+									lane.exact_pack_exec_guard.erase(it);
+									disqualified_pack_guards.insert(def);
+								}
+							} else {
+								lane.exact_pack_exec_guard.erase(def);
+								disqualified_pack_guards.insert(def);
+							}
+						}
+					}
+				}
+				disqualify(block->Condition());
+				disqualify(block->IndirectTarget());
+			}
+		};
+		prepare_half_skips(ctx);
+		if (state.lane_count == 2) {
+			prepare_half_skips(high);
+		}
+	}
 	DefineGetBdaPointer(state);
 	DefineIndirectBufferLoads(ctx);
 	DefineBvhIntersect(state);
@@ -2112,6 +2217,7 @@ void EmitProgram(EmitterState& state) {
 		                                     ConstantU32(state, LdsDwordCount(state)));
 	}
 	EmitMemoryBindings(state);
+	PreparePixelQuadDpp(state);
 	if (program.blocks.empty()) {
 		EmitReturn(ctx);
 	} else if (state.program.dispatcher_fallback) {
@@ -2124,6 +2230,7 @@ void EmitProgram(EmitterState& state) {
 	if (state.program.stage == ShaderType::Mesh) {
 		EmitMeshEntryPoint(state);
 	}
+	DefineBdaCrossingFunctions(ctx);
 }
 
 } // namespace Libs::Graphics::ShaderRecompiler::Spirv::Emitter

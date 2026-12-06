@@ -132,15 +132,16 @@ uint32_t EmitSourceLaneActive(ValueEmitContext& ctx, uint32_t exec, uint32_t lan
 
 // Whether this DPP instruction should use fragment-quad broadcasts based on gl_FragCoord
 // rather than subgroup lane IDs (NVIDIA quad lanes need not align with SubgroupLocalInvocationId).
-bool UsePixelQuadDpp(const EmitterState& state, const IR::DppMoveFlags& flags) {
+bool PixelQuadDppEnabled(const EmitterState& state) {
 	return state.program.stage == ShaderType::Pixel && state.lane_count == 1 &&
-	       state.input_info.pixel != nullptr && state.input_info.pixel->pixel_quad_correct &&
-	       !flags.dpp8 && flags.control <= 0xffu;
+	       state.input_info.pixel != nullptr && state.input_info.pixel->pixel_quad_correct;
 }
 
-uint32_t EmitPixelQuadSourceLane(EmitterState& state, uint32_t control) {
-	state.builder.RequireCapability(spv::CapabilityGroupNonUniform);
-	state.builder.RequireCapability(spv::CapabilityGroupNonUniformQuad);
+bool UsePixelQuadDpp(const EmitterState& state, const IR::DppMoveFlags& flags) {
+	return PixelQuadDppEnabled(state) && !flags.dpp8 && flags.control <= 0xffu;
+}
+
+uint32_t EmitPixelQuadSourceShift(EmitterState& state) {
 	const auto frag = InputVariableForKind(state, IR::StageInputKind::FragCoord);
 	EXIT_IF(frag == 0);
 	const auto axis = [&](uint32_t component) {
@@ -162,7 +163,15 @@ uint32_t EmitPixelQuadSourceLane(EmitterState& state, uint32_t control) {
 	const auto own   = EmitBinaryU32(state, spv::OpBitwiseOr, x,
 	                                 EmitBinaryU32(state, spv::OpShiftLeftLogical, y,
 	                                               ConstantU32(state, 1)));
-	const auto shift = EmitBinaryU32(state, spv::OpShiftLeftLogical, own, ConstantU32(state, 1));
+	return EmitBinaryU32(state, spv::OpShiftLeftLogical, own, ConstantU32(state, 1));
+}
+
+uint32_t EmitPixelQuadSourceLane(EmitterState& state, uint32_t control) {
+	state.builder.RequireCapability(spv::CapabilityGroupNonUniform);
+	state.builder.RequireCapability(spv::CapabilityGroupNonUniformQuad);
+	const auto shift = ShaderPixelQuadHoist() ? state.pixel_quad_source_shift
+	                                        : EmitPixelQuadSourceShift(state);
+	EXIT_IF(shift == 0);
 	return EmitBinaryU32(
 	    state, spv::OpBitwiseAnd,
 	    EmitBinaryU32(state, spv::OpShiftRightLogical, ConstantU32(state, control), shift),
@@ -553,6 +562,28 @@ uint32_t ConvertPositionToClipSpace(EmitterState& state, uint32_t position) {
 }
 
 } // namespace
+
+void PreparePixelQuadDpp(EmitterState& state) {
+	if (!PixelQuadDppEnabled(state) || !ShaderPixelQuadHoist()) {
+		return;
+	}
+	for (const auto* block: state.program.blocks) {
+		for (const auto& inst: *block) {
+			const auto opcode = inst.GetOpcode();
+			if (opcode != IR::ValueOpcode::DppMoveU32 && opcode != IR::ValueOpcode::DppUpdateU32) {
+				continue;
+			}
+			const auto flags = inst.Flags<IR::DppMoveFlags>();
+			const bool needs_source_lane = opcode == IR::ValueOpcode::DppMoveU32 ||
+			                               (!flags.bound_control && !flags.fetch_inactive);
+			if (needs_source_lane && UsePixelQuadDpp(state, flags)) {
+				state.pixel_quad_source_shift = EmitPixelQuadSourceShift(state);
+				return;
+			}
+		}
+	}
+}
+
 uint32_t EmitWqmU64(EmitterState& state, uint32_t value) {
 	const auto shifted_one = state.builder.AllocateId();
 	const auto merged_one  = state.builder.AllocateId();

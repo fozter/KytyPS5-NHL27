@@ -828,6 +828,30 @@ static vk::Device VulkanCreateDevice(GraphicContext&          graphics,
 		features13.shaderIntegerDotProduct     = supported13.shaderIntegerDotProduct;
 		features13.computeFullSubgroups        = supported13.computeFullSubgroups;
 	}
+	if (const char* scope = std::getenv("KYTY_DBG_SINGLE_SUBGROUP_LDS"); scope != nullptr &&
+	    scope[0] != '\0') {
+		if (std::strcmp(scope, "workgroup") == 0) {
+			graphics.single_subgroup_lds_test = SingleSubgroupLdsTest::Workgroup;
+		} else if (std::strcmp(scope, "subgroup") == 0) {
+			graphics.single_subgroup_lds_test = SingleSubgroupLdsTest::Subgroup;
+		} else if (std::strcmp(scope, "live") == 0) {
+			graphics.single_subgroup_lds_test = SingleSubgroupLdsTest::Live;
+		} else {
+			EXIT("KYTY_DBG_SINGLE_SUBGROUP_LDS must be workgroup, subgroup or live");
+		}
+		if (!supported13.computeFullSubgroups || graphics.subgroup_size != 32 ||
+		    graphics.min_subgroup_size != 32 || graphics.max_subgroup_size != 32) {
+			EXIT("Single-subgroup LDS test requires full compute subgroups and a fixed size of 32");
+		}
+		features13.computeFullSubgroups = VK_TRUE;
+	}
+	if (const char* value = std::getenv("KYTY_DBG_LANE_DEMAND_AB");
+	    value != nullptr && std::strcmp(value, "1") == 0) {
+		if (graphics.single_subgroup_lds_test != SingleSubgroupLdsTest::Off) {
+			EXIT("Lane-demand and subgroup LDS tests require separate launches");
+		}
+		graphics.lane_demand_ab_enabled = true;
+	}
 	{
 		// Native f16 arithmetic for plain V_PK_{ADD,MUL,FMA,FMAC}_F16: the feature is enabled whenever
 		// the device has it; experiment NativeFp16 (KYTY_NATIVE_FP16=1) selects the codegen.

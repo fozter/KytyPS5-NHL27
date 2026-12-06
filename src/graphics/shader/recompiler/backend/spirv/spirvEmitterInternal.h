@@ -22,6 +22,7 @@
 #include <string>
 #include <type_traits>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -162,7 +163,9 @@ struct EmitterState {
 	// Experiment BdaLoadGroups: the loads of each group by its first load (built on first use).
 	std::unordered_map<const IR::Inst*, std::vector<const IR::Inst*>> bda_load_groups;
 	bool                                                              bda_load_groups_built = false;
+	std::map<std::pair<bool, uint32_t>, uint32_t> bda_crossing_functions; // (scalar, DWORD count)
 	uint32_t                   pixel_valid_mask_variable             = 0;
+	uint32_t                   pixel_quad_source_shift               = 0;
 	// NHL debugging: KYTY_DBG_LOOP_CAP iteration budget (Function u32), 0 when disabled.
 	uint32_t                   loop_budget_variable                  = 0;
 	uint32_t                   subgroup_local_invocation_id_variable = 0;
@@ -289,9 +292,36 @@ struct ValueEmitContext {
 	// Experiment BdaLoadGroups: the values the first load of a group loaded for the others, with
 	// the label they were loaded in (one emitted in another label loads by itself).
 	std::unordered_map<const IR::Inst*, std::pair<uint32_t, uint32_t>> grouped_loads;
-	uint32_t                                                           scratch_u32_variable = 0;
-	ValueEmitContext*                                                  other_half = nullptr;
-	uint32_t                                                           half       = 0;
+	const IR::Block*                    bda_scanned_block = nullptr;
+	std::unordered_set<const IR::Inst*> bda_exec_boundaries;
+	// Step A (KYTY_F16_LOAD_OPT=1): exact f16 values produced by formatted F16 loads or FP*16Low
+	// instructions, valid in the same IR block (and matching ExecRun branch, if emitted inside one).
+	struct ExactF16Vector {
+		const IR::Block*        block             = nullptr;
+		uint32_t                exec_branch_label = 0;
+		std::array<uint32_t, 4> lanes {};
+	};
+	struct LowHalfValue {
+		const IR::Block* block             = nullptr;
+		uint32_t         exec_branch_label = 0;
+		uint32_t         half_id           = 0;
+	};
+	struct PairHalfValues {
+		const IR::Block*        block             = nullptr;
+		uint32_t                exec_branch_label = 0;
+		std::array<uint32_t, 2> lanes {};
+	};
+	std::unordered_map<const IR::Inst*, ExactF16Vector> exact_f16_vectors;
+	std::unordered_map<const IR::Inst*, LowHalfValue>   low_half_values;
+	std::unordered_map<const IR::Inst*, PairHalfValues> pair_half_values;
+	std::unordered_map<const IR::Inst*, IR::Value>      exact_pack_exec_guard;
+	std::unordered_set<const IR::Inst*>                 skip_f16_lane_extract;
+	std::unordered_set<const IR::Inst*>                 skip_low_half_pack;
+	uint32_t                                            active_exec_branch_label = 0;
+	IR::Value                                           active_exec {};
+	uint32_t                                            scratch_u32_variable     = 0;
+	ValueEmitContext*                                   other_half               = nullptr;
+	uint32_t                                            half                     = 0;
 };
 
 constexpr uint32_t NoImageComponent = 0xffffffffu;
@@ -539,6 +569,7 @@ uint32_t EmitF32BitsToF16RtzBits(EmitterState& state, uint32_t bits);
 void EmitProgram(EmitterState& state);
 
 void DefineGetBdaPointer(EmitterState& state);
+void DefineBdaCrossingFunctions(ValueEmitContext& ctx);
 void DefineIndirectBufferLoads(ValueEmitContext& ctx);
 void DefineBvhIntersect(EmitterState& state);
 void DefineTrinityBvhIntersect(EmitterState& state);

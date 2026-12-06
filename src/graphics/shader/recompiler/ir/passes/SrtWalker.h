@@ -319,8 +319,8 @@ private:
 	bool                             m_cfg_trace_recording = false;
 	// 0 = not ready, 1 = marked by the recording DFS / trace replay, >= 2 = compiled Gather step id + 2.
 	std::vector<uint32_t>            m_cfg_gather_ready_sources;
-	// Per-image activity for plans with control flow; empty when all images are active.
-	std::vector<uint8_t>             m_active_images;
+	// Set when EvaluateRawRead fails a memory reader callback (e.g. non-blocking GPU-dirty read).
+	bool                             m_read_failed = false;
 	// Set by a compiled refresh that completed, cleared at the start of the next RefreshFlatBuffer:
 	// the evaluator mode (-1 none, 0 ordinary without clean partner, 1 ordinary with clean partner,
 	// 2 the clean partner of a mode-1 walker), the tape that refresh executed and the CFG program.

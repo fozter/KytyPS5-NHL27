@@ -877,6 +877,9 @@ struct ResourcePlan {
 	mutable uint32_t                        evaluation_depth       = 0;
 	mutable uint32_t                        evaluation_value_count = 0;
 	mutable std::vector<uint8_t>            active_sources;
+	mutable std::vector<uint8_t>            active_images;
+	mutable std::vector<uint8_t>            init_active_images;
+	mutable int8_t                          has_block_images = -1; // -1 = unknown, 0 = none, 1 = yes
 	mutable std::vector<uint8_t>            visited_blocks;
 	mutable std::vector<uint8_t>            reachable_blocks;
 	mutable std::vector<uint32_t>           pending_blocks;
@@ -915,17 +918,18 @@ struct ResourcePlan {
 	// Per block: the inputs its branch condition depends on (user data, flat words, shader base)
 	// when it depends on nothing else, and the result for the inputs seen last.
 	struct DirectCfCondition {
-		enum class Kind : uint8_t { UserData, Flat, ShaderBase };
+		enum class Kind : uint8_t { UserData, Flat, ShaderBase, VisitedBlock };
 		struct Leaf {
 			Kind     kind  = Kind::UserData;
 			uint32_t index = 0;
 		};
-		static constexpr size_t MaxLeaves = 16;
+		static constexpr size_t MaxLeaves = 32;
 		std::vector<Leaf>     leaves;
 		std::vector<uint64_t> last_values;
-		uint32_t              last_result = 0;
-		bool                  cacheable   = false;
-		bool                  has_last    = false;
+		uint32_t              last_result  = 0;
+		bool                  last_decided = false;
+		bool                  cacheable    = false;
+		bool                  has_last     = false;
 	};
 	mutable std::vector<DirectCfCondition> direct_cf_conditions;
 	// Linearized SRT read expressions (KYTY_SRT_TAPE=1). Built lazily on the GPU thread,

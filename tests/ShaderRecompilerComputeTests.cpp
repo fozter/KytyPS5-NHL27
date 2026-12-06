@@ -344,6 +344,9 @@ struct ImageTestAccess {
 };
 
 struct PipelineCacheTestAccess {
+  static void WarmUpRecords(PipelineCache& cache, PipelineRecord::Records& records) {
+    cache.WarmUp(records);
+  }
   static void SetDriverCache(PipelineCache& cache, vk::PipelineCache driver,
                              const std::filesystem::path& path) {
     RequireEmpty(cache);
@@ -1958,6 +1961,9 @@ void CheckSpirvEmission(const TestCase &test, const std::vector<u32> &spirv) {
   }
   for (const auto &forbidden : test.forbidden_spirv) {
     if (text.find(forbidden) != std::string::npos) {
+      if (std::getenv("KYTY_TEST_DUMP_SPIRV") != nullptr) {
+        std::printf("--- SPIR-V (%s) ---\n%s\n", test.name, text.c_str());
+      }
       Fail(test.name, "SPIR-V disassembly",
            std::string("found forbidden text: ") + forbidden);
     }
@@ -14584,6 +14590,75 @@ public:
     std::printf("[host]    %-32s ok\n", name);
   }
 
+  // Flooring partial tail ranges to the shader's minimum buffer element size avoids NVIDIA
+  // robustBufferAccess2 reading/overwriting past the descriptor range while keeping BindMemo exact.
+  void CheckUnalignedStorageBufferRangeClamping() {
+    constexpr const char *name = "UnalignedStorageBufferRangeClamping";
+    constexpr uintptr_t base = 0x0000000205c00000ull;
+    constexpr uint64_t map_size = 0x10000;
+    EnsureRuntimeContext();
+    int64_t physical = -1;
+    Require(name, "allocate",
+            LibKernel::Memory::KernelAllocateDirectMemory(
+                0, LibKernel::Memory::KernelGetDirectMemorySize(), map_size, map_size, 0,
+                &physical) == 0,
+            "direct memory allocation failed");
+    void *mapped = reinterpret_cast<void *>(base);
+    Require(name, "map",
+            LibKernel::Memory::KernelMapDirectMemory(&mapped, map_size, 0x3, 0x10, physical,
+                                                     map_size) == 0 &&
+                mapped == reinterpret_cast<void *>(base),
+            "direct memory mapping failed");
+    RenderContext context(m_runtime_context);
+    auto &executor = context.GetRenderExecutor();
+    auto bind_once = [&](bool u8, bool u16, uint32_t byte_size) {
+      ShaderModule module;
+      auto &program = module.info;
+      program.stage = ShaderType::Compute;
+      program.info.buffer_u8 = u8;
+      program.info.buffer_u16 = u16;
+      program.info.buffers.push_back({.packed_stride = 1, .read = true});
+      program.info.buffers[0].descriptor_index = 0;
+      program.bindings.descriptor_counts[0] = 1;
+      program.bindings.descriptor_mask = 1;
+      ShaderRecompiler::IR::ResourceSnapshot snapshot;
+      auto &desc = snapshot.buffers.emplace_back();
+      desc.dword_count = 4;
+      const uint64_t addr = base + 0x1000;
+      desc.dwords[0] = static_cast<uint32_t>(addr);
+      desc.dwords[1] = static_cast<uint32_t>((addr >> 32u) & 0xffffu) | (1u << 16u);
+      desc.dwords[2] = byte_size;
+      desc.dwords[3] = 0x00020000u;
+      ShaderStageRuntime runtime{&module, &snapshot};
+      PreparedBindings bindings;
+      executor.PrepareBindings(runtime, bindings);
+      std::array<PreparedBindings *, 1> stages{&bindings};
+      executor.FindBuffers(stages);
+      executor.RebindBuffers(bindings);
+      return bindings.buffers[0];
+    };
+    const auto v32_18 = bind_once(false, false, 18);
+    Require(name, "u32 18->16", v32_18.buffer != nullptr && v32_18.range == 16,
+            "u32 shader did not floor 18-byte descriptor range to 16");
+    const auto v32_2 = bind_once(false, false, 2);
+    Require(name, "u32 2->null", v32_2.buffer == nullptr && v32_2.range == vk::WholeSize,
+            "u32 shader did not turn 2-byte descriptor into null descriptor");
+    // Same (address, 18) reused by u16 shader must NOT receive the u32-floored range from BindMemo.
+    const auto v16_18 = bind_once(false, true, 18);
+    Require(name, "u16 18->18", v16_18.buffer != nullptr && v16_18.range == 18,
+            "u16 shader lost 18-byte range due to memo aliasing");
+    const auto v16_19 = bind_once(false, true, 19);
+    Require(name, "u16 19->18", v16_19.buffer != nullptr && v16_19.range == 18,
+            "u16 shader did not floor 19-byte descriptor range to 18");
+    const auto v16_1 = bind_once(false, true, 1);
+    Require(name, "u16 1->null", v16_1.buffer == nullptr && v16_1.range == vk::WholeSize,
+            "u16 shader did not turn 1-byte descriptor into null descriptor");
+    const auto v8_19 = bind_once(true, false, 19);
+    Require(name, "u8 19->19", v8_19.buffer != nullptr && v8_19.range == 19,
+            "u8 shader lost 19-byte range");
+    std::printf("[host]    %-32s ok\n", name);
+  }
+
   void CheckZeroStrideBufferBinding() {
     constexpr const char *name = "ZeroStrideBufferBinding";
     constexpr uintptr_t base = 0x0000000204c00000ull;
@@ -25808,6 +25883,8 @@ public:
 
 private:
   bool m_rasterization_supported = true;
+  bool m_pipeline_stats_enabled = false;
+  bool m_robust_buffer_access_enabled = false;
   u32   m_skipped_cases          = 0;
 
   RenderContext &Renderer() {
@@ -25843,6 +25920,10 @@ private:
     m_runtime_context.provoking_vertex_last_enabled = m_rasterization_supported;
     m_runtime_context.mesh_shader_enabled = true;
     m_runtime_context.subgroup_size = SubgroupSize();
+    m_runtime_context.pipeline_stats_enabled = m_pipeline_stats_enabled;
+    m_runtime_context.robust_buffer_access_enabled = m_robust_buffer_access_enabled;
+    m_runtime_context.native_draw_parameters_enabled = true;
+    m_runtime_context.ray_query_enabled = true;
     const vk::PhysicalDeviceImageFormatInfo2 block_texel_view_info{
         .format = vk::Format::eBc1RgbaUnormBlock,
         .type = vk::ImageType::e2D,
@@ -26006,6 +26087,8 @@ private:
     available_features2.pNext = &available_ray_query;
     m_physical_device.getFeatures2(&available_features2);
     vk::PhysicalDeviceRobustness2PropertiesEXT robustness2_properties{};
+    vk::PhysicalDeviceFloatControlsProperties float_controls_properties{};
+    robustness2_properties.pNext = &float_controls_properties;
     vk::PhysicalDeviceProperties2 properties2{};
     properties2.pNext = &robustness2_properties;
     m_physical_device.getProperties2(&properties2);
@@ -26101,6 +26184,25 @@ private:
     auto device_features12 = WindowContext::RequiredVulkan12Features();
     device_features12.shaderSharedInt64Atomics = true;
     device_features12.samplerFilterMinmax = true;
+    const bool enable_prod_codegen =
+        Libs::Graphics::ShaderF16LoadOpt() ||
+        (std::getenv("KYTY_NATIVE_FP16") != nullptr && std::getenv("KYTY_NATIVE_FP16")[0] == '1') ||
+        std::getenv("KYTY_DBG_PIPELINE_STATS") != nullptr;
+    if (enable_prod_codegen && available_features12.shaderFloat16 == VK_TRUE) {
+      device_features12.shaderFloat16 = VK_TRUE;
+      uint32_t fp16_modes = 0;
+      if (float_controls_properties.shaderDenormPreserveFloat16) {
+        fp16_modes |= Libs::Graphics::kNativeFp16DenormPreserve;
+      }
+      if (float_controls_properties.shaderSignedZeroInfNanPreserveFloat16) {
+        fp16_modes |= Libs::Graphics::kNativeFp16SignedZeroInfNan;
+      }
+      if (float_controls_properties.shaderRoundingModeRTEFloat16) {
+        fp16_modes |= Libs::Graphics::kNativeFp16RoundTiesEven;
+      }
+      Libs::Graphics::g_shader_native_fp16_modes.store(fp16_modes, std::memory_order_relaxed);
+      Libs::Graphics::g_shader_native_fp16.store(true, std::memory_order_relaxed);
+    }
     vk::PhysicalDeviceWorkgroupMemoryExplicitLayoutFeaturesKHR workgroup_layout{};
     workgroup_layout.workgroupMemoryExplicitLayout = true;
     device_features12.pNext = &device_features11;
@@ -26156,6 +26258,14 @@ private:
     pipeline_robustness.pNext = &maintenance8;
     vk::PhysicalDeviceRobustness2FeaturesEXT robustness2{};
     robustness2.nullDescriptor = true;
+    if (enable_prod_codegen && available_robustness2.robustBufferAccess2 == VK_TRUE) {
+      robustness2.robustBufferAccess2 = VK_TRUE;
+      m_robust_buffer_access_enabled = true;
+      Libs::Graphics::g_shader_robust_buffer_access2.store(true, std::memory_order_relaxed);
+      Libs::Graphics::g_shader_robust_buffer2.store(
+          robustness2_properties.robustStorageBufferAccessSizeAlignment <= 4u,
+          std::memory_order_relaxed);
+    }
     robustness2.pNext = &pipeline_robustness;
     vk::PhysicalDeviceConditionalRenderingFeaturesEXT conditional_rendering{};
     conditional_rendering.conditionalRendering = true;
@@ -26169,7 +26279,15 @@ private:
     vk::PhysicalDeviceRayQueryFeaturesKHR ray_query{};
     ray_query.rayQuery = true;
     ray_query.pNext = &acceleration_structure;
-    device_info.pNext = &ray_query;
+    vk::PhysicalDevicePipelineExecutablePropertiesFeaturesKHR pipeline_stats_feat{};
+    pipeline_stats_feat.pipelineExecutableInfo = VK_TRUE;
+    m_pipeline_stats_enabled = std::getenv("KYTY_DBG_PIPELINE_STATS") != nullptr;
+    if (m_pipeline_stats_enabled) {
+      pipeline_stats_feat.pNext = &ray_query;
+      device_info.pNext = &pipeline_stats_feat;
+    } else {
+      device_info.pNext = &ray_query;
+    }
     vk::PhysicalDeviceFeatures device_features{};
     device_features.shaderStorageImageWriteWithoutFormat = true;
     device_features.shaderStorageImageMultisample = available_features.shaderStorageImageMultisample;
@@ -26208,6 +26326,9 @@ private:
       device_extensions.push_back(
           VK_EXT_ATTACHMENT_FEEDBACK_LOOP_DYNAMIC_STATE_EXTENSION_NAME);
       device_extensions.push_back(VK_EXT_PROVOKING_VERTEX_EXTENSION_NAME);
+    }
+    if (m_pipeline_stats_enabled) {
+      device_extensions.push_back(VK_KHR_PIPELINE_EXECUTABLE_PROPERTIES_EXTENSION_NAME);
     }
     device_info.enabledExtensionCount =
         static_cast<uint32_t>(device_extensions.size());
@@ -32564,6 +32685,104 @@ TestCase CvtPkrtzF16F32SdwaAndOutputModifiers() {
            0x44003c00u},
           {O::V_MOV_B32, O::V_CVT_PKRTZ_F16_F32, O::BUFFER_STORE_DWORD,
            O::S_ENDPGM}};
+}
+
+// Morph-shader pattern: R16G16B16A16_FLOAT formatted loads (including subnormal, -0, +Inf, and
+// partial-record OOB) packed via V_CVT_PKRTZ_F16_F32 and consumed by scalar V_SUB_F16 with
+// op_sel/SDWA lane insert. Under KYTY_F16_LOAD_OPT=1, loads use 32-bit uint words (no ushort),
+// F16->F32->PKRTZ folds directly into v2half (no software 0x38800000 pkrtz), and dead
+// F16LaneExtract shifts are omitted.
+TestCase F16LoadOptMorphPattern() {
+  using O = ShaderOpcode;
+
+  std::vector<u32> code;
+  // Record 0 at byte 0: (1.0h=0x3c00, -2.0h=0xc000, 0.5h=0x3800, subnormal=0x0001)
+  AppendVMovU32(&code, 20, 0);
+  AppendBufferLoadOpcode(&code, 0x03, 0, 20);
+  // Record 1 at byte 8: (3.0h=0x4200, -0.0h=0x8000, 4.0h=0x4400, +Inf=0x7c00)
+  AppendVMovU32(&code, 20, 8);
+  AppendBufferLoadOpcode(&code, 0x03, 4, 20);
+  // Partial-record OOB at byte 40 (buffer is 44 bytes; 40 + 8 > 44 -> zeros)
+  AppendVMovU32(&code, 20, 40);
+  AppendBufferLoadOpcode(&code, 0x03, 8, 20);
+
+  // Pack pairs (rec0.c, rec1.c) via V_CVT_PKRTZ_F16_F32
+  code.push_back(EncodeVop2(0x2f, 12, Vgpr(0), 4));
+  code.push_back(EncodeVop2(0x2f, 13, Vgpr(1), 5));
+  code.push_back(EncodeVop2(0x2f, 14, Vgpr(2), 6));
+  code.push_back(EncodeVop2(0x2f, 15, Vgpr(3), 7));
+  code.push_back(EncodeVop2(0x2f, 16, Vgpr(8), 9));
+
+  // Scalar V_SUB_F16 SDWA: v17.lo = v12.hi (3.0h) - v12.lo (1.0h) = 2.0h (0x4000),
+  // preserving v17.hi = 0xbeef.
+  AppendVMovLiteral(&code, 17, 0xbeef1234u);
+  code.push_back(EncodeVop2(0x33, 17, 0xf9, 12));
+  code.push_back(EncodeVop2Sdwa(12, 4, 2, 5, 4));
+
+  // Scalar V_ADD_F16 SDWA: v18.lo = v17.lo (2.0h) + v12.hi (3.0h) = 5.0h (0x4500),
+  // preserving v18.hi = 0xcafe. Exercises low_half_values chaining.
+  AppendVMovLiteral(&code, 18, 0xcafe1111u);
+  code.push_back(EncodeVop2(0x32, 18, 0xf9, 12));
+  code.push_back(EncodeVop2Sdwa(17, 4, 2, 4, 5));
+
+  for (u32 i = 0; i < 7; ++i) {
+    AppendStoreVgpr(&code, 12 + i, 4 + i);
+  }
+  AppendEnd(&code);
+
+  TestCase test;
+  test.name = "F16LoadOptMorphPattern";
+  test.code = std::move(code);
+  test.initial = {0xc0003c00u, 0x00013800u, 0x80004200u, 0x7c004400u,
+                  0u,          0u,          0u,          0u,
+                  0u,          0u,          0x3c003c00u};
+  test.expected = {0xc0003c00u, 0x00013800u, 0x80004200u, 0x7c004400u,
+                   0x42003c00u, 0x8000c000u, 0x44003800u, 0x7c000001u,
+                   0x00000000u, 0xbeef4000u, 0xcafe4500u};
+  test.user_data = MakeStructuredStorageBufferData(
+      0, 44, false, BufferFormat(Prospero::BufferFormat::k16_16_16_16Float));
+  test.has_user_data = true;
+  test.opcodes = {O::V_MOV_B32, O::BUFFER_LOAD_FORMAT_XYZW,
+                  O::V_CVT_PKRTZ_F16_F32, O::V_SUB_F16, O::V_ADD_F16,
+                  O::BUFFER_STORE_DWORD, O::S_ENDPGM};
+  if (Libs::Graphics::ShaderF16LoadOpt() && Libs::Graphics::ShaderF16Converts()) {
+    test.forbidden_spirv = {"OpLoad %ushort",
+                            "OpShiftLeftLogical %uint %uint_1 %uint_4"};
+    if (Libs::Graphics::ShaderBranchlessFormattedLoads() ||
+        Libs::Graphics::ShaderNativePkrtz()) {
+      test.forbidden_spirv.push_back("OpConstant %uint 947912704");
+    }
+  }
+  return test;
+}
+
+TestCase NativePkrtzComputedF32() {
+  using O = ShaderOpcode;
+
+  std::vector<u32> code;
+  // Load two F32 values (1.5f, -2.25f) and add 0.5f -> (2.0f, -1.75f)
+  AppendVMovU32(&code, 20, 0);
+  AppendBufferLoadDword(&code, 0, 20);
+  AppendVMovU32(&code, 20, 4);
+  AppendBufferLoadDword(&code, 1, 20);
+  AppendVMovLiteral(&code, 2, 0x3f000000u); // 0.5f
+  code.push_back(EncodeVop2(0x03, 3, Vgpr(0), 2)); // v3 = 2.0f
+  code.push_back(EncodeVop2(0x03, 4, Vgpr(1), 2)); // v4 = -1.75f
+  code.push_back(EncodeVop2(0x2f, 5, Vgpr(3), 4)); // pack(2.0f, -1.75f) -> 0xbf004000
+  AppendStoreVgpr(&code, 5, 2);
+  AppendEnd(&code);
+
+  TestCase test;
+  test.name = "NativePkrtzComputedF32";
+  test.code = std::move(code);
+  test.initial = {0x3fc00000u, 0xc0100000u, 0u};
+  test.expected = {0x3fc00000u, 0xc0100000u, 0xbf004000u};
+  test.opcodes = {O::V_MOV_B32, O::BUFFER_LOAD_DWORD, O::V_ADD_F32,
+                  O::V_CVT_PKRTZ_F16_F32, O::BUFFER_STORE_DWORD, O::S_ENDPGM};
+  if (Libs::Graphics::ShaderNativePkrtz()) {
+    test.forbidden_spirv = {"OpConstant %uint 947912704"};
+  }
+  return test;
 }
 
 TestCase PackedMinMaxF16NanAndSignedZeroEdges() {
@@ -41554,6 +41773,101 @@ TestCase FlatLoadVariants() {
                  O::FLAT_LOAD_DWORDX4, O::BUFFER_STORE_DWORD, O::S_ENDPGM}};
   test.bda_mappings = {{0, static_cast<u32>(byte_offset)}};
   return test;
+}
+
+std::vector<TestCase> BdaGroupedLoadCases() {
+  using O = ShaderOpcode;
+  constexpr uint64_t Missing = 0x110000000ull;
+  constexpr uint64_t Mapped = Missing + BufferCache::CACHING_PAGESIZE;
+  constexpr u32 SourceWord = 16;
+  constexpr u32 Canary = 0xcafef00du;
+  TestCase base;
+  base.initial.assign(SourceWord, Canary);
+  base.initial.insert(base.initial.end(),
+                      {0x13121110u, 0x17161514u, 0x1b1a1918u, 0x1f1e1d1cu,
+                       0x23222120u, 0x27262524u, 0x2b2a2928u, 0x2f2e2d2cu,
+                       Canary});
+  base.expected = base.initial;
+  base.bda_mappings = {{Mapped, SourceWord * 4}};
+  base.faults = {Missing, {1u << (BufferCache::PageIndex(Missing) & 31u)}};
+  base.compute_info.wave_size = 32;
+  base.compute_info.threads_num[0] = base.compute_info.threads_num[1] =
+      base.compute_info.threads_num[2] = 1;
+  base.has_compute_info = true;
+
+  std::vector<TestCase> cases;
+  for (const u32 segment : {0u, 2u}) {
+    auto test = base;
+    test.name = segment == 0 ? "FlatX4PageSplitAndAliasingStore" : "GlobalX4PageSplitAndAliasingStore";
+    auto &code = test.code;
+    AppendVMovLiteral(&code, 20, static_cast<u32>(Mapped - 7));
+    AppendVMovU32(&code, 21, static_cast<u32>(Mapped >> 32u));
+    AppendVMovLiteral(&code, 12, 0x76543210u);
+    code.insert(code.end(), {EncodeFlat0(0x0e, segment), EncodeFlat1(4, 0x7d, 0, 20)});
+    // The following load starts at byte 9 of the mapped page and overlaps this store.
+    AppendStoreVgpr(&code, 12, SourceWord + 3);
+    code.push_back(0xbbfd0000u); // S_WAITCNT_VSCNT null, 0.
+    code.insert(code.end(), {EncodeFlat0(0x0e, segment, 16), EncodeFlat1(8, 0x7d, 0, 20)});
+    for (u32 i = 0; i < 8; ++i) AppendStoreVgpr(&code, 4 + i, i);
+    AppendEnd(&code);
+    const std::array words{0u, 0x10000000u, 0x14131211u, 0x18171615u,
+                           0x101b1a19u, 0x20765432u, 0x24232221u, 0x28272625u};
+    std::copy(words.begin(), words.end(), test.expected.begin());
+    test.expected[SourceWord + 3] = 0x76543210u;
+    test.opcodes = {O::V_MOV_B32, O::FLAT_LOAD_DWORDX4, O::BUFFER_STORE_DWORD,
+                    O::S_WAITCNT_VSCNT, O::S_ENDPGM};
+    cases.push_back(std::move(test));
+  }
+  {
+    auto test = base;
+    test.name = "GlobalX2ExecChangeAtPageBoundary";
+    auto &code = test.code;
+    AppendVMovLiteral(&code, 20, static_cast<u32>(Mapped - 8));
+    AppendVMovU32(&code, 21, static_cast<u32>(Mapped >> 32u));
+    AppendVMovLiteral(&code, 4, Canary);
+    AppendVMovLiteral(&code, 5, Canary + 1);
+    // Read EXEC=0 from the buffer so the masked load is guarded at run time.
+    AppendVMovU32(&code, 12, 0);
+    AppendBufferLoadDword(&code, 12, 12);
+    code.push_back(EncodeVop1(0x02, 10, Vgpr(12))); // V_READFIRSTLANE_B32
+    code.push_back(EncodeSop1(0x04, 8, 126));       // Save EXEC.
+    code.push_back(EncodeSMovB32(126, 10));
+    code.insert(code.end(), {EncodeFlat0(0x0d, 2), EncodeFlat1(4, 0x7d, 0, 20)});
+    code.push_back(EncodeSop1(0x04, 126, 8));
+    code.insert(code.end(), {EncodeFlat0(0x0d, 2, 8), EncodeFlat1(6, 0x7d, 0, 20)});
+    for (u32 i = 0; i < 4; ++i) AppendStoreVgpr(&code, 4 + i, i);
+    AppendEnd(&code);
+    test.initial[0] = 0u;
+    test.expected[0] = Canary;
+    test.expected[1] = Canary + 1;
+    test.expected[2] = test.initial[SourceWord];
+    test.expected[3] = test.initial[SourceWord + 1];
+    test.faults.words = {0u};
+    test.opcodes = {O::V_MOV_B32, O::BUFFER_LOAD_DWORD, O::V_READFIRSTLANE_B32, O::S_MOV_B32,
+                    O::S_MOV_B64, O::FLAT_LOAD_DWORDX2, O::BUFFER_STORE_DWORD, O::S_ENDPGM};
+    cases.push_back(std::move(test));
+  }
+  {
+    auto test = base;
+    test.name = "ScalarX8X4LoadsAcrossMissingPage";
+    auto &code = test.code;
+    AppendSMovLiteral(&code, 8, static_cast<u32>(Mapped - 16));
+    AppendSMovLiteral(&code, 9, static_cast<u32>(Mapped >> 32u));
+    code.push_back(EncodeSop2(0x00, 8, 8, 4)); // Group ID supplies a runtime base.
+    code.insert(code.end(), {EncodeSmem0(0x03, 12, 4), EncodeSmem1(0, 125),
+                             EncodeSmem0(0x02, 20, 4), EncodeSmem1(32, 125)});
+    for (u32 i = 0; i < 12; ++i) AppendStoreSgpr(&code, 12 + i, i);
+    AppendEnd(&code);
+    std::fill_n(test.expected.begin(), 4, 0u);
+    std::copy_n(test.initial.begin() + SourceWord, 8, test.expected.begin() + 4);
+    test.compute_info.group_id[0] = true;
+    test.compute_info.workgroup_register = 4;
+    test.gpu_scalar_data = true;
+    test.opcodes = {O::S_MOV_B32, O::S_ADD_U32, O::S_LOAD_DWORDX8, O::S_LOAD_DWORDX4,
+                    O::V_MOV_B32, O::BUFFER_STORE_DWORD, O::S_ENDPGM};
+    cases.push_back(std::move(test));
+  }
+  return cases;
 }
 
 TestCase FlatSubdwordLoadsApplyByteOffset() {
@@ -52221,6 +52535,7 @@ std::vector<TestCase> MakeCases() {
   cases.push_back(FlatLoadDlcCaptured(64));
   AddCase(FlatStoreSlcCaptured);
   AddCase(FlatLoadVariants);
+  for (auto &test : BdaGroupedLoadCases()) cases.push_back(std::move(test));
   AddCase(FlatSubdwordLoadsApplyByteOffset);
   cases.push_back(GlobalLoadShortD16Captured(32));
   cases.push_back(GlobalLoadShortD16Captured(64));
@@ -59838,6 +60153,25 @@ void CheckPm4RewindResume(RenderContext &renderer) {
 
 #include "ResourceReplayBenchmark.inc"
 
+struct KyprV3Reader {
+  std::span<const uint8_t> b;
+  size_t o = 0;
+  bool ok = true;
+  template <typename T> void Field(T &v) {
+    if (!ok || b.size() - o < sizeof(T)) { ok = false; return; }
+    std::memcpy(&v, b.data() + o, sizeof(T));
+    o += sizeof(T);
+  }
+  template <typename T> void Array(std::vector<T> &v) {
+    uint32_t n = 0;
+    Field(n);
+    if (!ok || (b.size() - o) / sizeof(T) < n) { ok = false; return; }
+    v.resize(n);
+    if (n) { std::memcpy(v.data(), b.data() + o, n * sizeof(T)); o += n * sizeof(T); }
+  }
+  bool Done() const { return ok && o == b.size(); }
+};
+
 } // namespace
 } // namespace Libs::Graphics
 
@@ -60052,6 +60386,269 @@ int main(int argc, char **argv) {
     RunCase(&vulkan, CvtPkrtzF16F32SubnormalRoundsTowardZero());
     RunCase(&vulkan, CvtPkrtzF16F32RuntimeEdges());
     RunCase(&vulkan, CvtPkrtzF16F32SdwaAndOutputModifiers());
+    return 0;
+  }
+  if (argc == 2 && std::strcmp(argv[1], "--f16-load-opt-only") == 0) {
+    VulkanHarness vulkan;
+    RunCase(&vulkan, F16LoadOptMorphPattern());
+    RunCase(&vulkan, NativePkrtzComputedF32());
+    return 0;
+  }
+  if (argc == 2 && std::strcmp(argv[1], "--native-f16-ops-only") == 0) {
+    VulkanHarness vulkan;
+    RunCase(&vulkan, VectorSpecialF16Ops());
+    RunCase(&vulkan, PackedMinMaxF16NanAndSignedZeroEdges());
+    return 0;
+  }
+  if (argc == 3 && std::strcmp(argv[1], "--replay-store") == 0) {
+    VulkanHarness vulkan;
+    std::vector<uint8_t> bytes;
+    if (std::FILE *f = std::fopen(argv[2], "rb"); f != nullptr) {
+      std::fseek(f, 0, SEEK_END);
+      const long sz = std::ftell(f);
+      std::fseek(f, 0, SEEK_SET);
+      if (sz > 0) {
+        bytes.resize(static_cast<size_t>(sz));
+        bytes.resize(std::fread(bytes.data(), 1, bytes.size(), f));
+      }
+      std::fclose(f);
+    }
+    uint32_t magic = 0, version = 0;
+    if (bytes.size() >= 8) {
+      std::memcpy(&magic, bytes.data(), 4);
+      std::memcpy(&version, bytes.data() + 4, 4);
+    }
+    if (magic == 0x5250594bu && version == 3u) {
+      struct MeshV3 : Libs::Graphics::ShaderWorkgroupInputInfo {
+        uint32_t input_primitive = 0, primitives_per_group = 0, vertices_per_group = 0;
+        uint32_t max_vertices = 0, max_primitives = 0, provoking_vertex = 0;
+        bool fast_launch = false;
+      };
+      struct TessV3 {
+        uint32_t input_control_points = 0, output_control_points = 0, ls_stride = 0;
+        uint32_t hs_stride = 0, domain = 0, partitioning = 0, output_topology = 0;
+      };
+#pragma pack(push, 1)
+      struct StaticParamsV3 {
+        bool negative_one_to_one, depth_clip_enable;
+        vk::PrimitiveTopology topology;
+        bool primitive_restart_enable;
+        uint32_t samples;
+        bool sample_shading_enable, alpha_to_coverage_enable;
+        uint32_t color_mask[8];
+        bool cull_front, cull_back, face, provoking_vtx_last;
+        vk::PolygonMode polygon_mode;
+        uint8_t color_srcblend[8], color_comb_fcn[8], color_destblend[8];
+        uint8_t alpha_srcblend[8], alpha_comb_fcn[8], alpha_destblend[8];
+        bool separate_alpha_blend[8], blend_enable[8];
+      };
+#pragma pack(pop)
+      static_assert(sizeof(StaticParamsV3) == 117);
+      using V3Reader = KyprV3Reader;
+      const auto map_stage = [](uint32_t raw) -> ShaderType {
+        return static_cast<ShaderType>(raw >= 4u ? raw - 1u : raw);
+      };
+      const auto read_vs = [&](V3Reader &r, ShaderVertexInputInfo &info) {
+        r.Field(info.resources);
+        r.Field(info.resources_dst);
+        r.Field(info.buffers);
+        uint32_t raw_logical = 0;
+        r.Field(raw_logical);
+        info.logical_stage = map_stage(raw_logical);
+        r.Field(info.wave_size);
+        r.Field(info.native_draw.registers);
+        r.Field(info.native_draw.indexed);
+        r.Field(info.resources_num);
+        r.Field(info.fetch_attrib_reg);
+        r.Field(info.fetch_buffer_reg);
+        r.Field(info.buffers_num);
+        r.Field(info.scratch_size_dwords);
+        r.Field(info.pa_cl_vs_out_cntl);
+        r.Field(info.clip_space.scale);
+        r.Field(info.clip_space.offset);
+        r.Field(info.clip_space.half_extent);
+        r.Field(info.clip_space.enabled);
+        MeshV3 mv3{};
+        r.Field(mv3);
+        static_cast<ShaderWorkgroupInputInfo &>(info.mesh) = mv3;
+        info.mesh.input_primitive = mv3.input_primitive;
+        info.mesh.primitives_per_group = mv3.primitives_per_group;
+        info.mesh.vertices_per_group = mv3.vertices_per_group;
+        info.mesh.max_vertices = mv3.max_vertices;
+        info.mesh.max_primitives = mv3.max_primitives;
+        info.mesh.provoking_vertex = mv3.provoking_vertex;
+        info.mesh.fast_launch = mv3.fast_launch;
+        r.Field(info.tess);
+        bool fetch_ext = false, fetch_emb = false;
+        r.Field(fetch_ext);
+        r.Field(fetch_emb);
+      };
+      const auto read_ps = [](V3Reader &r, ShaderPixelInputInfo &info) {
+        r.Field(info.pixel_quad_correct);
+        r.Field(info.interpolator_settings);
+        r.Field(info.input_num);
+        r.Field(info.wave_size);
+        r.Field(info.ps_system_input_base);
+        r.Field(info.custom_interpolation_mask);
+        r.Field(info.ps_perspective_center_vgpr);
+        r.Field(info.target_output_mode);
+        r.Field(info.target_shader_mask);
+        r.Field(info.target_export_mapping);
+        r.Field(info.scratch_size_dwords);
+        r.Field(info.ps_pos_x);
+        r.Field(info.ps_pos_y);
+        r.Field(info.ps_pos_z);
+        r.Field(info.ps_pos_w);
+        r.Field(info.ps_front_face);
+        r.Field(info.ps_ancillary);
+        r.Field(info.ps_no_perspective);
+        r.Field(info.ps_pixel_kill_enable);
+        r.Field(info.ps_depth_export_enable);
+        r.Field(info.ps_sample_mask_export_enable);
+        r.Field(info.ps_sample_shading);
+        r.Field(info.ps_early_z);
+        bool noop = false;
+        r.Field(noop);
+        r.Field(info.dual_source_blending);
+        r.Field(info.alpha_blend_source);
+        r.Field(info.ps_front_face_all_bits);
+        r.Field(info.ps_perspective_sample_vgpr);
+        r.Field(info.ps_perspective_centroid_vgpr);
+      };
+      const auto read_cs = [](V3Reader &r, ShaderComputeInputInfo &info) {
+        r.Field(info.threads_num);
+        r.Field(info.lds_size_dwords);
+        r.Field(info.scratch_size_dwords);
+        r.Field(info.host_subgroup_size);
+        r.Field(info.wave_size);
+        r.Field(info.dispatch_threads_num);
+        r.Field(info.group_id);
+        r.Field(info.dispatch_thread_dimensions);
+        r.Field(info.thread_ids_num);
+        r.Field(info.workgroup_register);
+        r.Field(info.tg_size_en);
+        r.Field(info.float_mode);
+        r.Field(info.workgroup_counts);
+        r.Field(info.lds_storage);
+      };
+      PipelineRecord::Records records;
+      size_t off = 8;
+      while (bytes.size() - off >= 16) {
+        uint32_t rtype = 0, rsz = 0;
+        std::memcpy(&rtype, bytes.data() + off, 4);
+        std::memcpy(&rsz, bytes.data() + off + 4, 4);
+        off += 16;
+        if (bytes.size() - off < rsz) break;
+        V3Reader r{std::span<const uint8_t>(bytes.data() + off, rsz)};
+        off += rsz;
+        if (rtype == 1u) {
+          PipelineRecord::Program p;
+          uint32_t raw_stage = 0;
+          r.Field(raw_stage);
+          p.stage = map_stage(raw_stage);
+          r.Field(p.hash);
+          r.Field(p.shader_base);
+          r.Field(p.push_data_cursor);
+          r.Array(p.code);
+          r.Array(p.back_code);
+          r.Array(p.user_data);
+          r.Array(p.reads);
+          r.Array(p.raw_reads);
+          if (p.stage == ShaderType::Vertex) read_vs(r, p.vertex);
+          else if (p.stage == ShaderType::Pixel) read_ps(r, p.pixel);
+          else if (p.stage == ShaderType::Compute) read_cs(r, p.compute);
+          if (!r.Done()) { std::printf("[replay-store] bad prog #%zu\n", records.programs.size()); break; }
+          records.programs.push_back(std::move(p));
+        } else if (rtype == 2u) {
+          PipelineRecord::GraphicsPipeline g;
+          r.Field(g.vertex_program);
+          r.Field(g.pixel_program);
+          r.Field(g.rendering.color_formats);
+          r.Field(g.rendering.depth_format);
+          r.Field(g.rendering.stencil_format);
+          r.Field(g.rendering.color_count);
+          for (auto &b : g.vertex_input.bindings) { r.Field(b.stride); r.Field(b.instance); }
+          for (auto &a : g.vertex_input.attributes) { r.Field(a.offset); r.Field(a.binding); }
+          r.Field(g.vertex_input.binding_count);
+          r.Field(g.vertex_input.attribute_count);
+          StaticParamsV3 sp3{};
+          r.Field(sp3);
+          g.static_params.negative_one_to_one = sp3.negative_one_to_one;
+          g.static_params.depth_clip_enable = sp3.depth_clip_enable;
+          g.static_params.topology = sp3.topology;
+          g.static_params.primitive_restart_enable = sp3.primitive_restart_enable;
+          g.static_params.samples = sp3.samples;
+          g.static_params.sample_shading_enable = sp3.sample_shading_enable;
+          g.static_params.alpha_to_coverage_enable = sp3.alpha_to_coverage_enable;
+          std::memcpy(g.static_params.color_mask, sp3.color_mask, sizeof(sp3.color_mask));
+          g.static_params.provoking_vtx_last = sp3.provoking_vtx_last;
+          g.static_params.polygon_mode = sp3.polygon_mode;
+          std::memcpy(g.static_params.color_srcblend, sp3.color_srcblend, 8);
+          std::memcpy(g.static_params.color_comb_fcn, sp3.color_comb_fcn, 8);
+          std::memcpy(g.static_params.color_destblend, sp3.color_destblend, 8);
+          std::memcpy(g.static_params.alpha_srcblend, sp3.alpha_srcblend, 8);
+          std::memcpy(g.static_params.alpha_comb_fcn, sp3.alpha_comb_fcn, 8);
+          std::memcpy(g.static_params.alpha_destblend, sp3.alpha_destblend, 8);
+          std::memcpy(g.static_params.separate_alpha_blend, sp3.separate_alpha_blend, 8);
+          std::memcpy(g.static_params.blend_enable, sp3.blend_enable, 8);
+          read_vs(r, g.vertex);
+          if (g.pixel_program != PipelineRecord::NoProgram) read_ps(r, g.pixel);
+          if (!r.Done()) { std::printf("[replay-store] bad gfx #%zu\n", records.graphics.size()); break; }
+          records.graphics.push_back(std::move(g));
+        } else if (rtype == 3u) {
+          PipelineRecord::ComputePipeline c;
+          r.Field(c.program);
+          read_cs(r, c.compute);
+          if (!r.Done()) { std::printf("[replay-store] bad cmp #%zu\n", records.compute.size()); break; }
+          records.compute.push_back(std::move(c));
+        }
+      }
+      std::printf("[replay-store] parsed KYPR v3: programs=%zu graphics=%zu compute=%zu\n",
+                  records.programs.size(), records.graphics.size(), records.compute.size());
+      // Synthesize a depth-only graphics pipeline for any Vertex program that has no graphics
+      // pipeline record so NVIDIA compiles it to SASS and emits NHL27PSTAT.
+      if (std::getenv("KYTY_REPLAY_SYNTH_VS") != nullptr) {
+        std::unordered_set<uint32_t> covered;
+        for (const auto &g : records.graphics) covered.insert(g.vertex_program);
+        for (uint32_t i = 0; i < records.programs.size(); ++i) {
+          if (records.programs[i].stage == ShaderType::Vertex && !covered.contains(i)) {
+            PipelineRecord::GraphicsPipeline g{};
+            g.vertex_program = i;
+            g.pixel_program = PipelineRecord::NoProgram;
+            g.rendering.depth_format = vk::Format::eD32Sfloat;
+            g.static_params.topology = vk::PrimitiveTopology::eTriangleList;
+            g.vertex = records.programs[i].vertex;
+            records.graphics.push_back(std::move(g));
+          }
+        }
+      }
+      std::fflush(stdout);
+      RenderContext context(vulkan.RuntimeContext());
+      PipelineCacheTestAccess::WarmUpRecords(context.GetPipelineCache(), records);
+      const auto pipelines = PipelineCacheTestAccess::Pipelines(context.GetPipelineCache());
+      const auto compiled = PipelineCacheTestAccess::Compiled(context.GetPipelineCache());
+      std::printf("[replay-store] built graphics=%zu compute=%zu vs=%u ps=%u cs=%u\n",
+                  pipelines[0], pipelines[1], compiled[1], compiled[2], compiled[3]);
+      std::fflush(stdout);
+      return 0;
+    }
+    const auto temp_dir =
+        std::filesystem::temp_directory_path() /
+        fmt::format("kyty_replay_store_{}",
+                    std::chrono::steady_clock::now().time_since_epoch().count());
+    std::filesystem::create_directories(temp_dir);
+    const auto temp_store = temp_dir / "REPLAY.shaders";
+    std::filesystem::copy_file(argv[2], temp_store);
+    {
+      RenderContext context(vulkan.RuntimeContext(), temp_store);
+      const auto pipelines = PipelineCacheTestAccess::Pipelines(context.GetPipelineCache());
+      const auto compiled = PipelineCacheTestAccess::Compiled(context.GetPipelineCache());
+      std::printf("[replay-store] graphics=%zu compute=%zu vs=%u ps=%u cs=%u\n",
+                  pipelines[0], pipelines[1], compiled[1], compiled[2], compiled[3]);
+      std::fflush(stdout);
+    }
+    std::error_code ec;
+    std::filesystem::remove_all(temp_dir, ec);
     return 0;
   }
   if (argc == 2 && std::strcmp(argv[1], "--relaxed-float-only") == 0) {
@@ -60488,6 +61085,11 @@ int main(int argc, char **argv) {
     RunCase(&vulkan, ScalarSextConstantsAndAliases());
     return 0;
   }
+  if (argc == 2 && std::strcmp(argv[1], "--bda-groups-only") == 0) {
+    VulkanHarness vulkan;
+    for (const auto &test : BdaGroupedLoadCases()) RunCase(&vulkan, test);
+    return 0;
+  }
   if (argc == 2 && std::strcmp(argv[1], "--flat-d16-only") == 0) {
     VulkanHarness vulkan;
     for (const auto opcode : {ShaderOpcode::BUFFER_LOAD_SHORT_D16, ShaderOpcode::BUFFER_LOAD_SHORT_D16_HI})
@@ -60723,6 +61325,7 @@ int main(int argc, char **argv) {
   if (argc == 2 && std::strcmp(argv[1], "--robust-buffer-only") == 0) {
     VulkanHarness vulkan;
     vulkan.CheckNullStorageBufferDescriptor();
+    vulkan.CheckUnalignedStorageBufferRangeClamping();
     for (const u32 wave : {32u, 64u}) {
       for (const bool robust : {false, true}) RunCase(&vulkan, BufferTailAccesses(wave, robust));
     }
