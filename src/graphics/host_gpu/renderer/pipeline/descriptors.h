@@ -90,6 +90,25 @@ struct ProgramImageMemo {
 	// The attachments of that draw (RenderExecutor::m_lean_targets): its layout transitions hold
 	// for draws with the same ones.
 	uint64_t lean_targets = 0;
+	// Per-program sampler cache so alternating programs reuse NativeSampler results.
+	std::vector<ShaderRecompiler::IR::DescriptorValue> last_samplers;
+	std::vector<vk::Sampler>                           samplers;
+	// Precomputed CommitBindings write & image-slot layout for this immutable program.
+	struct CommitWriteTemplate {
+		uint32_t                          dst_binding      = 0;
+		vk::DescriptorType                descriptor_type  = vk::DescriptorType::eStorageBuffer;
+		uint32_t                          descriptor_count = 0;
+		ShaderRecompiler::IR::DescriptorBindingKind kind             = ShaderRecompiler::IR::DescriptorBindingKind::Buffers;
+		uint32_t                          image_offset     = UINT32_MAX;
+	};
+	struct CommitTemplate {
+		bool                                                           valid       = false;
+		uint32_t                                                       image_count = 0;
+		vk::ShaderStageFlags                                           stage {};
+		std::array<uint32_t, ShaderRecompiler::IR::ImageBindingCount>  image_starts {};
+		std::vector<CommitWriteTemplate>                               writes;
+		std::vector<uint32_t>                                          image_offsets;
+	} commit_template;
 };
 
 struct ProgramBufferMemo;

@@ -904,6 +904,7 @@ struct ResourcePlan {
 	mutable std::vector<int32_t>       direct_eval_to_flat;
 	mutable uint32_t                   direct_max_user_data   = 0;
 	mutable bool                       direct_eval_all_unique = false;
+	mutable bool                       direct_all_ordinary    = false;
 	// Per descriptor source, 8 entries: the flat offset a dword copies (ReadConst of one slot),
 	// or -1 when the dword needs the IR walk. Built with direct_srt_reads.
 	mutable std::vector<int32_t>       direct_descriptor_offsets;

@@ -418,12 +418,7 @@ bool GuestReadLog::Read(uint64_t address, void* data, uint64_t size, bool strict
 		return false;
 	}
 	const auto offset = static_cast<uint32_t>(m_bytes.size());
-	const size_t new_size = static_cast<size_t>(offset) + static_cast<size_t>(size);
-	if (m_bytes.capacity() < new_size) [[unlikely]] {
-		m_bytes.reserve(std::max<size_t>(new_size, std::max<size_t>(1024u, m_bytes.capacity() * 2u)));
-	}
-	m_bytes.resize(new_size);
-	uint8_t* dst = m_bytes.data() + offset;
+	uint8_t*   dst    = m_bytes.alloc(static_cast<size_t>(size));
 	switch (size) {
 		case 4: std::memcpy(dst, data, 4); break;
 		case 8: std::memcpy(dst, data, 8); break;
@@ -561,7 +556,6 @@ bool GuestReadLog::StillValid(bool without_faults) const {
 	if (m_failed) {
 		return stale(AheadDiag::g.stale_flag, 0);
 	}
-	std::array<uint8_t, StrictCheckBytes> buffer {};
 	// Consecutive entries mostly lie on one page: its protection is looked up once.
 	uint64_t   protected_page = ~uint64_t {0};
 	bool       page_protected = false;
@@ -645,6 +639,7 @@ bool GuestReadLog::StillValid(bool without_faults) const {
 				}
 			}
 			// As specialization memory is read on the execution thread: GPU-owned bytes fail.
+			std::array<uint8_t, StrictCheckBytes> buffer;
 			if (entry.size > buffer.size() ||
 			    !(known_clean(entry.address, entry.size, true)
 			          ? Libs::LibKernel::Memory::TryReadBacking(entry.address, buffer.data(), entry.size)
@@ -721,18 +716,35 @@ bool GuestReadLog::StillValid(bool without_faults) const {
 	};
 	// A run of reads on one page that no later operation writes, none strict or possibly
 	// GPU-owned, needs no check at all: one lookup instead of a pass over its reads.
-	for (size_t i = 0; i < m_entries.size();) {
-		const auto& entry = m_entries[i];
-		if (entry.run_count != 0 && skips && !verify_skips &&
-		    PageWriteSeq::Last(entry.address & ~uint64_t {0xfff}, 1) <= m_base) {
-			if (stage_stats) {
-				StageStats::g_check_skipped[without_faults ? 1 : 0].fetch_add(entry.run_count, std::memory_order_relaxed);
+	const bool fast_skip = skips && !verify_skips;
+	const size_t entry_count = m_entries.size();
+	const Entry* entries     = m_entries.data();
+	if (fast_skip && !stage_stats) [[likely]] {
+		for (size_t i = 0; i < entry_count;) {
+			const auto& entry = entries[i];
+			if (entry.run_count != 0 &&
+			    PageWriteSeq::Last(entry.address & ~uint64_t {0xfff}, 1) <= m_base) {
+				i += entry.run_count;
+				continue;
 			}
-			i += entry.run_count;
-			continue;
+			if (!check_entry(entry)) return false;
+			i++;
 		}
-		if (!check_entry(entry)) return false;
-		i++;
+	} else {
+		for (size_t i = 0; i < entry_count;) {
+			const auto& entry = entries[i];
+			if (entry.run_count != 0 && fast_skip &&
+			    PageWriteSeq::Last(entry.address & ~uint64_t {0xfff}, 1) <= m_base) {
+				if (stage_stats) {
+					StageStats::g_check_skipped[without_faults ? 1 : 0].fetch_add(entry.run_count,
+					                                                              std::memory_order_relaxed);
+				}
+				i += entry.run_count;
+				continue;
+			}
+			if (!check_entry(entry)) return false;
+			i++;
+		}
 	}
 	if (stats) {
 		AheadDiag::g.used.fetch_add(1, std::memory_order_relaxed);

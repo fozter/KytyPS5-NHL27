@@ -919,6 +919,9 @@ static void Record(const Sample& sample, int result, uint64_t ns) {
 } // namespace GpuFaultStacks
 
 bool KytyExceptionHandler(const Common::HostException::ExceptionInfo& exception_info) {
+	if (Common::Sampler::InUnwind()) {
+		return false;
+	}
 	const auto* info = &exception_info;
 
 	if (info->type == Common::HostException::ExceptionType::IllegalInstruction &&

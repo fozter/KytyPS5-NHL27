@@ -508,16 +508,19 @@ private:
 // All stage static keys end with the same process/device/experiment codegen words.
 // Caching them per thread keyed on (Experiments::Mask, device capability bits) avoids
 // ~35 helper checks and atomic loads on every single draw/dispatch stage key build.
+struct CachedCodegenTail {
+	uint64_t                 exp_mask    = 0;
+	uint32_t                 dev_bits    = 0;
+	uint32_t                 gfx_count   = 0;
+	uint32_t                 cs_count    = 0;
+	bool                     initialized = false;
+	std::array<uint32_t, 16> gfx_words {};
+	std::array<uint32_t, 16> cs_words {};
+};
+thread_local CachedCodegenTail t_codegen_tail_cache;
+
 void AppendCachedCodegenOptions(StaticKeyBuilder& words, bool include_lds_lane_slots) {
-	struct CachedTail {
-		uint64_t                exp_mask = ~uint64_t {0};
-		uint32_t                dev_bits = ~uint32_t {0};
-		std::array<uint32_t, 16> gfx_words {};
-		uint32_t                gfx_count = 0;
-		std::array<uint32_t, 16> cs_words {};
-		uint32_t                cs_count = 0;
-	};
-	static thread_local CachedTail cache {};
+	auto&          cache    = t_codegen_tail_cache;
 	const uint64_t exp_mask = Common::Experiments::Mask();
 	const uint32_t dev_bits =
 	    (static_cast<uint32_t>(g_shader_native_fp16.load(std::memory_order_relaxed)) << 0u) |
@@ -528,7 +531,7 @@ void AppendCachedCodegenOptions(StaticKeyBuilder& words, bool include_lds_lane_s
 	    (static_cast<uint32_t>(g_shader_storage_align4.load(std::memory_order_relaxed)) << 5u) |
 	    (static_cast<uint32_t>(g_shader_robust_buffer2.load(std::memory_order_relaxed)) << 6u) |
 	    ((g_shader_native_fp16_modes.load(std::memory_order_relaxed) & 0xffu) << 8u);
-	if (cache.exp_mask != exp_mask || cache.dev_bits != dev_bits) [[unlikely]] {
+	if (!cache.initialized || cache.exp_mask != exp_mask || cache.dev_bits != dev_bits) [[unlikely]] {
 		const auto build = [](std::array<uint32_t, 16>& out, uint32_t& count, bool with_lds) {
 			count = 0;
 			const auto push = [&](uint32_t w) { out[count++] = w; };
@@ -551,8 +554,9 @@ void AppendCachedCodegenOptions(StaticKeyBuilder& words, bool include_lds_lane_s
 		};
 		build(cache.gfx_words, cache.gfx_count, true);
 		build(cache.cs_words, cache.cs_count, false);
-		cache.exp_mask = exp_mask;
-		cache.dev_bits = dev_bits;
+		cache.exp_mask    = exp_mask;
+		cache.dev_bits    = dev_bits;
+		cache.initialized = true;
 	}
 	if (include_lds_lane_slots) {
 		words.push_words(cache.gfx_words.data(), cache.gfx_count);

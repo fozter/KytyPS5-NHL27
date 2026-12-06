@@ -205,6 +205,7 @@ namespace Common::Sampler {
 // in (NHL27SAMPLE self = innermost function, incl = anywhere on the stack). Addresses are
 // absolute; for the exe (fixed base 0x140000000) resolve them with the linker map.
 void RegisterCurrentThread(const char* name) noexcept;
+[[nodiscard]] bool InUnwind() noexcept;
 
 } // namespace Common::Sampler
 

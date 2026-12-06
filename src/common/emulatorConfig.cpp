@@ -309,8 +309,10 @@ int GpuStageCpu(GpuStageThread stage) {
 
 void ConfigureGpuStageThread(GpuStageThread stage) {
 	// KYTY_PERF_SAMPLE=1: sample this GPU stage thread (NHL27SAMPLE lines).
-	static constexpr const char* stage_names[] = {"cp", "exec", "record", "resolve", "hostcopy"};
-	Common::Sampler::RegisterCurrentThread(stage_names[static_cast<uint32_t>(stage) % 5u]);
+	static constexpr const char* stage_names[] = {"cp", "exec", "record", "resolve", "hostcopy",
+	                                              "dispatch-resolve", "draw-resolve", "draw-resolve-2"};
+	const auto stage_index = static_cast<uint32_t>(stage);
+	Common::Sampler::RegisterCurrentThread(stage_index < std::size(stage_names) ? stage_names[stage_index] : "gpu");
 	const auto& cpus = GpuStageCpus();
 	static const bool high_priority = [] {
 		const char* value = std::getenv("KYTY_GPU_THREAD_PRIORITY");

@@ -25,6 +25,15 @@ static bool CoalescePlaceholders(uint64_t vaddr, uint64_t size) {
 }
 #endif
 
+struct BackingPageCacheEntry {
+	const void*    store = nullptr;
+	uint64_t       page  = 0;
+	uint64_t       epoch = 0;
+	const uint8_t* base  = nullptr;
+};
+constexpr size_t kBackingPageCacheSlots = 128;
+thread_local BackingPageCacheEntry t_backing_page_cache[kBackingPageCacheSlots];
+
 class GuestBackingStore {
 public:
 	enum class FailureReason {
@@ -207,16 +216,8 @@ public:
 		}
 		const auto page = vaddr >> PageBits;
 		if (((vaddr + size - 1u) >> PageBits) == page) {
-			struct BackingPageCacheEntry {
-				const GuestBackingStore* store = nullptr;
-				uint64_t                 page  = ~uint64_t {0};
-				uint64_t                 epoch = 0;
-				const uint8_t*           base  = nullptr;
-			};
-			static constexpr size_t kCacheSlots = 128;
-			static thread_local std::array<BackingPageCacheEntry, kCacheSlots> t_cache {};
-			const auto epoch = BackingEpoch();
-			auto&      slot  = t_cache[(page ^ (page >> 7u)) & (kCacheSlots - 1u)];
+			const auto     epoch     = BackingEpoch();
+			auto&          slot      = t_backing_page_cache[(page ^ (page >> 7u)) & (kBackingPageCacheSlots - 1u)];
 			const uint8_t* page_base = nullptr;
 			if (slot.store == this && slot.page == page && slot.epoch == epoch) {
 				page_base = slot.base;

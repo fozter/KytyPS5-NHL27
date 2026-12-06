@@ -5,6 +5,7 @@
 
 #include <atomic>
 #include <cstdint>
+#include <cstring>
 #include <functional>
 #include <mutex>
 
@@ -35,7 +36,16 @@ struct ResourceSpecialization {
 		uint32_t               indirect_root                   = BufferResource::NoIndirectBuffer;
 		uint32_t               indirect_mapping_offset         = 0;
 		uint32_t               indirect_search_iterations      = 0;
-		bool                   operator==(const Buffer&) const = default;
+		bool                   operator==(const Buffer& other) const noexcept {
+			return ((packed_stride ^ other.packed_stride) |
+			        (static_cast<uint32_t>(descriptor_format) ^ static_cast<uint32_t>(other.descriptor_format)) |
+			        (descriptor_swizzle ^ other.descriptor_swizzle) |
+			        (indirect_root ^ other.indirect_root) |
+			        (indirect_mapping_offset ^ other.indirect_mapping_offset) |
+			        (indirect_search_iterations ^ other.indirect_search_iterations) |
+			        (static_cast<uint32_t>(zero_stride_oob) ^ static_cast<uint32_t>(other.zero_stride_oob)) |
+			        (static_cast<uint32_t>(scalar_empty) ^ static_cast<uint32_t>(other.scalar_empty))) == 0u;
+		}
 	};
 
 	struct Image {
@@ -70,7 +80,28 @@ struct ResourceSpecialization {
 	std::vector<Image>  images;
 	std::vector<Sampler> samplers;
 
-	bool operator==(const ResourceSpecialization&) const = default;
+	bool operator==(const ResourceSpecialization& other) const noexcept {
+		static_assert(sizeof(Image) == 13u * sizeof(uint32_t) + 4u * sizeof(bool),
+		              "ResourceSpecialization::Image must remain padding-free for memcmp");
+		static_assert(sizeof(Sampler) == 3u * sizeof(uint32_t),
+		              "ResourceSpecialization::Sampler must remain padding-free for memcmp");
+		const size_t nb = buffers.size();
+		const size_t ni = images.size();
+		const size_t ns = samplers.size();
+		if (nb != other.buffers.size() || ni != other.images.size() || ns != other.samplers.size()) {
+			return false;
+		}
+		if (ni != 0u && std::memcmp(images.data(), other.images.data(), ni * sizeof(Image)) != 0) {
+			return false;
+		}
+		if (ns != 0u && std::memcmp(samplers.data(), other.samplers.data(), ns * sizeof(Sampler)) != 0) {
+			return false;
+		}
+		for (size_t i = 0; i < nb; ++i) {
+			if (!(buffers[i] == other.buffers[i])) return false;
+		}
+		return true;
+	}
 };
 
 // Retains direct descriptor decoding independently of changing addresses/payloads.

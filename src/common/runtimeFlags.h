@@ -150,6 +150,7 @@ inline constexpr uint64_t Bits(const FlagSet& f) {
 // Bit positions for the few call sites that test g_published directly without decoding a FlagSet.
 inline constexpr unsigned kBitIdleTrace = 15;
 inline constexpr unsigned kBitSrtSourceReuse = 17;
+inline constexpr unsigned kBitBufferFast = 19;
 inline constexpr unsigned kBitSrtCompiled = 21;
 inline constexpr unsigned kBitLongBufferGcAge = 26;
 inline constexpr unsigned kBitBdaBatch = 28;
@@ -160,6 +161,7 @@ inline constexpr unsigned kBitSparseBufferGc = 32;
 inline constexpr unsigned kBitWriteCoverSkip = 33;
 static_assert(Bits(FlagSet{.idle_trace=true}) >> kBitIdleTrace & 1, "kBitIdleTrace");
 static_assert(Bits(FlagSet{.srt_source_reuse=true}) >> kBitSrtSourceReuse & 1, "kBitSrtSourceReuse");
+static_assert(Bits(FlagSet{.buffer_fast=true}) >> kBitBufferFast & 1, "kBitBufferFast");
 static_assert(Bits(FlagSet{.srt_compiled=true}) >> kBitSrtCompiled & 1, "kBitSrtCompiled");
 static_assert(Bits(FlagSet{.long_buffer_gc_age=true}) >> kBitLongBufferGcAge & 1, "kBitLongBufferGcAge");
 static_assert(Bits(FlagSet{.bda_batch=true}) >> kBitBdaBatch & 1, "kBitBdaBatch");

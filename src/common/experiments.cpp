@@ -445,27 +445,47 @@ bool SamplingEnabled() {
 	return enabled;
 }
 
+thread_local bool t_in_unwind = false;
+
 // Walks the suspended thread's stack with the x64 unwind tables. Nothing here may allocate or
 // take a lock the target could hold (heap, CRT): the target is suspended meanwhile.
-int Unwind(CONTEXT context, uint64_t* functions) {
+// Guarded with SEH so a mid-prolog or bad-stack unwind edge drops only this sample instead of
+// crashing the emulator (KytyExceptionHandler yields when InUnwind() is true).
+int UnwindSeh(CONTEXT context, uint64_t* functions) noexcept {
 	int depth = 0;
-	for (int i = 0; i < MaxFrames && context.Rip != 0; i++) {
-		DWORD64 image_base = 0;
-		auto*   entry      = RtlLookupFunctionEntry(context.Rip, &image_base, nullptr);
-		if (entry == nullptr) {
-			// Leaf function or code without unwind data (guest or generated code).
-			functions[depth++] = context.Rip | 1u;  // odd = raw address, not a function start
-			if (i != 0) break;
-			context.Rip = *reinterpret_cast<const DWORD64*>(context.Rsp);
-			context.Rsp += 8;
-			continue;
+	__try {
+		for (int i = 0; i < MaxFrames && context.Rip != 0; i++) {
+			const DWORD64 prev_rip = context.Rip;
+			const DWORD64 prev_rsp = context.Rsp;
+			DWORD64       image_base = 0;
+			auto*         entry      = RtlLookupFunctionEntry(context.Rip, &image_base, nullptr);
+			if (entry == nullptr) {
+				// Leaf function or code without unwind data (guest or generated code).
+				functions[depth++] = context.Rip | 1u;  // odd = raw address, not a function start
+				if (i != 0 || context.Rsp < 0x10000u || (context.Rsp & 7u) != 0u) break;
+				context.Rip = *reinterpret_cast<const DWORD64*>(context.Rsp);
+				context.Rsp += 8;
+				continue;
+			}
+			functions[depth++] = image_base + entry->BeginAddress;
+			void*   handler_data = nullptr;
+			DWORD64 establisher  = 0;
+			RtlVirtualUnwind(UNW_FLAG_NHANDLER, image_base, context.Rip, entry, &context, &handler_data,
+			                 &establisher, nullptr);
+			if (context.Rsp < prev_rsp || (context.Rsp == prev_rsp && context.Rip == prev_rip)) {
+				break;
+			}
 		}
-		functions[depth++] = image_base + entry->BeginAddress;
-		void*   handler_data = nullptr;
-		DWORD64 establisher  = 0;
-		RtlVirtualUnwind(UNW_FLAG_NHANDLER, image_base, context.Rip, entry, &context, &handler_data,
-		                 &establisher, nullptr);
+	} __except (EXCEPTION_EXECUTE_HANDLER) {
+		return depth;
 	}
+	return depth;
+}
+
+int Unwind(CONTEXT context, uint64_t* functions) noexcept {
+	t_in_unwind     = true;
+	const int depth = UnwindSeh(context, functions);
+	t_in_unwind     = false;
 	return depth;
 }
 
@@ -576,8 +596,14 @@ void RegisterCurrentThread(const char* name) noexcept {
 		std::thread(Run).detach();
 	}
 }
+bool InUnwind() noexcept {
+	return t_in_unwind;
+}
 #else
 void RegisterCurrentThread(const char*) noexcept {}
+bool InUnwind() noexcept {
+	return false;
+}
 #endif
 
 } // namespace Common::Sampler

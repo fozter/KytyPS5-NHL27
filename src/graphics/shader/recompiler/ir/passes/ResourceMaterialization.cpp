@@ -3320,7 +3320,7 @@ template <class S, class P> void IoPlan(S& io, P& plan) {
 	       evaluation_value_count, active_sources, active_images, init_active_images,
 	       has_block_images, visited_blocks, reachable_blocks, pending_blocks,
 	       material_keys, srt_evaluation_indices, direct_srt_state, direct_srt_reads,
-	       direct_eval_to_flat, direct_max_user_data, direct_eval_all_unique,
+	       direct_eval_to_flat, direct_max_user_data, direct_eval_all_unique, direct_all_ordinary,
 	       direct_descriptor_offsets, direct_descriptor_fast, descriptor_source_flags, direct_filled,
 	       direct_cf_runs, direct_cf_run_begin,
 	       direct_cf_active, direct_cf_batch, direct_cf_valid, direct_cf_conditions, srt_tapes,

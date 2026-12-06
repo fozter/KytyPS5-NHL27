@@ -106,7 +106,30 @@ private:
 	[[nodiscard]] static bool RunClean(const Entry& entry) {
 		return !entry.strict && !entry.unsafe && (entry.address >> 12u) == ((entry.address + entry.size - 1) >> 12u);
 	}
-	std::vector<uint8_t> m_bytes;
+	struct RawByteBuf {
+		std::unique_ptr<uint8_t[]> ptr;
+		size_t                     len = 0;
+		size_t                     cap = 0;
+
+		void clear() noexcept { len = 0; }
+		[[nodiscard]] uint8_t*       data() noexcept { return ptr.get(); }
+		[[nodiscard]] const uint8_t* data() const noexcept { return ptr.get(); }
+		[[nodiscard]] size_t         size() const noexcept { return len; }
+		[[nodiscard]] uint8_t*       alloc(size_t n) {
+			const size_t new_len = len + n;
+			if (new_len > cap) [[unlikely]] {
+				const size_t new_cap = std::max<size_t>(new_len, std::max<size_t>(1024u, cap * 2u));
+				auto         next    = std::make_unique_for_overwrite<uint8_t[]>(new_cap);
+				if (len != 0) std::memcpy(next.get(), ptr.get(), len);
+				ptr = std::move(next);
+				cap = new_cap;
+			}
+			uint8_t* out = ptr.get() + len;
+			len          = new_len;
+			return out;
+		}
+	};
+	RawByteBuf m_bytes;
 	bool                 m_failed      = false;
 	uint8_t              m_fail_reason = 0; // 1 plain read, 2 strict read, 3 other (program/permutation)
 	uint64_t             m_base       = 0;

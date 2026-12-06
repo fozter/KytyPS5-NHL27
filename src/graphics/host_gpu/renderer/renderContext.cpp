@@ -288,6 +288,18 @@ bool RenderContext::IsReadProtected(uint64_t vaddr, uint64_t size) const noexcep
 	return false;
 }
 
+namespace {
+struct PageSafetyEntry {
+	const RenderContext* ctx    = nullptr;
+	uint64_t             page   = 0;
+	uint64_t             rw_ver = 0;
+	uint64_t             gr_ver = 0;
+	bool                 unsafe = false;
+};
+constexpr size_t kPageSafetyCacheSlots = 256;
+thread_local PageSafetyEntry t_page_safety_cache[kPageSafetyCacheSlots];
+} // namespace
+
 bool RenderContext::IsPageUnsafeShared(uint64_t page) const noexcept {
 	if (!GuestRange {page, TRACKER_PAGE_SIZE}.Valid()) {
 		return false;
@@ -296,19 +308,10 @@ bool RenderContext::IsPageUnsafeShared(uint64_t page) const noexcept {
 		return m_page_manager.IsReadWatched(page) ||
 		       m_buffer_cache.HasGpuDirtyBytesShared(page, TRACKER_PAGE_SIZE);
 	}
-	struct PageSafetyEntry {
-		const RenderContext* ctx     = nullptr;
-		uint64_t             page    = ~uint64_t {0};
-		uint64_t             rw_ver  = 0;
-		uint64_t             gr_ver  = 0;
-		bool                 unsafe  = false;
-	};
-	static constexpr size_t kCacheSlots = 256;
-	static thread_local std::array<PageSafetyEntry, kCacheSlots> t_cache {};
 	const uint64_t rw_ver = m_page_manager.ReadWatchVersion();
 	const uint64_t gr_ver = m_buffer_cache.GpuRangesVersion();
 	const uint64_t pnum   = page >> 12u;
-	auto&          slot   = t_cache[(pnum ^ (pnum >> 8u)) & (kCacheSlots - 1u)];
+	auto&          slot   = t_page_safety_cache[(pnum ^ (pnum >> 8u)) & (kPageSafetyCacheSlots - 1u)];
 	if (slot.ctx == this && slot.page == page && slot.rw_ver == rw_ver && slot.gr_ver == gr_ver) {
 		return slot.unsafe;
 	}
