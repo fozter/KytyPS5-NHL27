@@ -524,9 +524,95 @@ std::vector<uint32_t> LoadCrossingScalarGroup(EmitterState& state, uint32_t addr
 	return values;
 }
 
+std::vector<uint32_t> MergeUnalignedVectorDwords(EmitterState& state, uint32_t count,
+                                                 uint32_t byte, uint32_t crosses,
+                                                 const std::vector<uint32_t>& dwords) {
+	const auto u32   = TypeU32(state);
+	const auto shift = Binary(state, spv::OpShiftLeftLogical, u32, byte, ConstantU32(state, 3));
+	const auto upper_shift = Binary(
+	    state, spv::OpShiftLeftLogical, u32,
+	    Binary(state, spv::OpBitwiseAnd, u32,
+	           Binary(state, spv::OpISub, u32, ConstantU32(state, 4), byte),
+	           ConstantU32(state, 3)),
+	    ConstantU32(state, 3));
+	std::vector<uint32_t> values;
+	values.reserve(count);
+	for (uint32_t index = 0; index < count; index++) {
+		const auto second = crosses != 0u
+		                        ? Select(state, u32, crosses, dwords[index + 1], ConstantU32(state, 0))
+		                        : dwords[index + 1];
+		values.push_back(Binary(
+		    state, spv::OpBitwiseOr, u32,
+		    Binary(state, spv::OpShiftRightLogical, u32, dwords[index], shift),
+		    Binary(state, spv::OpShiftLeftLogical, u32, second, upper_shift)));
+	}
+	return values;
+}
+
+// Two-lookup page-crossing path for vector FLAT/GLOBAL BDA groups (count <= 16 spans at most 2
+// 16 KB caching pages). Replaces up to 16 per-dword LoadBda calls with 2 GetBdaPointer lookups.
+// Requires exact page-end check (last = address + 4*count - 1), guaranteeing next_page is accessed.
+std::vector<uint32_t> LoadCrossingVectorGroup(EmitterState& state, uint32_t address, uint32_t count) {
+	const auto u64     = TypeU64(state);
+	const auto u32     = TypeU32(state);
+	const auto boolean = TypeBool(state);
+	const auto bits    = ConstantU64(state, BufferCache::CACHING_PAGEBITS);
+	const auto aligned = Binary(state, spv::OpBitwiseAnd, u64, address, ConstantU64(state, ~uint64_t {3}));
+	const auto byte    = Binary(state, spv::OpBitwiseAnd, u32,
+	                            Unary(state, spv::OpUConvert, u32, address), ConstantU32(state, 3));
+	const auto crosses = Binary(state, spv::OpINotEqual, boolean, byte, ConstantU32(state, 0));
+	const auto next_page = Binary(state, spv::OpShiftLeftLogical, u64,
+	                              Binary(state, spv::OpIAdd, u64,
+	                                     Binary(state, spv::OpShiftRightLogical, u64, aligned, bits),
+	                                     ConstantU64(state, 1)),
+	                              bits);
+	const auto split = Unary(state, spv::OpUConvert, u32,
+	                         Binary(state, spv::OpShiftRightLogical, u64,
+	                                Binary(state, spv::OpISub, u64, next_page, aligned),
+	                                ConstantU64(state, 2)));
+	const auto first_bda   = GetBdaPointer(state, aligned);
+	const auto last_bda    = GetBdaPointer(state, next_page);
+	const auto first_found = Binary(state, spv::OpINotEqual, boolean, first_bda, ConstantU64(state, 0));
+	const auto last_found  = Binary(state, spv::OpINotEqual, boolean, last_bda, ConstantU64(state, 0));
+	std::vector<uint32_t> dwords;
+	dwords.reserve(count + 1u);
+	for (uint32_t index = 0; index < count; index++) {
+		const auto on_first = Binary(state, spv::OpULessThan, boolean, ConstantU32(state, index), split);
+		const auto second_offset = Binary(
+		    state, spv::OpShiftLeftLogical, u64,
+		    Unary(state, spv::OpUConvert, u64,
+		          Binary(state, spv::OpISub, u32, ConstantU32(state, index), split)),
+		    ConstantU64(state, 2));
+		const auto host = Select(state, u64, on_first,
+		                         Binary(state, spv::OpIAdd, u64, first_bda, ConstantU64(state, 4u * index)),
+		                         Binary(state, spv::OpIAdd, u64, last_bda, second_offset));
+		const auto found = Binary(state, spv::OpLogicalOr, boolean,
+		                          Binary(state, spv::OpLogicalAnd, boolean, on_first, first_found),
+		                          Binary(state, spv::OpLogicalAnd, boolean,
+		                                 Unary(state, spv::OpLogicalNot, boolean, on_first), last_found));
+		dwords.push_back(EmitValueOrZeroIfCondition(state, found, [&]() { return LoadPhysicalDwords(state, host); }));
+	}
+	// Trailing aligned DWORD when unaligned: !same_page with last = address + 4*count - 1 guarantees
+	// aligned + 4*count == (last & ~3) >= next_page, so index == count always lives on the second page.
+	const auto extra_cond = Binary(state, spv::OpLogicalAnd, boolean, crosses, last_found);
+	dwords.push_back(EmitValueOrZeroIfCondition(state, extra_cond, [&]() {
+		const auto extra_offset = Binary(
+		    state, spv::OpShiftLeftLogical, u64,
+		    Unary(state, spv::OpUConvert, u64,
+		          Binary(state, spv::OpISub, u32, ConstantU32(state, count), split)),
+		    ConstantU64(state, 2));
+		return LoadPhysicalDwords(state, Binary(state, spv::OpIAdd, u64, last_bda, extra_offset));
+	}));
+	return MergeUnalignedVectorDwords(state, count, byte, crosses, dwords);
+}
+
 std::vector<uint32_t> LoadCrossingGroup(ValueEmitContext& ctx, uint32_t address, bool scalar, uint32_t count) {
 	auto& state = ctx.state;
 	if (scalar && ShaderBdaTwoLookups()) return LoadCrossingScalarGroup(state, address, count);
+	if (!scalar && ShaderBdaTwoLookups() &&
+	    (ShaderBdaGroupWideLoads() || ShaderBdaGroupHelpers()) && !state.program.info.bvh) {
+		return LoadCrossingVectorGroup(state, address, count);
+	}
 	std::vector<uint32_t> values;
 	for (uint32_t index = 0; index < count; ++index) {
 		const auto component = index == 0 ? address : Binary(state, spv::OpIAdd, TypeU64(state), address,
@@ -538,16 +624,44 @@ std::vector<uint32_t> LoadCrossingGroup(ValueEmitContext& ctx, uint32_t address,
 }
 
 uint32_t BdaGroupResultType(EmitterState& state, uint32_t count) {
+	if (count <= 4u) return TypeU32Composite(state, count);
 	return state.builder.Type(spv::OpTypeArray, TypeU32(state), ConstantU32(state, count));
 }
 
 std::vector<uint32_t> CallBdaCrossingFunction(EmitterState& state, uint32_t address, bool scalar, uint32_t count) {
+	if (scalar && count > 4u) {
+		// Chunk into <=4-dword v4uint/v2uint calls so results return in registers without spilling
+		// an OpTypeArray to local memory.
+		std::vector<uint32_t> values;
+		values.reserve(count);
+		for (uint32_t base = 0; base < count;) {
+			const uint32_t chunk = std::min(4u, count - base);
+			const auto     addr  = base == 0u ? address
+			                                  : Binary(state, spv::OpIAdd, TypeU64(state), address,
+			                                           ConstantU64(state, 4u * base));
+			auto& function = state.bda_crossing_functions[{true, chunk}];
+			if (function == 0) function = state.builder.AllocateId();
+			const auto result = state.builder.AllocateId();
+			state.builder.AddFunction(spv::OpFunctionCall, BdaGroupResultType(state, chunk), result, function, addr);
+			if (chunk == 1u) {
+				values.push_back(result);
+			} else {
+				ExtractDwords(state, result, chunk, values);
+			}
+			base += chunk;
+		}
+		return values;
+	}
 	auto& function = state.bda_crossing_functions[{scalar, count}];
 	if (function == 0) function = state.builder.AllocateId();
 	const auto result = state.builder.AllocateId();
 	state.builder.AddFunction(spv::OpFunctionCall, BdaGroupResultType(state, count), result, function, address);
 	std::vector<uint32_t> values;
-	ExtractDwords(state, result, count, values);
+	if (count == 1u) {
+		values.push_back(result);
+	} else {
+		ExtractDwords(state, result, count, values);
+	}
 	return values;
 }
 
@@ -558,6 +672,7 @@ std::vector<uint32_t> LoadBdaGroup(ValueEmitContext& ctx, const std::vector<cons
 	const bool  scalar  = mem.kind == IR::ResourceKind::ScalarAddress;
 	const auto  count   = static_cast<uint32_t>(group.size());
 	const bool  helpers = ShaderBdaGroupHelpers() && !state.program.info.bvh;
+	const bool  wide    = (ShaderBdaGroupWideLoads() || helpers) && !state.program.info.bvh;
 	const auto  u64     = TypeU64(state);
 	const auto  address = GuestAddress(ctx, leader, mem);
 	const auto  offset  = [&](uint32_t base, uint32_t bytes) {
@@ -568,8 +683,8 @@ std::vector<uint32_t> LoadBdaGroup(ValueEmitContext& ctx, const std::vector<cons
 		const auto aligned =
 		    scalar ? address
 		           : Binary(state, spv::OpBitwiseAnd, u64, address, ConstantU64(state, ~uint64_t {3}));
-		const auto last      = helpers && !scalar ? offset(address, 4u * count - 1u)
-		                                          : offset(aligned, 4u * (scalar ? count - 1u : count));
+		const auto last      = wide && !scalar ? offset(address, 4u * count - 1u)
+		                                       : offset(aligned, 4u * (scalar ? count - 1u : count));
 		const auto same_page = Binary(state, spv::OpIEqual, TypeBool(state), BdaPageIndex(state, aligned),
 		                              BdaPageIndex(state, last));
 		return EmitValuesIfElse(
@@ -580,9 +695,9 @@ std::vector<uint32_t> LoadBdaGroup(ValueEmitContext& ctx, const std::vector<cons
 			                                ConstantU64(state, 0));
 			    return EmitValuesOrZerosIfCondition(state, present, count, [&]() {
 				    std::vector<uint32_t> dwords;
-				    const auto words = count + (!helpers && !scalar ? 1u : 0u);
+				    const auto words = count + (!wide && !scalar ? 1u : 0u);
 				    uint32_t index = 0;
-				    if (helpers) {
+				    if (wide) {
 					    // The whole span is in a present page, but its start may only be DWORD aligned.
 					    for (; index + 4u <= words; index += 4u) {
 						    const auto packed = LoadPhysicalDwords(state, offset(bda, 4u * index), 4u);
@@ -600,32 +715,23 @@ std::vector<uint32_t> LoadBdaGroup(ValueEmitContext& ctx, const std::vector<cons
 				                              ConstantU32(state, 3));
 				    const auto crosses =
 				        Binary(state, spv::OpINotEqual, TypeBool(state), byte, ConstantU32(state, 0));
-				    if (helpers) {
-					    dwords.push_back(EmitValueOrZeroIfCondition(state, crosses, [&]() {
-						    return LoadPhysicalDwords(state, offset(bda, 4u * count));
-					    }));
+				    if (wide) {
+					    // Aligned FLAT/GLOBAL loads (byte == 0) return dwords directly with zero shifts/ORs.
+					    return EmitValuesIfElse(
+					        state, crosses, count,
+					        [&]() {
+						        auto merged_dwords = dwords;
+						        merged_dwords.push_back(LoadPhysicalDwords(state, offset(bda, 4u * count)));
+						        return MergeUnalignedVectorDwords(state, count, byte, 0u, merged_dwords);
+					        },
+					        [&]() { return dwords; });
 				    }
-				    const auto shift = Binary(state, spv::OpShiftLeftLogical, u32, byte, ConstantU32(state, 3));
-				    const auto upper_shift = Binary(
-				        state, spv::OpShiftLeftLogical, u32,
-				        Binary(state, spv::OpBitwiseAnd, u32,
-				               Binary(state, spv::OpISub, u32, ConstantU32(state, 4), byte),
-				               ConstantU32(state, 3)),
-				        ConstantU32(state, 3));
-				    std::vector<uint32_t> values;
-				    for (uint32_t index = 0; index < count; index++) {
-					    const auto second = Select(state, u32, crosses, dwords[index + 1], ConstantU32(state, 0));
-					    values.push_back(Binary(
-					        state, spv::OpBitwiseOr, u32,
-					        Binary(state, spv::OpShiftRightLogical, u32, dwords[index], shift),
-					        Binary(state, spv::OpShiftLeftLogical, u32, second, upper_shift)));
-				    }
-				    return values;
+				    return MergeUnalignedVectorDwords(state, count, byte, crosses, dwords);
 			    });
 		    },
 		    [&]() {
-			    return helpers ? CallBdaCrossingFunction(state, address, scalar, count)
-			                   : LoadCrossingGroup(ctx, address, scalar, count);
+			    return helpers && scalar ? CallBdaCrossingFunction(state, address, true, count)
+			                             : LoadCrossingGroup(ctx, address, scalar, count);
 		    });
 	};
 	if (scalar) return load();
@@ -2088,8 +2194,13 @@ void DefineBdaCrossingFunctions(ValueEmitContext& ctx) {
 		state.builder.AddFunction(spv::OpFunctionParameter, TypeU64(state), address);
 		EmitLabel(state, state.builder.AllocateId());
 		const auto words = LoadCrossingGroup(ctx, address, scalar, count);
-		const auto result = state.builder.AllocateId();
-		state.builder.AddFunction(spv::OpCompositeConstruct, result_type, result, std::span<const uint32_t>(words));
+		uint32_t   result = 0;
+		if (count == 1u) {
+			result = words[0];
+		} else {
+			result = state.builder.AllocateId();
+			state.builder.AddFunction(spv::OpCompositeConstruct, result_type, result, std::span<const uint32_t>(words));
+		}
 		state.builder.AddFunction(spv::OpReturnValue, result);
 		state.builder.AddFunction(spv::OpFunctionEnd);
 	}

@@ -194,6 +194,14 @@ inline std::atomic<bool> g_shader_native_pkrtz {false};
 	}();
 	return enabled && ShaderBdaLoadGroups();
 }
+// Decoupled 128-bit v4uint physical BDA loads, exact vector page-end checks, and 2-lookup vector
+// page-crossing paths (without DontInline array-by-value crossing helpers). Defaults to
+// ShaderBdaGroupCoalesce() when KYTY_BDA_GROUP_WIDE is unset; KYTY_BDA_GROUP_WIDE=0/1 overrides.
+[[nodiscard]] inline bool ShaderBdaGroupWideLoads() {
+	static const int8_t mode = ShaderEnvTriState("KYTY_BDA_GROUP_WIDE");
+	if (!ShaderBdaLoadGroups()) return false;
+	return mode >= 0 ? (mode != 0) : ShaderBdaGroupCoalesce();
+}
 // The device has VK_AMD_shader_early_and_late_fragment_tests (vulkanWindow sets it).
 inline std::atomic<bool> g_shader_early_late_tests {false};
 // The device enabled VK_KHR_shader_maximal_reconvergence (vulkanWindow, only with KYTY_MAXIMAL_RECONVERGENCE=1).

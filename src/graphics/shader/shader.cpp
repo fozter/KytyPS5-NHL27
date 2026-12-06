@@ -500,7 +500,8 @@ private:
 
 void AppendBdaGroupOptions(StaticKeyBuilder& words) {
 	if (ShaderBdaGroupCoalesce()) words.push_back(0x42444331u);
-	if (ShaderBdaGroupHelpers()) words.push_back(0x42444831u);
+	if (ShaderBdaGroupHelpers()) words.push_back(0x42444832u);
+	if (ShaderBdaGroupWideLoads()) words.push_back(0x42445731u);
 }
 
 // The part of each raw buffer format a vertex module depends on: its channel count and, for
@@ -544,7 +545,7 @@ void BuildStageStaticKey(const ShaderVertexInputInfo& info, std::vector<uint32_t
 	if (ShaderF16LoadOpt()) words.push_back(0x4631364cu);
 	AppendBdaGroupOptions(words);
 	if (ShaderRecompiler::Spirv::HalfVectorEnabled()) words.push_back(0x48564331u);
-	if (ShaderRecompiler::Spirv::LaneDemandEnabled()) words.push_back(0x4c444d31u);
+	if (ShaderRecompiler::Spirv::LaneDemandEnabled()) words.push_back(0x4c444d32u);
 	if (ShaderRecompiler::Spirv::LaneRegionsEnabled()) {
 		words.push_back(0x4c524730u + static_cast<uint32_t>(ShaderRecompiler::Spirv::LaneRegionsMode()) + 0x10u);
 	}
@@ -662,7 +663,7 @@ void BuildStageStaticKey(const ShaderPixelInputInfo& info, std::vector<uint32_t>
 	if (ShaderF16LoadOpt()) words.push_back(0x4631364cu);
 	AppendBdaGroupOptions(words);
 	if (ShaderRecompiler::Spirv::HalfVectorEnabled()) words.push_back(0x48564331u);
-	if (ShaderRecompiler::Spirv::LaneDemandEnabled()) words.push_back(0x4c444d31u);
+	if (ShaderRecompiler::Spirv::LaneDemandEnabled()) words.push_back(0x4c444d32u);
 	if (ShaderRecompiler::Spirv::LaneRegionsEnabled()) {
 		words.push_back(0x4c524730u + static_cast<uint32_t>(ShaderRecompiler::Spirv::LaneRegionsMode()) + 0x10u);
 	}
@@ -692,7 +693,7 @@ void BuildStageStaticKey(const ShaderComputeInputInfo& info, std::vector<uint32_
 	if (ShaderF16LoadOpt()) words.push_back(0x4631364cu);
 	AppendBdaGroupOptions(words);
 	if (ShaderRecompiler::Spirv::HalfVectorEnabled()) words.push_back(0x48564331u);
-	if (ShaderRecompiler::Spirv::LaneDemandEnabled()) words.push_back(0x4c444d31u);
+	if (ShaderRecompiler::Spirv::LaneDemandEnabled()) words.push_back(0x4c444d32u);
 	if (ShaderRecompiler::Spirv::LaneRegionsEnabled()) {
 		words.push_back(0x4c524730u + static_cast<uint32_t>(ShaderRecompiler::Spirv::LaneRegionsMode()) + 0x10u);
 	}

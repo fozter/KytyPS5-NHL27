@@ -60,6 +60,7 @@
 #include "graphics/shader/recompiler/Tessellation.h"
 #include "graphics/shader/recompiler/backend/spirv/SpirvBuilder.h"
 #include "graphics/shader/recompiler/backend/spirv/SpirvEmitter.h"
+#include "graphics/shader/recompiler/backend/spirv/spirvHalfLanes.h"
 #include "graphics/shader/recompiler/frontend/decode/ShaderDecoder.h"
 #include "graphics/shader/recompiler/ir/ShaderIR.h"
 #include "graphics/shader/recompiler/ir/passes/DeadCodeElimination.h"
@@ -41867,7 +41868,98 @@ std::vector<TestCase> BdaGroupedLoadCases() {
                     O::V_MOV_B32, O::BUFFER_STORE_DWORD, O::S_ENDPGM};
     cases.push_back(std::move(test));
   }
+  {
+    auto test = base;
+    test.name = "FlatX4x2AlignedCrossAndSamePage";
+    auto &code = test.code;
+    // Aligned crossing 8-dword group (2x FLAT_LOAD_DWORDX4): 4 dwords on Missing, 4 on Mapped.
+    AppendVMovLiteral(&code, 20, static_cast<u32>(Mapped - 16));
+    AppendVMovU32(&code, 21, static_cast<u32>(Mapped >> 32u));
+    code.insert(code.end(), {EncodeFlat0(0x0e, 0, 0), EncodeFlat1(4, 0x7d, 0, 20),
+                             EncodeFlat0(0x0e, 0, 16), EncodeFlat1(8, 0x7d, 0, 20)});
+    // Aligned same-page 8-dword group (2x FLAT_LOAD_DWORDX4): all 8 dwords on Mapped.
+    AppendVMovLiteral(&code, 22, static_cast<u32>(Mapped));
+    AppendVMovU32(&code, 23, static_cast<u32>(Mapped >> 32u));
+    code.insert(code.end(), {EncodeFlat0(0x0e, 0, 0), EncodeFlat1(12, 0x7d, 0, 22),
+                             EncodeFlat0(0x0e, 0, 16), EncodeFlat1(16, 0x7d, 0, 22)});
+    for (u32 i = 0; i < 16; ++i) AppendStoreVgpr(&code, 4 + i, i);
+    AppendEnd(&code);
+    std::fill_n(test.expected.begin(), 4, 0u);
+    std::copy_n(test.initial.begin() + SourceWord, 4, test.expected.begin() + 4);
+    std::copy_n(test.initial.begin() + SourceWord, 8, test.expected.begin() + 8);
+    test.opcodes = {O::V_MOV_B32, O::FLAT_LOAD_DWORDX4, O::BUFFER_STORE_DWORD, O::S_ENDPGM};
+    cases.push_back(std::move(test));
+  }
   return cases;
+}
+
+void RunLaneDemandSoundnessTests() {
+  using namespace Libs::Graphics::ShaderRecompiler::Spirv;
+  auto emit_inst = [](std::vector<u32> &v, spv::Op op, std::initializer_list<u32> args) {
+    v.push_back((static_cast<u32>(args.size() + 1u) << 16u) | static_cast<u32>(op));
+    v.insert(v.end(), args.begin(), args.end());
+  };
+  auto build_loop_module = [&](bool loop_invariant_cond) {
+    // Minimal single-function SPIR-V exercising OpPhi dominance in LaneDemand:
+    //   entry (%10): %20 = OpUndef %bool (outer_c); OpBranch %11
+    //   hdr   (%11): %21 = OpPhi %uint %5 %10 %25 %13
+    //                %22 = OpUndef %bool (inner_c)
+    //                %cond = loop_invariant_cond ? %20 : %22
+    //                OpSelectionMerge %13 None; OpBranchConditional %cond %12 %13
+    //   then  (%12): OpStore %7 %21; OpBranch %13
+    //   latch (%13): %25 = OpSelect %uint %cond %6 %21
+    //                OpBranchConditional %20 %11 %14
+    //   exit  (%14): OpReturn
+    std::vector<u32> spv{spv::MagicNumber, 0x00010300u, 0u, 32u, 0u};
+    emit_inst(spv, spv::OpCapability, {spv::CapabilityShader});
+    emit_inst(spv, spv::OpMemoryModel, {spv::AddressingModelLogical, spv::MemoryModelGLSL450});
+    emit_inst(spv, spv::OpTypeVoid, {1});
+    emit_inst(spv, spv::OpTypeFunction, {2, 1});
+    emit_inst(spv, spv::OpTypeBool, {3});
+    emit_inst(spv, spv::OpTypeInt, {4, 32, 0});
+    emit_inst(spv, spv::OpConstant, {4, 5, 111});
+    emit_inst(spv, spv::OpConstant, {4, 6, 222});
+    emit_inst(spv, spv::OpTypePointer, {8, spv::StorageClassFunction, 4});
+    emit_inst(spv, spv::OpFunction, {1, 9, spv::FunctionControlMaskNone, 2});
+    emit_inst(spv, spv::OpLabel, {10});
+    emit_inst(spv, spv::OpVariable, {8, 7, spv::StorageClassFunction});
+    emit_inst(spv, spv::OpUndef, {3, 20});
+    emit_inst(spv, spv::OpBranch, {11});
+    emit_inst(spv, spv::OpLabel, {11});
+    emit_inst(spv, spv::OpPhi, {4, 21, 5, 10, 25, 13});
+    emit_inst(spv, spv::OpUndef, {3, 22});
+    const u32 cond = loop_invariant_cond ? 20u : 22u;
+    emit_inst(spv, spv::OpSelectionMerge, {13, spv::SelectionControlMaskNone});
+    emit_inst(spv, spv::OpBranchConditional, {cond, 12, 13});
+    emit_inst(spv, spv::OpLabel, {12});
+    emit_inst(spv, spv::OpStore, {7, 21});
+    emit_inst(spv, spv::OpBranch, {13});
+    emit_inst(spv, spv::OpLabel, {13});
+    emit_inst(spv, spv::OpSelect, {4, 25, cond, 6, 21});
+    emit_inst(spv, spv::OpBranchConditional, {20, 11, 14});
+    emit_inst(spv, spv::OpLabel, {14});
+    emit_inst(spv, spv::OpReturn, {});
+    emit_inst(spv, spv::OpFunctionEnd, {});
+    return spv;
+  };
+  {
+    auto spv = build_loop_module(false);
+    LaneDemandStats stats{};
+    const u32 removed = RewriteLaneDemand(spv, &stats);
+    Require("LaneDemandLoopVaryingPhi", "loop-varying condition must not drop select across OpPhi",
+            removed == 0u && stats.selects == 1u && stats.removed == 0u,
+            fmt::format("removed={} selects={}", removed, stats.selects));
+    std::printf("[unit]    %-32s ok\n", "LaneDemandLoopVaryingPhi");
+  }
+  {
+    auto spv = build_loop_module(true);
+    LaneDemandStats stats{};
+    const u32 removed = RewriteLaneDemand(spv, &stats);
+    Require("LaneDemandLoopInvariantPhi", "strictly dominating condition may drop select across OpPhi",
+            removed == 1u && stats.selects == 1u && stats.removed == 1u,
+            fmt::format("removed={} selects={}", removed, stats.selects));
+    std::printf("[unit]    %-32s ok\n", "LaneDemandLoopInvariantPhi");
+  }
 }
 
 TestCase FlatSubdwordLoadsApplyByteOffset() {
@@ -61088,6 +61180,10 @@ int main(int argc, char **argv) {
   if (argc == 2 && std::strcmp(argv[1], "--bda-groups-only") == 0) {
     VulkanHarness vulkan;
     for (const auto &test : BdaGroupedLoadCases()) RunCase(&vulkan, test);
+    return 0;
+  }
+  if (argc == 2 && std::strcmp(argv[1], "--lane-demand-only") == 0) {
+    RunLaneDemandSoundnessTests();
     return 0;
   }
   if (argc == 2 && std::strcmp(argv[1], "--flat-d16-only") == 0) {

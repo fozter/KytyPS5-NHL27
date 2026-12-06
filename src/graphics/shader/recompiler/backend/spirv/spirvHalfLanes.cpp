@@ -514,7 +514,6 @@ bool IsPureValueOp(spv::Op op) {
 		case spv::OpInBoundsAccessChain:
 		case spv::OpPtrAccessChain:
 		case spv::OpArrayLength:
-		case spv::OpLoad:
 		case spv::OpSampledImage:
 		case spv::OpImage:
 		case spv::OpImageSampleExplicitLod:
@@ -606,13 +605,24 @@ public:
 			const auto* def = m.Def(id);
 			if (def == nullptr || !IsPureValueOp(def->op)) continue;
 			const LaneSet d = m_demand[id];
-			if (def->op == spv::OpSelect && def->count == 6) {
+			if (def->op == spv::OpSelect && def->count == 6 && m.TypeOf(m.Word(*def, 3)) == m_bool) {
 				const uint32_t cond = m.Word(*def, 3);
 				Add(cond, d);
 				LaneSet with_cond = d;
 				with_cond.push_back(cond);
 				Add(m.Word(*def, 4), Simplify(with_cond));
 				if (!SetImplies(d, cond)) Add(m.Word(*def, 5), d);
+				continue;
+			}
+			if (def->op == spv::OpPhi) {
+				const uint32_t phi_blk = m_def_block_idx[id];
+				LaneSet        phi_d;
+				for (const auto c: d) {
+					if (StrictlyDominates(c, phi_blk)) phi_d.push_back(c);
+				}
+				for (uint32_t w = 3; w < def->count; w += 2) {
+					Add(m.Word(*def, w), phi_d);
+				}
 				continue;
 			}
 			if (def->op == spv::OpLogicalAnd && def->count == 5 && m.Word(*def, 1) == m_bool) {
@@ -662,18 +672,47 @@ private:
 		}
 	}
 
+	static constexpr uint32_t NoBlock = UINT32_MAX;
+
 	void BuildBlocks() {
 		const auto& insts = m.Insts();
 		m_block_of.assign(insts.size(), NoId);
-		uint32_t current = NoId;
+		m_def_block_idx.assign(m.Bound(), NoBlock);
+		m_label_to_block.clear();
+		std::vector<uint32_t> block_labels;
+		for (const auto& inst: insts) {
+			if (inst.op == spv::OpLabel) {
+				const uint32_t idx = static_cast<uint32_t>(block_labels.size());
+				m_label_to_block[inst.result] = idx;
+				block_labels.push_back(inst.result);
+			}
+		}
+		const uint32_t num_blocks = static_cast<uint32_t>(block_labels.size());
+		m_block_preds.assign(num_blocks, {});
+		std::vector<std::vector<uint32_t>> succs(num_blocks);
+
+		uint32_t current     = NoId;
+		uint32_t current_idx = NoBlock;
 		for (size_t index = 0; index < insts.size(); index++) {
 			const auto& inst = insts[index];
-			if (inst.op == spv::OpLabel) current = inst.result;
+			if (inst.op == spv::OpLabel) {
+				current     = inst.result;
+				current_idx = m_label_to_block[current];
+			}
 			m_block_of[index] = current;
+			if (inst.result != NoId && inst.result < m.Bound() && current_idx != NoBlock) {
+				m_def_block_idx[inst.result] = current_idx;
+			}
 			const auto edge = [&](uint32_t target, uint32_t cond) {
 				auto& p = m_preds[target];
 				p.count++;
 				p.cond = cond;
+				if (current_idx != NoBlock) {
+					if (const auto it = m_label_to_block.find(target); it != m_label_to_block.end()) {
+						m_block_preds[it->second].push_back(current_idx);
+						succs[current_idx].push_back(it->second);
+					}
+				}
 			};
 			if (inst.op == spv::OpBranch) {
 				edge(m.Word(inst, 1), NoId);
@@ -686,6 +725,86 @@ private:
 				for (uint32_t w = 4; w < inst.count; w += 2) edge(m.Word(inst, w), NoId);
 			}
 		}
+		ComputeDominators(num_blocks, succs);
+	}
+
+	void ComputeDominators(uint32_t num_blocks, const std::vector<std::vector<uint32_t>>& succs) {
+		m_dom_words = (num_blocks + 63u) / 64u;
+		m_dom.assign(static_cast<size_t>(num_blocks) * m_dom_words, 0ull);
+		if (num_blocks == 0) return;
+		// Iterative DFS to collect reverse post-order of blocks reachable from entry (0).
+		std::vector<uint8_t>  visited(num_blocks, 0);
+		std::vector<uint32_t> postorder;
+		postorder.reserve(num_blocks);
+		std::vector<std::pair<uint32_t, size_t>> stack;
+		visited[0] = 1;
+		stack.push_back({0u, 0u});
+		while (!stack.empty()) {
+			auto& [u, next] = stack.back();
+			if (next < succs[u].size()) {
+				const uint32_t v = succs[u][next++];
+				if (!visited[v]) {
+					visited[v] = 1;
+					stack.push_back({v, 0u});
+				}
+			} else {
+				postorder.push_back(u);
+				stack.pop_back();
+			}
+		}
+		std::reverse(postorder.begin(), postorder.end());
+		// Initialize: dom[0] = {0}; reachable non-entry = all blocks; unreachable = {b}.
+		m_dom[0] = 1ull;
+		for (uint32_t b = 1; b < num_blocks; b++) {
+			uint64_t* row = &m_dom[static_cast<size_t>(b) * m_dom_words];
+			if (visited[b]) {
+				for (uint32_t w = 0; w < m_dom_words; w++) row[w] = ~0ull;
+			} else {
+				row[b >> 6u] = 1ull << (b & 63u);
+			}
+		}
+		std::vector<uint64_t> tmp(m_dom_words);
+		bool                  changed = true;
+		while (changed) {
+			changed = false;
+			for (const uint32_t b: postorder) {
+				if (b == 0u) continue;
+				bool first = true;
+				for (const uint32_t p: m_block_preds[b]) {
+					if (!visited[p]) continue;
+					const uint64_t* prow = &m_dom[static_cast<size_t>(p) * m_dom_words];
+					if (first) {
+						for (uint32_t w = 0; w < m_dom_words; w++) tmp[w] = prow[w];
+						first = false;
+					} else {
+						for (uint32_t w = 0; w < m_dom_words; w++) tmp[w] &= prow[w];
+					}
+				}
+				if (first) {
+					for (uint32_t w = 0; w < m_dom_words; w++) tmp[w] = 0ull;
+				}
+				tmp[b >> 6u] |= 1ull << (b & 63u);
+				uint64_t* row = &m_dom[static_cast<size_t>(b) * m_dom_words];
+				for (uint32_t w = 0; w < m_dom_words; w++) {
+					if (row[w] != tmp[w]) {
+						row[w]  = tmp[w];
+						changed = true;
+					}
+				}
+			}
+		}
+	}
+
+	[[nodiscard]] bool Dominates(uint32_t a, uint32_t b) const {
+		if (a == NoBlock || b == NoBlock || m_dom_words == 0) return false;
+		return (m_dom[static_cast<size_t>(b) * m_dom_words + (a >> 6u)] & (1ull << (a & 63u))) != 0ull;
+	}
+
+	[[nodiscard]] bool StrictlyDominates(uint32_t cond_id, uint32_t block_idx) const {
+		if (cond_id == NoId || cond_id >= m.Bound() || block_idx == NoBlock) return false;
+		const uint32_t c_blk = m_def_block_idx[cond_id];
+		if (c_blk == NoBlock) return true; // constant / function param / global
+		return c_blk != block_idx && Dominates(c_blk, block_idx);
 	}
 
 	[[nodiscard]] LaneSet Guard(uint32_t block) const {
@@ -707,7 +826,8 @@ private:
 		if (dx != nullptr && dx->op == spv::OpLogicalAnd && dx->count == 5) {
 			result = Implies(m.Word(*dx, 3), c, depth + 1) || Implies(m.Word(*dx, 4), c, depth + 1);
 		}
-		if (!result && dx != nullptr && dx->op == spv::OpPhi && dx->count >= 5) {
+		if (!result && dx != nullptr && dx->op == spv::OpPhi && dx->count >= 5 &&
+		    StrictlyDominates(c, m_def_block_idx[x])) {
 			result = true;
 			for (uint32_t w = 3; w < dx->count; w += 2) {
 				if (!Implies(m.Word(*dx, w), c, depth + 1)) {
@@ -790,6 +910,11 @@ private:
 	std::vector<uint8_t>                    m_has;
 	std::vector<uint32_t>                   m_work;
 	std::vector<uint32_t>                   m_block_of;
+	std::vector<uint32_t>                   m_def_block_idx;
+	std::unordered_map<uint32_t, uint32_t>  m_label_to_block;
+	std::vector<std::vector<uint32_t>>      m_block_preds;
+	std::vector<uint64_t>                   m_dom;
+	uint32_t                                m_dom_words = 0;
 	std::unordered_map<uint32_t, Preds>     m_preds;
 	std::unordered_map<uint64_t, bool>      m_memo;
 };
