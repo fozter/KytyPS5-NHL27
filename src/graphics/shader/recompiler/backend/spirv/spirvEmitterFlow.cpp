@@ -166,11 +166,40 @@ uint32_t EmitPixelQuadSourceShift(EmitterState& state) {
 	return EmitBinaryU32(state, spv::OpShiftLeftLogical, own, ConstantU32(state, 1));
 }
 
+bool PixelQuadControlIsUniformBroadcast(uint32_t control, uint32_t& lane) {
+	const uint32_t c0 = control & 3u;
+	if (c0 == ((control >> 2u) & 3u) && c0 == ((control >> 4u) & 3u) &&
+	    c0 == ((control >> 6u) & 3u)) {
+		lane = c0;
+		return true;
+	}
+	return false;
+}
+
+bool PixelQuadControlIsSwap(uint32_t control, uint32_t& direction) {
+	switch (control) {
+		case 0xb1u: direction = 0u; return true; // (1, 0, 3, 2) Horizontal
+		case 0x4eu: direction = 1u; return true; // (2, 3, 0, 1) Vertical
+		case 0x1bu: direction = 2u; return true; // (3, 2, 1, 0) Diagonal
+		default: return false;
+	}
+}
+
+bool PixelQuadControlNeedsSourceLane(uint32_t control) {
+	if (!ShaderPixelQuadOpt()) {
+		return true;
+	}
+	uint32_t unused = 0;
+	return control != 0xe4u && !PixelQuadControlIsUniformBroadcast(control, unused) &&
+	       !PixelQuadControlIsSwap(control, unused);
+}
+
 uint32_t EmitPixelQuadSourceLane(EmitterState& state, uint32_t control) {
 	state.builder.RequireCapability(spv::CapabilityGroupNonUniform);
 	state.builder.RequireCapability(spv::CapabilityGroupNonUniformQuad);
-	const auto shift = ShaderPixelQuadHoist() ? state.pixel_quad_source_shift
-	                                        : EmitPixelQuadSourceShift(state);
+	const auto shift = (ShaderPixelQuadHoist() || ShaderPixelQuadOpt())
+	                       ? state.pixel_quad_source_shift
+	                       : EmitPixelQuadSourceShift(state);
 	EXIT_IF(shift == 0);
 	return EmitBinaryU32(
 	    state, spv::OpBitwiseAnd,
@@ -178,8 +207,59 @@ uint32_t EmitPixelQuadSourceLane(EmitterState& state, uint32_t control) {
 	    ConstantU32(state, 3));
 }
 
+// Specialized pixel-quad permute (KYTY_PIXEL_QUAD_OPT): identity, single QuadBroadcast, single
+// QuadSwap, or distinct-lane subset broadcasts instead of unconditionally broadcasting all 4 lanes.
+uint32_t EmitPixelQuadPermute(EmitterState& state, uint32_t type, uint32_t value,
+                              uint32_t control) {
+	if (control == 0xe4u) {
+		return value;
+	}
+	state.builder.RequireCapability(spv::CapabilityGroupNonUniform);
+	state.builder.RequireCapability(spv::CapabilityGroupNonUniformQuad);
+	const auto scope = ConstantU32(state, spv::ScopeSubgroup);
+	uint32_t   param = 0;
+	if (PixelQuadControlIsUniformBroadcast(control, param)) {
+		const auto result = state.builder.AllocateId();
+		state.builder.AddFunction(spv::OpGroupNonUniformQuadBroadcast, type, result, scope, value,
+		                          ConstantU32(state, param));
+		return result;
+	}
+	if (PixelQuadControlIsSwap(control, param)) {
+		const auto result = state.builder.AllocateId();
+		state.builder.AddFunction(spv::OpGroupNonUniformQuadSwap, type, result, scope, value,
+		                          ConstantU32(state, param));
+		return result;
+	}
+	const auto     source        = EmitPixelQuadSourceLane(state, control);
+	const uint32_t distinct_mask = (1u << (control & 3u)) | (1u << ((control >> 2u) & 3u)) |
+	                               (1u << ((control >> 4u) & 3u)) | (1u << ((control >> 6u) & 3u));
+	uint32_t selected = 0;
+	for (uint32_t lane = 0; lane < 4u; ++lane) {
+		if ((distinct_mask & (1u << lane)) == 0u) {
+			continue;
+		}
+		const auto fetched = state.builder.AllocateId();
+		state.builder.AddFunction(spv::OpGroupNonUniformQuadBroadcast, type, fetched, scope, value,
+		                          ConstantU32(state, lane));
+		if (selected == 0) {
+			selected = fetched;
+			continue;
+		}
+		const auto matches = state.builder.AllocateId();
+		const auto result  = state.builder.AllocateId();
+		state.builder.AddFunction(spv::OpIEqual, TypeBool(state), matches, source,
+		                          ConstantU32(state, lane));
+		state.builder.AddFunction(spv::OpSelect, type, result, matches, fetched, selected);
+		selected = result;
+	}
+	return selected;
+}
+
 // Whether EXEC enables the fragment-quad source lane selected by a quad-permute DPP control.
 uint32_t EmitPixelQuadSourceActive(EmitterState& state, uint32_t exec, uint32_t control) {
+	if (ShaderPixelQuadOpt()) {
+		return EmitPixelQuadPermute(state, TypeBool(state), exec, control);
+	}
 	const auto source   = EmitPixelQuadSourceLane(state, control);
 	uint32_t   selected = ConstantBool(state, false);
 	for (uint32_t lane = 0; lane < 4; ++lane) {
@@ -564,7 +644,7 @@ uint32_t ConvertPositionToClipSpace(EmitterState& state, uint32_t position) {
 } // namespace
 
 void PreparePixelQuadDpp(EmitterState& state) {
-	if (!PixelQuadDppEnabled(state) || !ShaderPixelQuadHoist()) {
+	if (!PixelQuadDppEnabled(state) || (!ShaderPixelQuadHoist() && !ShaderPixelQuadOpt())) {
 		return;
 	}
 	for (const auto* block: state.program.blocks) {
@@ -576,7 +656,8 @@ void PreparePixelQuadDpp(EmitterState& state) {
 			const auto flags = inst.Flags<IR::DppMoveFlags>();
 			const bool needs_source_lane = opcode == IR::ValueOpcode::DppMoveU32 ||
 			                               (!flags.bound_control && !flags.fetch_inactive);
-			if (needs_source_lane && UsePixelQuadDpp(state, flags)) {
+			if (needs_source_lane && UsePixelQuadDpp(state, flags) &&
+			    PixelQuadControlNeedsSourceLane(flags.control)) {
 				state.pixel_quad_source_shift = EmitPixelQuadSourceShift(state);
 				return;
 			}
@@ -917,6 +998,14 @@ uint32_t EmitDppMoveU32(ValueEmitContext& ctx, const IR::Inst& inst) {
 	auto&      state    = ctx.state;
 	const auto flags    = inst.Flags<IR::DppMoveFlags>();
 	if (UsePixelQuadDpp(state, flags)) {
+		if (ShaderPixelQuadOpt()) {
+			// Mask inactive lanes to 0 before permuting so one permute carries both data and EXEC.
+			auto src = ctx.Arg(inst, 0);
+			if (!flags.fetch_inactive) {
+				src = Select(state, TypeU32(state), ctx.Arg(inst, 1), src, ConstantU32(state, 0));
+			}
+			return EmitPixelQuadPermute(state, TypeU32(state), src, flags.control);
+		}
 		// Fragment quad IDs describe actual pixel neighbours, unlike subgroup lane IDs.
 		// Broadcast all four constant IDs so the operand is uniform even when the DPP
 		// permutation chooses a different source for each pixel. Preserve U32 bits exactly.
@@ -969,12 +1058,62 @@ uint32_t EmitConditionRef(ValueEmitContext& ctx, const IR::Inst& inst) {
 	if (ctx.other_half != nullptr && ctx.half != 0) return ctx.other_half->Result(inst);
 	const auto kind = inst.Flags<CFG::BranchCondition>();
 	if (kind == CFG::BranchCondition::ScalarInstruction) return ctx.Arg(inst, 0);
+	const bool zero = kind == CFG::BranchCondition::ExecZero ||
+	                  kind == CFG::BranchCondition::VccZero || kind == CFG::BranchCondition::SccZero;
+	// Native single-lane Wave64 compute demotion (33..64 threads): combine the two Wave32 warps'
+	// votes in a double-buffered workgroup slot with a single barrier and zero control-flow splits.
+	if (ctx.state.workgroup_vote_conditions.contains(&inst)) {
+		auto&      state     = ctx.state;
+		const auto warp_vote = state.builder.AllocateId();
+		state.builder.AddFunction(zero ? spv::OpGroupNonUniformAll : spv::OpGroupNonUniformAny,
+		                          TypeBool(state), warp_vote,
+		                          ConstantU32(state, spv::ScopeSubgroup), ctx.Arg(inst, 0));
+		const auto vote_u32 = Select(state, TypeU32(state), warp_vote, ConstantU32(state, 1),
+		                             ConstantU32(state, 0));
+		const auto parity   = state.builder.AllocateId();
+		state.builder.AddFunction(spv::OpLoad, TypeU32(state), parity,
+		                          state.workgroup_vote_parity_variable);
+		const auto next_parity = Binary(state, spv::OpBitwiseXor, TypeU32(state), parity,
+		                                ConstantU32(state, 1));
+		state.builder.AddFunction(spv::OpStore, state.workgroup_vote_parity_variable, next_parity);
+		const auto base   = Binary(state, spv::OpShiftLeftLogical, TypeU32(state), parity,
+		                           ConstantU32(state, 1));
+		const auto raw_id = state.builder.AllocateId();
+		state.builder.AddFunction(spv::OpLoad, TypeU32(state), raw_id, state.subgroup_id_variable);
+		const auto warp_id  = Binary(state, spv::OpBitwiseAnd, TypeU32(state), raw_id,
+		                             ConstantU32(state, 1));
+		const auto slot     = Binary(state, spv::OpBitwiseOr, TypeU32(state), base, warp_id);
+		const auto ptr_type = TypeU32ElementPointer(state, spv::StorageClassWorkgroup);
+		const auto slot_ptr = state.builder.AllocateId();
+		state.builder.AddFunction(spv::OpAccessChain, ptr_type, slot_ptr,
+		                          state.workgroup_vote_variable, slot);
+		const auto wg_scope = ConstantU32(state, spv::ScopeWorkgroup);
+		const auto relaxed  = ConstantU32(state, spv::MemorySemanticsMaskNone);
+		state.builder.AddFunction(spv::OpAtomicStore, slot_ptr, wg_scope, relaxed, vote_u32);
+		state.builder.AddFunction(
+		    spv::OpControlBarrier, wg_scope, wg_scope,
+		    ConstantU32(state, spv::MemorySemanticsAcquireReleaseMask |
+		                           spv::MemorySemanticsWorkgroupMemoryMask));
+		const auto idx1 = Binary(state, spv::OpBitwiseOr, TypeU32(state), base,
+		                         ConstantU32(state, 1));
+		const auto ptr0 = state.builder.AllocateId();
+		const auto ptr1 = state.builder.AllocateId();
+		const auto v0   = state.builder.AllocateId();
+		const auto v1   = state.builder.AllocateId();
+		state.builder.AddFunction(spv::OpAccessChain, ptr_type, ptr0,
+		                          state.workgroup_vote_variable, base);
+		state.builder.AddFunction(spv::OpAccessChain, ptr_type, ptr1,
+		                          state.workgroup_vote_variable, idx1);
+		state.builder.AddFunction(spv::OpAtomicLoad, TypeU32(state), v0, ptr0, wg_scope, relaxed);
+		state.builder.AddFunction(spv::OpAtomicLoad, TypeU32(state), v1, ptr1, wg_scope, relaxed);
+		const auto combined = Binary(state, zero ? spv::OpBitwiseAnd : spv::OpBitwiseOr,
+		                             TypeU32(state), v0, v1);
+		return Binary(state, spv::OpINotEqual, TypeBool(state), combined, ConstantU32(state, 0));
+	}
 	// Experiment SccBranches: SCC is the same in every lane (scalar results, ballots of masks).
 	if (ShaderSccBranches() && (kind == CFG::BranchCondition::SccZero || kind == CFG::BranchCondition::SccNonZero)) {
 		return ctx.Arg(inst, 0);
 	}
-	const bool zero = kind == CFG::BranchCondition::ExecZero ||
-	                  kind == CFG::BranchCondition::VccZero || kind == CFG::BranchCondition::SccZero;
 	// Zero-kind predicates are already inverted by translation.
 	auto predicate = ctx.Arg(inst, 0);
 	if (ctx.other_half != nullptr) {

@@ -222,6 +222,47 @@ inline std::atomic<bool> g_shader_maximal_reconvergence {false};
 	}();
 	return enabled;
 }
+// Codegen option (KYTY_PIXEL_QUAD_OPT=1): specialize pixel-quad DPP permutes (single-lane
+// broadcast, quad swap, identity, and distinct-lane subset) and hoist gl_FragCoord quad math.
+[[nodiscard]] inline bool ShaderPixelQuadOpt() {
+	static const bool enabled = [] {
+		const char* value = std::getenv("KYTY_PIXEL_QUAD_OPT");
+		return value != nullptr && value[0] == '1';
+	}();
+	return enabled;
+}
+// Codegen option (KYTY_WAVE64_CS_NATIVE=1): run proven-safe Wave64 compute shaders as native
+// single-lane Wave32 (lane_count=1) on 32-wide host subgroups, avoiding 2x-unrolled dual-half
+// register pressure when no cross-lane subgroup ops or unbarriered LDS lockstep races exist.
+[[nodiscard]] inline bool ShaderWave64CsNative() {
+	static const bool enabled = [] {
+		const char* value = std::getenv("KYTY_WAVE64_CS_NATIVE");
+		return value != nullptr && value[0] == '1';
+	}();
+	return enabled;
+}
+// Opt-in extension of KYTY_WAVE64_CS_NATIVE (KYTY_WAVE64_CS_WGVOTE=1): also demote
+// 33..64-thread Wave64 compute shaders that require cross-warp workgroup vote barriers.
+// Off by default because extra OpControlBarrier + shared-memory vote traffic regresses
+// multi-vote 64-thread shaders on 32-wide GPUs.
+[[nodiscard]] inline bool ShaderWave64CsWgVote() {
+	static const bool enabled = [] {
+		const char* value = std::getenv("KYTY_WAVE64_CS_WGVOTE");
+		return value != nullptr && value[0] == '1';
+	}();
+	return ShaderWave64CsNative() && enabled;
+}
+// Codegen option (KYTY_EARLY_Z_RO_DEPTH=1): allow EarlyFragmentTests on PS5 EARLY_Z_THEN_LATE_Z
+// draws whose depth/stencil attachments are read-only and whose pixel shader writes no guest
+// memory (only BDA fault records + optional kill), recovering early-Z/stencil culling on NVIDIA
+// where VK_AMD_shader_early_and_late_fragment_tests is unavailable.
+[[nodiscard]] inline bool ShaderEarlyZReadOnlyDepth() {
+	static const bool enabled = [] {
+		const char* value = std::getenv("KYTY_EARLY_Z_RO_DEPTH");
+		return value != nullptr && value[0] == '1';
+	}();
+	return enabled;
+}
 // Codegen option: experiment UndefVgprs (key bit 131072). A VGPR the hardware leaves uninitialized
 // read before any write on some path was 0 there: a value written in one branch and read after it
 // merged with that 0 (a phi, often a move per path and a register longer live). It is undefined
@@ -626,6 +667,9 @@ struct ShaderPixelInputInfo {
 	// Export logical alpha or per-channel source factors through MRT1 after channel swizzling.
 	ShaderAlphaBlendSource                         alpha_blend_source = ShaderAlphaBlendSource::None;
 	bool                                           ps_early_z                   = false;
+	// Read-only depth/stencil EARLY_Z_THEN_LATE_Z draw (KYTY_EARLY_Z_RO_DEPTH): allows
+	// EarlyFragmentTests when the shader has no guest memory, depth, or sample-mask writes.
+	bool                                           ps_early_z_ro_depth          = false;
 	ShaderStageRuntime                             stage;
 
 	bool HasPositionInput() const { return ps_pos_x || ps_pos_y || ps_pos_z || ps_pos_w; }

@@ -514,8 +514,8 @@ struct CachedCodegenTail {
 	uint32_t                 gfx_count   = 0;
 	uint32_t                 cs_count    = 0;
 	bool                     initialized = false;
-	std::array<uint32_t, 16> gfx_words {};
-	std::array<uint32_t, 16> cs_words {};
+	std::array<uint32_t, 24> gfx_words {};
+	std::array<uint32_t, 24> cs_words {};
 };
 thread_local CachedCodegenTail t_codegen_tail_cache;
 
@@ -532,7 +532,7 @@ void AppendCachedCodegenOptions(StaticKeyBuilder& words, bool include_lds_lane_s
 	    (static_cast<uint32_t>(g_shader_robust_buffer2.load(std::memory_order_relaxed)) << 6u) |
 	    ((g_shader_native_fp16_modes.load(std::memory_order_relaxed) & 0xffu) << 8u);
 	if (!cache.initialized || cache.exp_mask != exp_mask || cache.dev_bits != dev_bits) [[unlikely]] {
-		const auto build = [](std::array<uint32_t, 16>& out, uint32_t& count, bool with_lds) {
+		const auto build = [](std::array<uint32_t, 24>& out, uint32_t& count, bool with_lds) {
 			count = 0;
 			const auto push = [&](uint32_t w) { out[count++] = w; };
 			push(ShaderFloatCodegenKey());
@@ -551,6 +551,10 @@ void AppendCachedCodegenOptions(StaticKeyBuilder& words, bool include_lds_lane_s
 				push(0x4c524730u + static_cast<uint32_t>(ShaderRecompiler::Spirv::LaneRegionsMode()) + 0x10u);
 			}
 			if (ShaderRecompiler::Spirv::FastDenormEnabled()) push(0x46444e31u);
+			if (ShaderWave64CsNative()) push(0x57333244u);
+			if (ShaderWave64CsWgVote()) push(0x57333256u);
+			if (ShaderPixelQuadOpt()) push(0x50514f31u);
+			if (ShaderEarlyZReadOnlyDepth()) push(0x455a5231u);
 		};
 		build(cache.gfx_words, cache.gfx_count, true);
 		build(cache.cs_words, cache.cs_count, false);
@@ -682,7 +686,8 @@ void BuildStageStaticKey(const ShaderPixelInputInfo& info, std::vector<uint32_t>
 	words.push_back(static_cast<uint32_t>(info.parameter_mode));
 	words.push_back(static_cast<uint32_t>(info.ps_depth_export_enable));
 	words.push_back(static_cast<uint32_t>(info.ps_sample_mask_export_enable));
-	words.push_back(static_cast<uint32_t>(info.ps_early_z));
+	words.push_back(static_cast<uint32_t>(info.ps_early_z) |
+	                (info.ps_early_z_ro_depth ? 2u : 0u));
 	words.push_back(static_cast<uint32_t>(info.dual_source_blending));
 	words.push_back(static_cast<uint32_t>(info.object_primitive_id));
 	words.push_back(static_cast<uint32_t>(info.alpha_blend_source));
@@ -1001,6 +1006,7 @@ void ShaderDbgDumpInputInfo(const ShaderPixelInputInfo& info) {
 	     "\t ps_no_perspective    = %s\n"
 	     "\t ps_pixel_kill_enable = %s\n"
 	     "\t ps_early_z           = %s\n"
+	     "\t ps_early_z_ro_depth  = %s\n"
 	     "\t lds_size_dwords      = %u\n",
 	     info.input_num, info.ps_system_input_base, info.custom_interpolation_mask,
 	     info.ps_perspective_center_vgpr, info.ps_perspective_sample_vgpr,
@@ -1010,6 +1016,7 @@ void ShaderDbgDumpInputInfo(const ShaderPixelInputInfo& info) {
 	     info.ps_front_face_all_bits ? "true" : "false", info.ps_ancillary ? "true" : "false",
 	     info.ps_sample_shading ? "true" : "false", info.ps_no_perspective ? "true" : "false",
 	     info.ps_pixel_kill_enable ? "true" : "false", info.ps_early_z ? "true" : "false",
+	     info.ps_early_z_ro_depth ? "true" : "false",
 	     info.lds_size_dwords);
 
 	for (uint32_t i = 0; i < info.input_num; i++) {

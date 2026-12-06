@@ -644,6 +644,13 @@ void DefineInputs(EmitterState& state) {
 		state.builder.AddAnnotation(spv::OpDecorate, variable, spv::DecorationBuiltIn,
 		                            spv::BuiltInHelperInvocation);
 	}
+	if (!state.workgroup_vote_conditions.empty()) {
+		const auto variable = DefineInterfaceVariable(state, TypeU32(state), spv::StorageClassInput,
+		                                              "gl_SubgroupID");
+		state.subgroup_id_variable = variable;
+		state.builder.AddAnnotation(spv::OpDecorate, variable, spv::DecorationBuiltIn,
+		                            spv::BuiltInSubgroupId);
+	}
 }
 
 void DefineOutputs(EmitterState& state) {
@@ -780,6 +787,13 @@ void DefineModule(EmitterState& state) {
 	if (state.program.info.function_lds) {
 		state.lds_variable = state.builder.AllocateId();
 	}
+	if (!state.workgroup_vote_conditions.empty()) {
+		state.workgroup_vote_variable = state.builder.DefineGlobalVariable(
+		    TypeU32ArrayPointer(state, spv::StorageClassWorkgroup, 4), spv::StorageClassWorkgroup);
+		state.builder.AddName(state.workgroup_vote_variable, "wg_vote");
+		state.workgroup_vote_parity_variable = state.builder.AllocateId();
+		state.builder.AddName(state.workgroup_vote_parity_variable, "wg_vote_parity");
+	}
 	if (state.program.info.function_scratch) {
 		for (uint32_t half = 0; half < state.lane_count; half++) {
 			state.scratch_variable[half] = state.builder.AllocateId();
@@ -876,7 +890,8 @@ void DefineModule(EmitterState& state) {
 	if (state.program.info.image_gather_extended) {
 		state.builder.RequireCapability(spv::CapabilityImageGatherExtended);
 	}
-	if (state.lane_count == 2 || state.program.info.subgroup_barrier ||
+	if (state.lane_count == 2 || !state.workgroup_vote_conditions.empty() ||
+	    state.program.info.subgroup_barrier ||
 	    state.program.info.subgroup_ballot || state.program.info.subgroup_vote ||
 	    state.program.info.subgroup_shuffle ||
 	    state.program.info.subgroup_arithmetic || state.program.info.subgroup_local_invocation_id) {
@@ -885,7 +900,7 @@ void DefineModule(EmitterState& state) {
 	if (state.lane_count == 2 || state.program.info.subgroup_ballot) {
 		state.builder.RequireCapability(spv::CapabilityGroupNonUniformBallot);
 	}
-	if (state.program.info.subgroup_vote) {
+	if (state.program.info.subgroup_vote || !state.workgroup_vote_conditions.empty()) {
 		state.builder.RequireCapability(spv::CapabilityGroupNonUniformVote);
 	}
 	if (state.program.info.subgroup_shuffle) {
@@ -973,14 +988,19 @@ void DefineModule(EmitterState& state) {
 			state.builder.AddExecutionMode(state.main_func, spv::ExecutionModeDepthReplacing);
 		}
 		const auto& pixel = *state.input_info.pixel;
-		if (pixel.ps_early_z) {
+		const bool  no_guest_writes =
+		    state.depth_variable == 0 && state.sample_mask_variable == 0 &&
+		    !pixel.ps_depth_export_enable && !pixel.ps_sample_mask_export_enable &&
+		    !state.program.info.uses_gds && !state.program.has_address_writes &&
+		    !std::ranges::any_of(state.program.info.buffers,
+		                         [](const IR::BufferResource& b) { return b.written || b.atomic; }) &&
+		    !std::ranges::any_of(state.program.info.images,
+		                         [](const IR::ImageResource& i) { return i.written || i.atomic; });
+		if (pixel.ps_early_z ||
+		    (ShaderEarlyZReadOnlyDepth() && pixel.ps_early_z_ro_depth && no_guest_writes)) {
 			state.builder.AddExecutionMode(state.main_func, spv::ExecutionModeEarlyFragmentTests);
-		} else if (ShaderEarlyLateFragmentTests() && state.program.info.uses_dma && state.depth_variable == 0 &&
-		           state.sample_mask_variable == 0 && !pixel.ps_depth_export_enable &&
-		           !pixel.ps_sample_mask_export_enable && !state.program.info.uses_gds &&
-		           !state.program.has_address_writes &&
-		           !std::ranges::any_of(state.program.info.buffers, &IR::BufferResource::written) &&
-		           !std::ranges::any_of(state.program.info.images, &IR::ImageResource::written)) {
+		} else if (ShaderEarlyLateFragmentTests() && state.program.info.uses_dma &&
+		           no_guest_writes) {
 			// Experiment EarlyLateFragmentTests: the fault records are the only side effects.
 			state.builder.RequireExtension("SPV_AMD_shader_early_and_late_fragment_tests");
 			state.builder.AddExecutionMode(state.main_func, spv::ExecutionModeEarlyAndLateFragmentTestsAMD);

@@ -2705,6 +2705,28 @@ void PipelineCache::GetGraphicsPrograms(const HW::Context& context,
 		}();
 		pixel_info.pixel_quad_correct = quad_enabled && m_graphics.pixel_quad_supported;
 		pixel_info.object_primitive_id = object_primitive_id;
+		if (ShaderEarlyZReadOnlyDepth() && !pixel_info.ps_early_z &&
+		    !m_graphics.occlusion_queries_enabled && db.shader_z_behavior == 1 &&
+		    !db.shader_z_export_enable && !db.shader_mask_export_enable && !sh.AlphaToMask()) {
+			const auto& z           = context.GetDepthRenderTarget();
+			const auto& rc          = context.GetRenderControl();
+			const auto& dc          = context.GetDepthControl();
+			const auto& sm          = context.GetStencilMask();
+			const bool  has_depth   = z.z_info.format != Prospero::DepthFormat::kInvalid;
+			const bool  has_stencil = z.stencil_info.format != Prospero::StencilFormat::kInvalid;
+			const bool  depth_test  = has_depth && dc.z_enable;
+			const bool  depth_write = depth_test && dc.z_write_enable &&
+			                          !z.depth_view.depth_write_disable && !rc.depth_clear_enable;
+			const bool stencil_test = has_stencil && dc.stencil_enable;
+			const bool stencil_ops_disabled =
+			    rc.stencil_clear_enable || z.depth_view.stencil_write_disable;
+			const bool stencil_write =
+			    stencil_test && !stencil_ops_disabled &&
+			    (sm.stencil_writemask != 0 ||
+			     (dc.backface_enable && sm.stencil_writemask_bf != 0));
+			pixel_info.ps_early_z_ro_depth =
+			    (depth_test || stencil_test) && !depth_write && !stencil_write;
+		}
 		for (uint32_t export_index = 0; export_index < 8u; export_index++) {
 			const auto slot = ShaderPixelExportTarget(pixel_info.target_shader_mask, export_index);
 			if (slot >= 8u || pixel_info.target_output_mode[export_index] == 0u) continue;

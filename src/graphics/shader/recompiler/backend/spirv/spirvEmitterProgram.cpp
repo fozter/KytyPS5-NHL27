@@ -1555,7 +1555,9 @@ void EmitStructuredFunction(ValueEmitContext& ctx) {
 	// ExecBranchContinue (the selection constructs then lie inside the continue construct, which
 	// the back-edge block, the last of them, still post-dominates).
 	const bool single_wave_lds_sync = NeedsSingleWaveLdsSync(ctx.state);
-	const bool exec_branches        = ShaderExecBranches() && ctx.state.lane_count == 1 && !single_wave_lds_sync;
+	const bool has_wg_vote          = !ctx.state.workgroup_vote_conditions.empty();
+	const bool exec_branches        = ShaderExecBranches() && ctx.state.lane_count == 1 &&
+	                                  !single_wave_lds_sync && !has_wg_vote;
 	const bool in_continue          = ShaderExecBranchContinue();
 	std::unordered_set<const IR::Block*> loop_blocks;
 	if (exec_branches) {
@@ -1580,7 +1582,7 @@ void EmitStructuredFunction(ValueEmitContext& ctx) {
 	// Experiment LaneSkips (KYTY_DBG_LANE_SKIPS=1: per shader the selections on a ballot, those
 	// branching per lane, their repaired merge values and why the others do not, NHL27LANESKIP; =2
 	// also each one kept on its ballot, NHL27LANESKIPNO).
-	if (ShaderLaneSkips() && ctx.state.lane_count == 1 && !single_wave_lds_sync) {
+	if (ShaderLaneSkips() && ctx.state.lane_count == 1 && !single_wave_lds_sync && !has_wg_vote) {
 		static const char* lane_skip_env   = std::getenv("KYTY_DBG_LANE_SKIPS");
 		static const bool  lane_skip_debug = lane_skip_env != nullptr;
 		static const bool  lane_skip_each  = lane_skip_env != nullptr && lane_skip_env[0] == '2';
@@ -2166,6 +2168,11 @@ void EmitProgram(EmitterState& state) {
 		                          TypePointer(state, spv::StorageClassFunction, TypeU32(state)),
 		                          state.pixel_valid_mask_variable, spv::StorageClassFunction);
 	}
+	if (state.workgroup_vote_parity_variable != 0) {
+		state.builder.AddFunction(spv::OpVariable,
+		                          TypePointer(state, spv::StorageClassFunction, TypeU32(state)),
+		                          state.workgroup_vote_parity_variable, spv::StorageClassFunction);
+	}
 	for (uint32_t half = 0; half < state.lane_count; half++) {
 		auto& lane = half == 0 ? ctx : high;
 		if (state.program.dispatcher_fallback) {
@@ -2200,6 +2207,10 @@ void EmitProgram(EmitterState& state) {
 	if (state.pixel_valid_mask_variable != 0) {
 		state.builder.AddFunction(spv::OpStore, state.pixel_valid_mask_variable,
 		                          ConstantU32(state, 1));
+	}
+	if (state.workgroup_vote_parity_variable != 0) {
+		state.builder.AddFunction(spv::OpStore, state.workgroup_vote_parity_variable,
+		                          ConstantU32(state, 0));
 	}
 	if (state.loop_budget_variable != 0) {
 		state.builder.AddFunction(spv::OpStore, state.loop_budget_variable,

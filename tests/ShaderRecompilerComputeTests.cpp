@@ -1680,6 +1680,12 @@ struct GraphicsCase {
   u32 pixel_perspective_centroid_vgpr = UINT32_MAX;
   u32 pixel_custom_interpolation_mask = 0;
   u32 width = 1;
+  u32 height = 1;
+  bool pixel_quad_correct = false;
+  bool pixel_pos_x = false;
+  bool pixel_pos_y = false;
+  bool pixel_early_z_ro_depth = false;
+  u32 pixel_wave_size = 64;
   std::vector<u32> object_ids;
   std::vector<u32> gds_initial;
 };
@@ -2199,7 +2205,12 @@ CompiledShader CompileFragmentCase(const GraphicsCase &test) {
   pixel_info.ps_ancillary = test.pixel_ancillary;
   pixel_info.ps_front_face = test.pixel_front_face;
   pixel_info.ps_front_face_all_bits = test.pixel_front_face_all_bits;
+  pixel_info.ps_pos_x = test.pixel_pos_x;
+  pixel_info.ps_pos_y = test.pixel_pos_y;
   pixel_info.ps_pos_w = test.pixel_position_w;
+  pixel_info.pixel_quad_correct = test.pixel_quad_correct;
+  pixel_info.ps_early_z_ro_depth = test.pixel_early_z_ro_depth;
+  pixel_info.wave_size = test.pixel_wave_size;
   pixel_info.ps_depth_export_enable = test.pixel_depth_export;
   pixel_info.ps_system_input_base = 2;
   pixel_info.ps_perspective_sample_vgpr = test.pixel_perspective_sample_vgpr;
@@ -24280,7 +24291,7 @@ public:
     ValidateSpirv(test.name, vertex_spirv);
 
     Image target =
-        CreateImageMips(test.name, test.width, 1, vk::Format::eR32G32B32A32Sfloat,
+        CreateImageMips(test.name, test.width, test.height, vk::Format::eR32G32B32A32Sfloat,
                       vk::ImageUsageFlagBits::eColorAttachment, {}, 4,
                       vk::ImageLayout::eGeneral, vk::ImageType::e2D,
                       test.layers > 1 ? vk::ImageViewType::e2DArray : vk::ImageViewType::e2D,
@@ -24288,7 +24299,7 @@ public:
     Image resolved;
     if (test.samples != vk::SampleCountFlagBits::e1) {
       resolved = CreateImageMips(
-          test.name, test.width, 1, target.format, vk::ImageUsageFlagBits::eColorAttachment,
+          test.name, test.width, test.height, target.format, vk::ImageUsageFlagBits::eColorAttachment,
           {}, 4, vk::ImageLayout::eGeneral, vk::ImageType::e2D,
           test.layers > 1 ? vk::ImageViewType::e2DArray : vk::ImageViewType::e2D,
           test.layers);
@@ -24296,7 +24307,7 @@ public:
     Image primitive_target;
     if (object_id) {
       primitive_target = CreateImageMips(
-          test.name, test.width, 1, vk::Format::eR32Uint,
+          test.name, test.width, test.height, vk::Format::eR32Uint,
           vk::ImageUsageFlagBits::eColorAttachment, {}, 1,
           vk::ImageLayout::eGeneral, vk::ImageType::e2D,
           test.layers > 1 ? vk::ImageViewType::e2DArray : vk::ImageViewType::e2D,
@@ -24415,12 +24426,12 @@ public:
     viewport.x = 0.0f;
     viewport.y = 0.0f;
     viewport.width = static_cast<float>(test.width);
-    viewport.height = 1.0f;
+    viewport.height = static_cast<float>(test.height);
     viewport.minDepth = 0.0f;
     viewport.maxDepth = 1.0f;
     vk::Rect2D scissor{};
     scissor.extent.width = test.width;
-    scissor.extent.height = 1;
+    scissor.extent.height = test.height;
     vk::PipelineViewportStateCreateInfo viewport_state{};
     viewport_state.sType = vk::StructureType::ePipelineViewportStateCreateInfo;
     viewport_state.viewportCount = 1;
@@ -24500,7 +24511,7 @@ public:
     }
     vk::RenderingInfo rendering{};
     rendering.sType = vk::StructureType::eRenderingInfo;
-    rendering.renderArea.extent = {test.width, 1};
+    rendering.renderArea.extent = {test.width, test.height};
     rendering.layerCount = test.layers;
     rendering.colorAttachmentCount = color_blend.attachmentCount;
     rendering.pColorAttachments = colors.data();
@@ -25905,7 +25916,9 @@ private:
     m_runtime_context.physical_device = m_physical_device;
     m_runtime_context.device = m_device;
     vk::PhysicalDeviceProperties2 properties{};
-    properties.pNext = &m_runtime_context.mesh_shader_properties;
+    vk::PhysicalDeviceVulkan11Properties properties11{};
+    properties11.pNext = &m_runtime_context.mesh_shader_properties;
+    properties.pNext = &properties11;
     m_physical_device.getProperties2(&properties);
     m_runtime_context.physical_device_properties = properties.properties;
     m_runtime_context.physical_device_memory_properties = m_memory_properties;
@@ -25921,6 +25934,9 @@ private:
     m_runtime_context.provoking_vertex_last_enabled = m_rasterization_supported;
     m_runtime_context.mesh_shader_enabled = true;
     m_runtime_context.subgroup_size = SubgroupSize();
+    m_runtime_context.pixel_quad_supported =
+        bool(properties11.subgroupSupportedStages & vk::ShaderStageFlagBits::eFragment) &&
+        bool(properties11.subgroupSupportedOperations & vk::SubgroupFeatureFlagBits::eQuad);
     m_runtime_context.pipeline_stats_enabled = m_pipeline_stats_enabled;
     m_runtime_context.robust_buffer_access_enabled = m_robust_buffer_access_enabled;
     m_runtime_context.native_draw_parameters_enabled = true;
@@ -44145,6 +44161,422 @@ TestCase Wave64SingleWaveLdsNoBarrierSync() {
   return test;
 }
 
+// Phase 3 parity #1: 64-thread (8x8x1) Wave64 single-wave LDS shader with a divergent
+// s_cbranch_execz loop (3 iterations) and conditional LDS writes/reads across 4 workgroups:
+// WG0 only Warp 0 active, WG1 only Warp 1 active, WG2 both warps active, WG3 neither active.
+// Verifies double-buffered 1-barrier wg_vote never deadlocks and matches dual-half bit-for-bit.
+TestCase Wave64CsNativeWgVoteDivergentLoop() {
+  using O = ShaderOpcode;
+  std::vector<u32> code;
+  // v2 = local_idx = v1 * 8 + v0
+  code.push_back(EncodeVop2(0x1a, 2, InlineU32(3), 1)); // v2 = v1 << 3
+  code.push_back(EncodeVop2(0x25, 2, Vgpr(0), 2));      // v2 = v0 + (v1 << 3)
+  // Zero LDS[0..1] on lane 0 (no explicit s_barrier: relies on NeedsSingleWaveLdsSync).
+  code.push_back(EncodeSop1(0x04, 10, 126));            // s[10:11] = exec
+  code.push_back(EncodeVopc(0xc2, InlineU32(0), 2));    // vcc = (v2 == 0)
+  code.push_back(EncodeSop1(0x04, 126, 106));           // exec = vcc
+  AppendVMovU32(&code, 3, 0u);                          // v3 = 0 (addr 0)
+  AppendVMovU32(&code, 4, 0u);                          // v4 = 0 (val 0)
+  code.push_back(EncodeDs0(0x0d));                      // ds_write_b32 v3, v4 (LDS[0] = 0)
+  code.push_back(EncodeDs1(0, 4, 3));
+  AppendVMovU32(&code, 5, 4u);                          // v5 = 4 (addr 4)
+  code.push_back(EncodeDs0(0x0d));                      // ds_write_b32 v5, v4 (LDS[1] = 0)
+  code.push_back(EncodeDs1(0, 4, 5));
+  code.push_back(EncodeSop1(0x04, 126, 10));            // exec = s[10:11]
+
+  // Active mask per WG in s14 = (tgid_x + 1) & 3: WG0->1 (Warp0), WG1->2 (Warp1), WG2->3 (both), WG3->0 (none).
+  code.push_back(EncodeSop2(0x00, 14, 4, InlineU32(1)));  // s14 = tgid_x + 1
+  code.push_back(EncodeSop2(0x0e, 14, 14, InlineU32(3))); // s14 = (tgid_x + 1) & 3
+  code.push_back(EncodeVop2(0x18, 6, InlineU32(5), 2));   // v6 = v2 >> 5
+  AppendVMovU32(&code, 7, 1u);
+  code.push_back(EncodeVop2(0x1a, 7, Vgpr(6), 7));        // v7 = 1 << v6
+  code.push_back(EncodeVop2(0x1b, 7, 14, 7));             // v7 = s14 & v7
+  code.push_back(EncodeVopc(0xc5, InlineU32(0), 7));      // vcc = (v7 != 0)
+  code.push_back(EncodeSop1(0x04, 12, 106));              // s[12:13] = active mask
+
+  // Loop 3 iterations (s15 = 0..2), exercising inner divergent s_cbranch_execz + conditional LDS.
+  code.push_back(EncodeSMovB32(15, InlineU32(0)));        // s15 = 0
+  AppendVMovU32(&code, 8, 100u);                          // v8 = per-lane accumulator
+  const size_t loop_head = code.size();
+  code.push_back(EncodeSop1(0x04, 10, 126));              // s[10:11] = exec
+  code.push_back(EncodeSop2(0x0f, 126, 126, 12));         // exec &= s[12:13]
+  const size_t skip_br = code.size();
+  code.push_back(EncodeSopp(0x08, 0));                    // s_cbranch_execz -> skip
+  AppendVMovU32(&code, 3, 0u);
+  AppendVMovU32(&code, 9, 1u);
+  code.push_back(EncodeDs0(0x00));                        // ds_add_u32 LDS[0], 1
+  code.push_back(EncodeDs1(0, 9, 3));
+  code.push_back(EncodeVop2(0x25, 8, 15, 8));             // v8 += s15
+  code.push_back(EncodeVop2(0x25, 8, InlineU32(1), 8));   // v8 += 1
+  code[skip_br] = EncodeSopp(0x08, static_cast<u32>(code.size() - skip_br - 1u));
+  code.push_back(EncodeSop1(0x04, 126, 10));              // restore exec
+  code.push_back(EncodeSop2(0x00, 15, 15, InlineU32(1))); // s15 += 1
+  code.push_back(EncodeSopc(0x0a, 15, InlineU32(3)));     // s_cmp_lt_u32 s15, 3
+  code.push_back(EncodeSopp(0x05, static_cast<u32>(static_cast<int16_t>(loop_head - code.size() - 1u))));
+
+  // All 64 lanes read LDS[0] and store v8 + LDS[0] at global_idx = tgid_x * 64 + v2.
+  AppendVMovU32(&code, 3, 0u);
+  code.push_back(EncodeDs0(0x36));                        // ds_read_b32 v10, LDS[0]
+  code.push_back(EncodeDs1(10, 0, 3));
+  code.push_back(EncodeVop2(0x25, 11, Vgpr(8), 10));      // v11 = v8 + LDS[0]
+  code.push_back(EncodeVop1(0x01, 12, 4));                // v12 = tgid_x
+  code.push_back(EncodeVop2(0x1a, 12, InlineU32(6), 12)); // v12 = tgid_x << 6
+  code.push_back(EncodeVop2(0x25, 12, Vgpr(2), 12));      // v12 = global_idx
+  AppendStoreVgprAtLaneDwordOffset(&code, 11, 12, 0);
+  AppendEnd(&code);
+
+  TestCase test;
+  test.name = "Wave64CsNativeWgVoteDivergentLoop";
+  test.code = std::move(code);
+  test.initial.assign(256, 0u);
+  test.expected.resize(256);
+  for (u32 wg = 0; wg < 4; ++wg) {
+    const u32 mask = (wg + 1u) & 3u;
+    const u32 active_count = (mask == 1 || mask == 2) ? 32u : (mask == 3 ? 64u : 0u);
+    const u32 lds_final = active_count * 3u;
+    for (u32 tid = 0; tid < 64; ++tid) {
+      const bool active = ((1u << (tid >> 5u)) & mask) != 0u;
+      const u32 v8 = active ? (100u + 1u + 2u + 3u) : 100u;
+      test.expected[wg * 64u + tid] = v8 + lds_final;
+    }
+  }
+  test.opcodes = {O::V_LSHLREV_B32, O::V_LSHRREV_B32, O::V_ADD_NC_U32, O::V_AND_B32,
+                  O::V_MOV_B32, O::V_CMP_EQ_U32, O::V_CMP_NE_U32, O::S_MOV_B32, O::S_MOV_B64,
+                  O::S_ADD_U32, O::S_AND_B32, O::S_AND_B64, O::S_CMP_LT_U32, O::S_CBRANCH_EXECZ,
+                  O::S_CBRANCH_SCC1, O::DS_WRITE_B32, O::DS_ADD_U32, O::DS_READ_B32,
+                  O::BUFFER_STORE_DWORD, O::S_ENDPGM};
+  if (ShaderWave64CsWgVote()) {
+    test.required_spirv = {"LocalSize 8 8 1", "BuiltIn SubgroupId", "OpAtomicStore"};
+  } else {
+    test.required_spirv = {"LocalSize 32 1 1"};
+  }
+  test.compute_info.wave_size = 64;
+  test.compute_info.threads_num[0] = 8;
+  test.compute_info.threads_num[1] = 8;
+  test.compute_info.threads_num[2] = 1;
+  test.compute_info.thread_ids_num = 2;
+  test.compute_info.group_id[0] = true;
+  test.compute_info.workgroup_register = 4;
+  test.dispatch_x = 4;
+  test.has_compute_info = true;
+  return test;
+}
+
+// Phase 3 parity #2: 128-thread (16x8x1) Wave64 multi-wave LDS shader with explicit S_BARRIER
+// strictly separating LDS Write -> Barrier -> Read -> Barrier -> Write -> Barrier -> Read (5e79 pattern).
+TestCase Wave64CsNativeMultiWaveExplicitBarriers() {
+  using O = ShaderOpcode;
+  std::vector<u32> code;
+  code.push_back(EncodeVop2(0x1a, 2, InlineU32(4), 1)); // v2 = v1 << 4
+  code.push_back(EncodeVop2(0x25, 2, Vgpr(0), 2));      // v2 = tid (0..127)
+  // Phase 1: LDS[tid] = tid + 10
+  code.push_back(EncodeVop2(0x1a, 3, InlineU32(2), 2)); // v3 = tid * 4
+  code.push_back(EncodeVop2(0x25, 4, InlineU32(10), 2));// v4 = tid + 10
+  code.push_back(EncodeDs0(0x0d));                      // ds_write_b32 v3, v4
+  code.push_back(EncodeDs1(0, 4, 3));
+  code.push_back(EncodeSopp(0x0a, 0));                  // s_barrier
+  // Phase 2: masked skip (tid < 96) reads LDS[(tid + 37) & 127], adds 100
+  AppendVMovU32(&code, 5, 7u);                          // v5 = 7
+  code.push_back(EncodeSop1(0x04, 10, 126));            // s[10:11] = exec
+  AppendVMovU32(&code, 6, 96u);
+  code.push_back(EncodeVopc(0xc1, Vgpr(2), 6));         // vcc = (tid < 96)
+  code.push_back(EncodeSop2(0x0f, 126, 126, 106));      // exec &= vcc
+  const size_t skip_br = code.size();
+  code.push_back(EncodeSopp(0x08, 0));                  // s_cbranch_execz -> skip
+  AppendVMovU32(&code, 7, 37u);
+  code.push_back(EncodeVop2(0x25, 7, Vgpr(2), 7));      // v7 = tid + 37
+  AppendVMovU32(&code, 8, 127u);
+  code.push_back(EncodeVop2(0x1b, 7, Vgpr(8), 7));      // v7 &= 127
+  code.push_back(EncodeVop2(0x1a, 7, InlineU32(2), 7)); // v7 *= 4
+  code.push_back(EncodeDs0(0x36));                      // ds_read_b32 v5, v7
+  code.push_back(EncodeDs1(5, 0, 7));
+  AppendVMovU32(&code, 9, 100u);
+  code.push_back(EncodeVop2(0x25, 5, Vgpr(9), 5));      // v5 += 100
+  code[skip_br] = EncodeSopp(0x08, static_cast<u32>(code.size() - skip_br - 1u));
+  code.push_back(EncodeSop1(0x04, 126, 10));            // restore exec
+  code.push_back(EncodeSopp(0x0a, 0));                  // s_barrier
+  // Phase 3: LDS[tid] = v5
+  code.push_back(EncodeDs0(0x0d));                      // ds_write_b32 v3, v5
+  code.push_back(EncodeDs1(0, 5, 3));
+  code.push_back(EncodeSopp(0x0a, 0));                  // s_barrier
+  // Phase 4: read LDS[tid ^ 64] (cross-Wave64 read) and store
+  AppendVMovU32(&code, 10, 64u);
+  code.push_back(EncodeVop2(0x1d, 10, Vgpr(2), 10));    // v10 = tid ^ 64
+  code.push_back(EncodeVop2(0x1a, 10, InlineU32(2), 10));
+  code.push_back(EncodeDs0(0x36));                      // ds_read_b32 v11, v10
+  code.push_back(EncodeDs1(11, 0, 10));
+  AppendStoreVgprAtLaneDwordOffset(&code, 11, 2, 0);
+  AppendEnd(&code);
+
+  TestCase test;
+  test.name = "Wave64CsNativeMultiWaveExplicitBarriers";
+  test.code = std::move(code);
+  test.initial.assign(128, 0u);
+  test.expected.resize(128);
+  std::array<u32, 128> phase2{};
+  for (u32 t = 0; t < 128; ++t) {
+    phase2[t] = t < 96 ? (((t + 37u) & 127u) + 10u + 100u) : 7u;
+  }
+  for (u32 t = 0; t < 128; ++t) {
+    test.expected[t] = phase2[t ^ 64u];
+  }
+  test.opcodes = {O::V_LSHLREV_B32, O::V_ADD_NC_U32, O::V_AND_B32, O::V_XOR_B32,
+                  O::V_MOV_B32, O::V_CMP_LT_U32, O::S_MOV_B64, O::S_AND_B64,
+                  O::S_CBRANCH_EXECZ, O::S_BARRIER, O::DS_WRITE_B32, O::DS_READ_B32,
+                  O::BUFFER_STORE_DWORD, O::S_ENDPGM};
+  if (ShaderWave64CsNative()) {
+    test.required_spirv = {"LocalSize 16 8 1"};
+    test.forbidden_spirv = {"BuiltIn SubgroupId"};
+  } else {
+    test.required_spirv = {"LocalSize 64 1 1"};
+  }
+  test.compute_info.wave_size = 64;
+  test.compute_info.threads_num[0] = 16;
+  test.compute_info.threads_num[1] = 8;
+  test.compute_info.threads_num[2] = 1;
+  test.compute_info.thread_ids_num = 2;
+  test.has_compute_info = true;
+  return test;
+}
+
+// Phase 3 parity #3: 256-thread (16x16x1) Wave64 no-LDS shader with s_cbranch_execz +
+// inner uniform s_cmp_eq_u32 / s_cbranch_scc0 + masked VGPR merge (21df pattern).
+TestCase Wave64CsNativeNoLdsSccSkip() {
+  using O = ShaderOpcode;
+  std::vector<u32> code;
+  code.push_back(EncodeVop2(0x1a, 2, InlineU32(4), 1)); // v2 = v1 << 4
+  code.push_back(EncodeVop2(0x25, 2, Vgpr(0), 2));      // v2 = tid (0..255)
+  AppendVMovU32(&code, 3, 50u);                         // v3 = 50 (pre-skip value)
+  code.push_back(EncodeSop1(0x04, 10, 126));            // s[10:11] = exec
+  code.push_back(EncodeVop2(0x1b, 4, InlineU32(3), 2)); // v4 = tid & 3
+  code.push_back(EncodeVopc(0xc2, InlineU32(1), 4));    // vcc = (v4 == 1)
+  code.push_back(EncodeSop2(0x0f, 126, 126, 106));      // exec &= vcc
+  const size_t skip_br = code.size();
+  code.push_back(EncodeSopp(0x08, 0));                  // s_cbranch_execz -> skip
+  code.push_back(EncodeSopc(0x06, 4, InlineU32(1)));    // s_cmp_eq_u32 s4, 1
+  const size_t scc_br = code.size();
+  code.push_back(EncodeSopp(0x04, 0));                  // s_cbranch_scc0 -> after_scc
+  code.push_back(EncodeVop2(0x25, 3, Vgpr(2), 3));      // v3 += tid
+  code[scc_br] = EncodeSopp(0x04, static_cast<u32>(code.size() - scc_br - 1u));
+  code.push_back(EncodeVop2(0x25, 3, InlineU32(7), 3)); // v3 += 7
+  code[skip_br] = EncodeSopp(0x08, static_cast<u32>(code.size() - skip_br - 1u));
+  code.push_back(EncodeSop1(0x04, 126, 10));            // restore exec
+  AppendStoreVgprAtLaneDwordOffset(&code, 3, 2, 0);
+  AppendEnd(&code);
+
+  TestCase test;
+  test.name = "Wave64CsNativeNoLdsSccSkip";
+  test.code = std::move(code);
+  test.initial.assign(256, 0u);
+  test.expected.resize(256);
+  for (u32 t = 0; t < 256; ++t) {
+    test.expected[t] = ((t & 3u) == 1u) ? (50u + t + 7u) : 50u;
+  }
+  test.user_data[4] = 1u;
+  test.has_user_data = true;
+  test.opcodes = {O::V_LSHLREV_B32, O::V_ADD_NC_U32, O::V_AND_B32, O::V_MOV_B32,
+                  O::V_CMP_EQ_U32, O::S_MOV_B64, O::S_AND_B64, O::S_CMP_EQ_U32,
+                  O::S_CBRANCH_EXECZ, O::S_CBRANCH_SCC0, O::BUFFER_STORE_DWORD, O::S_ENDPGM};
+  if (ShaderWave64CsNative()) {
+    test.required_spirv = {"LocalSize 16 16 1"};
+    test.forbidden_spirv = {"BuiltIn SubgroupId"};
+  } else {
+    test.required_spirv = {"LocalSize 128 1 1"};
+  }
+  test.compute_info.wave_size = 64;
+  test.compute_info.threads_num[0] = 16;
+  test.compute_info.threads_num[1] = 16;
+  test.compute_info.threads_num[2] = 1;
+  test.compute_info.thread_ids_num = 2;
+  test.has_compute_info = true;
+  return test;
+}
+
+// Phase 3 soundness #4: 128-thread multi-wave Wave64 shader with unbarriered LDS Write -> Read
+// (0813 lockstep pattern) MUST stay dual-half (LocalSize 64 1 1) even when KYTY_WAVE64_CS_NATIVE=1.
+TestCase Wave64CsNativeRejectsUnbarrieredMultiWaveLds() {
+  using O = ShaderOpcode;
+  std::vector<u32> code;
+  code.push_back(EncodeVop2(0x1a, 1, InlineU32(2), 0)); // v1 = v0 * 4
+  code.push_back(EncodeVop2(0x25, 2, InlineU32(1), 0)); // v2 = v0 + 1
+  code.push_back(EncodeDs0(0x0d));                      // ds_write_b32 v1, v2
+  code.push_back(EncodeDs1(0, 2, 1));
+  code.push_back(EncodeVop2(0x1d, 3, InlineU32(32), 0));// v3 = v0 ^ 32 (cross-half within Wave64)
+  code.push_back(EncodeVop2(0x1a, 3, InlineU32(2), 3)); // v3 *= 4
+  code.push_back(EncodeDs0(0x36));                      // ds_read_b32 v4, v3
+  code.push_back(EncodeDs1(4, 0, 3));
+  AppendStoreVgprAtLaneDwordOffset(&code, 4, 0, 0);
+  AppendEnd(&code);
+
+  TestCase test;
+  test.name = "Wave64CsNativeRejectsUnbarrieredLds";
+  test.code = std::move(code);
+  test.initial.assign(128, 0u);
+  test.expected.resize(128);
+  for (u32 t = 0; t < 128; ++t) test.expected[t] = (t ^ 32u) + 1u;
+  test.opcodes = {O::V_LSHLREV_B32, O::V_ADD_NC_U32, O::V_XOR_B32, O::DS_WRITE_B32,
+                  O::DS_READ_B32, O::BUFFER_STORE_DWORD, O::S_ENDPGM};
+  test.required_spirv = {"LocalSize 64 1 1"};
+  test.compute_info.wave_size = 64;
+  test.compute_info.threads_num[0] = 128;
+  test.compute_info.threads_num[1] = 1;
+  test.compute_info.threads_num[2] = 1;
+  test.compute_info.thread_ids_num = 1;
+  test.has_compute_info = true;
+  return test;
+}
+
+// Phase 3 parity #5: Real 2x2 pixel-quad rendering test verifying all KYTY_PIXEL_QUAD_OPT
+// specialization classes (uniform broadcasts 0x00/0x55/0xAA/0xFF, identity 0xE4, quad swaps
+// 0xB1/0x4E/0x1B, 2-lane distinct subsets 0xA0/0x44/0xF5/0xEE, EXEC-masked fi=0 bc=1, and
+// DppUpdateU32 fi=0 bc=0).
+GraphicsCase GraphicsPixelQuadDppOptParity() {
+  using O = ShaderOpcode;
+  GraphicsCase test;
+  test.name = "GraphicsPixelQuadDppOptParity";
+  test.width = 2;
+  test.height = 2;
+  test.pixel_quad_correct = true;
+  test.pixel_pos_x = true;
+  test.pixel_pos_y = true;
+  test.pixel_wave_size = 32;
+  auto &c = test.fragment_code;
+  c.push_back(EncodeVop1(0x07, 4, Vgpr(2)));            // v4 = u32(x) (0/1)
+  c.push_back(EncodeVop1(0x07, 5, Vgpr(3)));            // v5 = u32(y) (0/1)
+  c.push_back(EncodeVop2(0x1a, 6, InlineU32(1), 5));    // v6 = y << 1
+  c.push_back(EncodeVop2(0x1c, 6, Vgpr(4), 6));         // v6 = (y << 1) | x (0,1,2,3)
+  c.push_back(EncodeVop2(0x25, 7, InlineU32(1), 6));    // v7 = v6 + 1 (1,2,3,4)
+  c.push_back(EncodeVop2(0x1a, 7, InlineU32(3), 7));    // v7 = (v6 + 1) * 8 = [8, 16, 24, 32]
+  auto dpp_mov = [&](u32 dst, u32 src, u32 ctrl, bool bc = true, bool fi = true) {
+    c.push_back(EncodeVop1(0x01, dst, 250));
+    u32 mod = EncodeVop1Dpp(src, ctrl, 0xf, 0xf);
+    if (fi) mod |= (1u << 18u);
+    if (bc) mod |= (1u << 19u);
+    c.push_back(mod);
+  };
+  dpp_mov(10, 7, 0x00u);
+  dpp_mov(11, 7, 0x55u);
+  dpp_mov(12, 7, 0xaau);
+  dpp_mov(13, 7, 0xffu);
+  dpp_mov(14, 7, 0xe4u);
+  dpp_mov(15, 7, 0xb1u);
+  dpp_mov(16, 7, 0x4eu);
+  dpp_mov(17, 7, 0x1bu);
+  c.push_back(EncodeVop1(0x01, 20, Vgpr(10)));
+  for (u32 k = 1; k < 8; ++k) {
+    c.push_back(EncodeVop2(0x1a, 18, InlineU32(k), 10 + k));
+    c.push_back(EncodeVop2(0x25, 20, Vgpr(18), 20));
+  }
+  dpp_mov(10, 7, 0xa0u);
+  dpp_mov(11, 7, 0x44u);
+  dpp_mov(12, 7, 0xf5u);
+  dpp_mov(13, 7, 0xeeu);
+  c.push_back(EncodeVop1(0x01, 21, Vgpr(10)));
+  for (u32 k = 1; k < 4; ++k) {
+    c.push_back(EncodeVop2(0x1a, 18, InlineU32(k * 4u), 10 + k));
+    c.push_back(EncodeVop2(0x25, 21, Vgpr(18), 21));
+  }
+  AppendVMovU32(&c, 22, 777u);
+  AppendVMovU32(&c, 23, 777u);
+  AppendVMovU32(&c, 24, 555u);
+  c.push_back(EncodeSMovB32(10, 126));                  // s10 = exec_lo
+  c.push_back(EncodeVopc(0xc5, InlineU32(1), 6));       // vcc_lo = (v6 != 1)
+  c.push_back(EncodeSop2(0x0e, 126, 126, 106));         // exec_lo &= vcc_lo
+  dpp_mov(22, 7, 0xb1u, /*bc=*/true, /*fi=*/false);
+  dpp_mov(23, 7, 0x55u, /*bc=*/true, /*fi=*/false);
+  dpp_mov(24, 7, 0xb1u, /*bc=*/false, /*fi=*/false);
+  c.push_back(EncodeSMovB32(126, 10));                  // restore exec_lo
+  c.push_back(EncodeVop2(0x1a, 23, InlineU32(10), 23)); // v23 <<= 10
+  c.push_back(EncodeVop2(0x25, 22, Vgpr(23), 22));      // B = v22 + (v23 << 10)
+  c.push_back(EncodeVop1(0x06, 0, Vgpr(20)));
+  c.push_back(EncodeVop1(0x06, 1, Vgpr(21)));
+  c.push_back(EncodeVop1(0x06, 2, Vgpr(22)));
+  c.push_back(EncodeVop1(0x06, 3, Vgpr(24)));
+  c.push_back(EncodeExp0(0x00, 0xf));
+  c.push_back(EncodeExp1(0, 1, 2, 3));
+  AppendEnd(&c);
+  test.opcodes = {O::V_CVT_U32_F32, O::V_LSHLREV_B32, O::V_OR_B32, O::V_ADD_NC_U32,
+                  O::V_MOV_B32, O::S_MOV_B32, O::V_CMP_NE_U32,
+                  O::S_AND_B32, O::V_CVT_F32_U32, O::EXP, O::S_ENDPGM};
+  test.vertices = {
+      0xbf800000u, 0xbf800000u, 0x3e800000u, 0x3f000000u, 0x3f400000u, 0x3f800000u,
+      0x40400000u, 0xbf800000u, 0x3e800000u, 0x3f000000u, 0x3f400000u, 0x3f800000u,
+      0xbf800000u, 0x40400000u, 0x3e800000u, 0x3f000000u, 0x3f400000u, 0x3f800000u};
+  const u32 p[4] = {8u, 16u, 24u, 32u};
+  const auto pick = [&](u32 ctrl, u32 lane) { return p[(ctrl >> (lane * 2u)) & 3u]; };
+  for (u32 lane = 0; lane < 4; ++lane) {
+    const u32 r = pick(0x00u, lane) + (pick(0x55u, lane) << 1u) + (pick(0xaau, lane) << 2u) +
+                  (pick(0xffu, lane) << 3u) + (pick(0xe4u, lane) << 4u) +
+                  (pick(0xb1u, lane) << 5u) + (pick(0x4eu, lane) << 6u) +
+                  (pick(0x1bu, lane) << 7u);
+    const u32 g = pick(0xa0u, lane) + (pick(0x44u, lane) << 4u) + (pick(0xf5u, lane) << 8u) +
+                  (pick(0xeeu, lane) << 12u);
+    const u32 b22 = (lane == 1) ? 777u : (lane == 0 ? 0u : (lane == 2 ? 32u : 24u));
+    const u32 b23 = (lane == 1) ? 777u : 0u;
+    const u32 b = b22 + (b23 << 10u);
+    const u32 a = (lane == 0 || lane == 1) ? 555u : (lane == 2 ? 32u : 24u);
+    test.expected_pixel.push_back(std::bit_cast<u32>(static_cast<float>(r)));
+    test.expected_pixel.push_back(std::bit_cast<u32>(static_cast<float>(g)));
+    test.expected_pixel.push_back(std::bit_cast<u32>(static_cast<float>(b)));
+    test.expected_pixel.push_back(std::bit_cast<u32>(static_cast<float>(a)));
+  }
+  return test;
+}
+
+void CheckPhase3PixelQuadAndEarlyZ(VulkanHarness &vulkan) {
+  const auto pq = GraphicsPixelQuadDppOptParity();
+  const auto pq_compiled = CompileFragmentCase(pq);
+  spvtools::SpirvTools tools(SPV_ENV_VULKAN_1_3);
+  std::string pq_text;
+  Require(pq.name, "disassemble", tools.Disassemble(pq_compiled.spirv, &pq_text),
+          "failed to disassemble pixel-quad DPP test");
+  if (ShaderPixelQuadOpt()) {
+    const auto qb = CountText(pq_text, "OpGroupNonUniformQuadBroadcast ");
+    const auto qs = CountText(pq_text, "OpGroupNonUniformQuadSwap ");
+    Require(pq.name, "quad opt specialization", qb == 13 && qs == 6,
+            "expected 13 QuadBroadcasts and 6 QuadSwaps with KYTY_PIXEL_QUAD_OPT=1");
+  }
+  const auto actual = vulkan.RenderFragment(pq, pq_compiled);
+  CompareGraphicsWords(pq, actual);
+  std::printf("[graphics] %-31s ok\n", pq.name);
+
+  GraphicsCase ez_clean;
+  ez_clean.name = "EarlyZReadOnlyDepthClean";
+  ez_clean.pixel_early_z_ro_depth = true;
+  ez_clean.pixel_wave_size = 32;
+  AppendVMovLiteral(&ez_clean.fragment_code, 0, 0x3f800000u);
+  ez_clean.fragment_code.push_back(EncodeExp0(0x00, 0xf));
+  ez_clean.fragment_code.push_back(EncodeExp1(0, 0, 0, 0));
+  AppendEnd(&ez_clean.fragment_code);
+  const auto ez_clean_compiled = CompileFragmentCase(ez_clean);
+  std::string ez_clean_text;
+  Require(ez_clean.name, "disassemble", tools.Disassemble(ez_clean_compiled.spirv, &ez_clean_text),
+          "failed to disassemble clean Early-Z shader");
+  const bool has_ez_clean = ez_clean_text.find("EarlyFragmentTests") != std::string::npos;
+  Require(ez_clean.name, "EarlyFragmentTests emission",
+          has_ez_clean == ShaderEarlyZReadOnlyDepth(),
+          "EarlyFragmentTests mismatch for read-only depth/stencil PS without guest writes");
+
+  GraphicsCase ez_write;
+  ez_write.name = "EarlyZReadOnlyDepthSuppressedOnWrite";
+  ez_write.pixel_early_z_ro_depth = true;
+  ez_write.pixel_wave_size = 32;
+  AppendVMovU32(&ez_write.fragment_code, 0, 0u);
+  AppendVMovU32(&ez_write.fragment_code, 1, 42u);
+  AppendBufferStoreOpcode(&ez_write.fragment_code, 0x32, 1, 0, false);
+  ez_write.fragment_code.push_back(EncodeExp0(0x00, 0xf));
+  ez_write.fragment_code.push_back(EncodeExp1(1, 1, 1, 1));
+  AppendEnd(&ez_write.fragment_code);
+  const auto ez_write_compiled = CompileFragmentCase(ez_write);
+  std::string ez_write_text;
+  Require(ez_write.name, "disassemble", tools.Disassemble(ez_write_compiled.spirv, &ez_write_text),
+          "failed to disassemble writing Early-Z shader");
+  Require(ez_write.name, "EarlyFragmentTests suppressed",
+          ez_write_text.find("EarlyFragmentTests") == std::string::npos,
+          "EarlyFragmentTests must NOT be emitted when PS writes guest memory");
+  std::printf("[spirv]    %-31s ok\n", "EarlyZReadOnlyDepthGuards");
+}
+
 void CheckWave64WholeWaveResults() {
   const auto test = Wave64CrossHalfLaneAndLds();
   const auto native = CompileCase(test, 64);
@@ -52729,6 +53161,10 @@ std::vector<TestCase> MakeCases() {
   AddCase(DsBpermuteWave64UsesIndependentHalves);
   AddCase(Wave64CrossHalfLaneAndLds);
   AddCase(Wave64SingleWaveLdsNoBarrierSync);
+  AddCase(Wave64CsNativeWgVoteDivergentLoop);
+  AddCase(Wave64CsNativeMultiWaveExplicitBarriers);
+  AddCase(Wave64CsNativeNoLdsSccSkip);
+  AddCase(Wave64CsNativeRejectsUnbarrieredMultiWaveLds);
   AddCase(Wave64RawMasksAndScalarBranch);
   AddCase(Wave64PartialMultidimensionalWorkgroup);
   AddCase(Wave64AppendConsumeHighHalf);
@@ -60490,6 +60926,16 @@ int main(int argc, char **argv) {
     VulkanHarness vulkan;
     RunCase(&vulkan, VectorSpecialF16Ops());
     RunCase(&vulkan, PackedMinMaxF16NanAndSignedZeroEdges());
+    return 0;
+  }
+  if (argc == 2 && std::strcmp(argv[1], "--phase3-only") == 0) {
+    VulkanHarness vulkan;
+    RunCase(&vulkan, Wave64SingleWaveLdsNoBarrierSync());
+    RunCase(&vulkan, Wave64CsNativeWgVoteDivergentLoop());
+    RunCase(&vulkan, Wave64CsNativeMultiWaveExplicitBarriers());
+    RunCase(&vulkan, Wave64CsNativeNoLdsSccSkip());
+    RunCase(&vulkan, Wave64CsNativeRejectsUnbarrieredMultiWaveLds());
+    CheckPhase3PixelQuadAndEarlyZ(vulkan);
     return 0;
   }
   if (argc == 3 && std::strcmp(argv[1], "--replay-store") == 0) {

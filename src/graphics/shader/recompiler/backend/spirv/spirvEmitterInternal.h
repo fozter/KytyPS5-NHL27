@@ -118,6 +118,13 @@ struct EmitterState {
 
 	uint32_t                                         lane_count              = 1;
 	uint32_t                                         lane_half               = 0;
+	// Native single-lane Wave64 compute demotion (KYTY_WAVE64_CS_NATIVE): 2-warp workgroup vote
+	// buffer, double-buffer parity variable, subgroup ID builtin, and ConditionRef instructions
+	// that must stay workgroup-uniform across the two Wave32 warps.
+	uint32_t                                         workgroup_vote_variable        = 0;
+	uint32_t                                         workgroup_vote_parity_variable = 0;
+	uint32_t                                         subgroup_id_variable           = 0;
+	std::unordered_set<const IR::Inst*>              workgroup_vote_conditions;
 	std::array<BufferDefinition, 4>                  storage_buffers {};
 	std::vector<uint32_t>                           memory_byte_offsets;
 	std::vector<uint32_t>                           memory_byte_sizes;

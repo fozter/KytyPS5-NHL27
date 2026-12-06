@@ -15,7 +15,7 @@ namespace {
 
 constexpr uint32_t FileMagic = 0x5250594bu; // "KYPR"
 // Bump whenever a recorded structure or one of the visitors below changes.
-constexpr uint32_t FileVersion = 4;
+constexpr uint32_t FileVersion = 5;
 constexpr uint64_t HeaderSize  = 2 * sizeof(uint32_t);
 constexpr uint64_t FrameSize   = 2 * sizeof(uint32_t) + sizeof(uint64_t);
 constexpr uint64_t MaxFileSize = 1024ull * 1024ull * 1024ull;
@@ -156,6 +156,7 @@ void VisitPixel(Archive& archive, Info& info) {
 	archive.Field(info.ps_sample_mask_export_enable);
 	archive.Field(info.ps_sample_shading);
 	archive.Field(info.ps_early_z);
+	archive.Field(info.ps_early_z_ro_depth);
 	archive.Field(info.parameter_mode);
 	archive.Field(info.dual_source_blending);
 	archive.Field(info.object_primitive_id);
