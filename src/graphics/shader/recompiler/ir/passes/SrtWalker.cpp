@@ -293,6 +293,8 @@ bool SrtTapeVerifyEnabled() {
 	return enabled;
 }
 
+bool DirectSrtReadsEnabled();
+
 struct TapeReadRecord {
 	uint64_t address = 0;
 	bool strict = false;
@@ -2006,23 +2008,46 @@ SrtWalker::SrtWalker(const ResourcePlan& program, const SrtRuntime& runtime,
     : m_program(program), m_runtime(runtime), m_clean_flat_slots(clean_flat_slots),
       m_clean_evaluator(clean_evaluator), m_active_mask(active_mask.Resolve()),
       m_skip_tape(skip_tape), m_context(AcquireContext(program)) {
-	// Shader memory reads can submit work and publish new runtime flags. Latch
-	// evaluator choices before preparing any scratch, so a root cannot switch to
-	// an unprepared CFG tape midway through this walker. The ordinary evaluator
-	// inherits its clean partner's choices for the complete materialization.
-	const auto flags = Common::RuntimeFlags::Current();
-	m_cfg_tape_enabled = clean_evaluator != nullptr ? clean_evaluator->m_cfg_tape_enabled : flags.srt_cfg_tape;
-	m_cfg_schedule_enabled = clean_evaluator != nullptr ? clean_evaluator->m_cfg_schedule_enabled : flags.srt_cfg_schedule;
-	m_scalar_batch_enabled = clean_evaluator != nullptr ? clean_evaluator->m_scalar_batch_enabled : flags.srt_scalar_batch;
-	m_cfg_gather_enabled = clean_evaluator != nullptr ? clean_evaluator->m_cfg_gather_enabled : flags.srt_cfg_gather;
-	m_cfg_trace_enabled = clean_evaluator != nullptr ? clean_evaluator->m_cfg_trace_enabled : flags.srt_cfg_trace;
-	m_source_reuse_enabled = clean_evaluator != nullptr ? clean_evaluator->m_source_reuse_enabled : flags.srt_source_reuse;
-	m_compiled_enabled = clean_evaluator != nullptr ? clean_evaluator->m_compiled_enabled
-	                                                : (flags.srt_compiled && runtime.allow_compiled);
+	// Direct plans without span batching or tape verification never consult the tape/CFG flags;
+	// skip unpacking the 40-bit RuntimeFlags set on every resolve call.
+	const bool fast_direct_ctor =
+	    program.direct_srt_state == ResourcePlan::DirectSrtState::Direct && m_active_mask.IsEmpty() &&
+	    runtime.try_read_memory_span == nullptr && runtime.try_read_specialization_span == nullptr &&
+	    DirectSrtReadsEnabled() && !SrtTapeVerifyEnabled();
+	if (!fast_direct_ctor) {
+		// Shader memory reads can submit work and publish new runtime flags. Latch
+		// evaluator choices before preparing any scratch, so a root cannot switch to
+		// an unprepared CFG tape midway through this walker. The ordinary evaluator
+		// inherits its clean partner's choices for the complete materialization.
+		const auto flags       = Common::RuntimeFlags::Current();
+		m_cfg_tape_enabled     = clean_evaluator != nullptr ? clean_evaluator->m_cfg_tape_enabled : flags.srt_cfg_tape;
+		m_cfg_schedule_enabled = clean_evaluator != nullptr ? clean_evaluator->m_cfg_schedule_enabled : flags.srt_cfg_schedule;
+		m_scalar_batch_enabled = clean_evaluator != nullptr ? clean_evaluator->m_scalar_batch_enabled : flags.srt_scalar_batch;
+		m_cfg_gather_enabled   = clean_evaluator != nullptr ? clean_evaluator->m_cfg_gather_enabled : flags.srt_cfg_gather;
+		m_cfg_trace_enabled    = clean_evaluator != nullptr ? clean_evaluator->m_cfg_trace_enabled : flags.srt_cfg_trace;
+		m_source_reuse_enabled = clean_evaluator != nullptr ? clean_evaluator->m_source_reuse_enabled : flags.srt_source_reuse;
+		m_compiled_enabled     = clean_evaluator != nullptr ? clean_evaluator->m_compiled_enabled
+		                                                    : (flags.srt_compiled && runtime.allow_compiled);
+	}
 	// Opt-in: record the memory access trace this walker performs so the workload can
 	// be replayed offline. Wraps readers on the walker's own copy only, and calls
 	// straight through, so results are unchanged when it is off or on.
-	AttachFixtureRecording(m_runtime);
+	if (FixtureRecord::Enabled()) [[unlikely]] {
+		AttachFixtureRecording(m_runtime);
+	}
+}
+
+void SrtWalker::SetDirectCapture(const SrtRuntime& raw_runtime,
+                                 std::vector<std::pair<uint64_t, uint64_t>>* ranges,
+                                 bool coalesce) noexcept {
+	if (FixtureRecord::Enabled()) [[unlikely]] {
+		return;
+	}
+	m_direct_raw_read_memory  = raw_runtime.read_memory;
+	m_direct_raw_read_strict  = raw_runtime.read_specialization_memory;
+	m_direct_raw_userdata     = raw_runtime.userdata;
+	m_direct_capture_ranges   = ranges;
+	m_direct_capture_coalesce = coalesce;
 }
 
 SrtWalker::~SrtWalker() {
@@ -2115,6 +2140,16 @@ bool SrtWalker::EvaluateWide(Value value, uint64_t& result) {
 		return EvaluateWide(inst->Arg(1), result);
 	}
 	const auto index = InstEvaluationIndex(inst, m_program.evaluation_value_count);
+	if (m_direct_flat != nullptr && index < m_program.direct_eval_to_flat.size()) {
+		const int32_t flat_off = m_program.direct_eval_to_flat[index];
+		if (flat_off >= 0 && static_cast<size_t>(flat_off) < m_direct_flat->size() &&
+		    (m_direct_filled == nullptr ||
+		     (static_cast<size_t>(flat_off) < m_direct_filled->size() &&
+		      (*m_direct_filled)[static_cast<size_t>(flat_off)] != 0u))) {
+			result = (*m_direct_flat)[static_cast<size_t>(flat_off)];
+			return true;
+		}
+	}
 	if (index >= m_context.values.size()) {
 		m_context.values.resize(m_program.evaluation_value_count);
 	}
@@ -2130,6 +2165,7 @@ bool SrtWalker::EvaluateWide(Value value, uint64_t& result) {
 	if (m_context.values[index].generation == (m_context.generation | 2u)) {
 		return false;
 	}
+	m_wrote_memo = true;
 	m_context.values[index].generation = m_context.generation | 1u;
 	uint64_t out = 0;
 	const auto cycles_before = m_cycle_count;
@@ -2964,6 +3000,43 @@ bool SrtWalker::EvaluateDescriptor(uint32_t source, DescriptorValue& result) {
 		return false;
 	}
 	const auto& descriptor = m_program.descriptor_sources[source];
+	if (m_direct_flat != nullptr && source < m_program.direct_descriptor_fast.size()) {
+		const auto fast = m_program.direct_descriptor_fast[source];
+		if (fast.base_offset >= 0 &&
+		    static_cast<size_t>(fast.base_offset) + fast.dword_count <= m_direct_flat->size()) {
+			bool ready = true;
+			if (m_direct_filled != nullptr) {
+				if (static_cast<size_t>(fast.base_offset) + fast.dword_count > m_direct_filled->size()) {
+					ready = false;
+				} else {
+					const uint8_t* f = m_direct_filled->data() + fast.base_offset;
+					if (fast.dword_count == 4u) {
+						uint32_t v = 0;
+						std::memcpy(&v, f, 4u);
+						ready = v == 0x01010101u;
+					} else if (fast.dword_count == 8u) {
+						uint64_t v = 0;
+						std::memcpy(&v, f, 8u);
+						ready = v == 0x0101010101010101ull;
+					} else {
+						for (uint32_t i = 0; i < fast.dword_count; ++i) {
+							if (f[i] == 0u) { ready = false; break; }
+						}
+					}
+				}
+			}
+			if (ready) {
+				result.dword_count = fast.dword_count;
+				std::memcpy(result.dwords.data(), m_direct_flat->data() + fast.base_offset,
+				            static_cast<size_t>(fast.dword_count) * sizeof(uint32_t));
+				if (fast.dword_count < 8u) {
+					std::memset(result.dwords.data() + fast.dword_count, 0,
+					            (8u - fast.dword_count) * sizeof(uint32_t));
+				}
+				return true;
+			}
+		}
+	}
 	result = {};
 	result.dword_count = descriptor.dword_count;
 	if (m_direct_flat != nullptr && m_program.direct_descriptor_offsets.size() >= (source + 1u) * 8u) {
@@ -3469,8 +3542,27 @@ bool BuildDirectSrtReads(const ResourcePlan& program, std::span<const uint8_t> c
 			if (!inserted) it->second = UINT32_MAX;
 		}
 	}
+	auto& eval_to_flat = program.direct_eval_to_flat;
+	eval_to_flat.assign(program.evaluation_value_count, -1);
+	bool all_unique = true;
+	uint32_t max_user_data = 0;
+	for (size_t slot = 0; slot < direct.size(); ++slot) {
+		const auto& entry = direct[slot];
+		max_user_data = std::max(max_user_data, std::max(entry.low_register, entry.high_register) + 1u);
+		const auto eval_idx = entry.evaluation_index;
+		if (eval_idx >= eval_to_flat.size() || eval_to_flat[eval_idx] != -1) {
+			all_unique = false;
+			if (eval_idx < eval_to_flat.size()) eval_to_flat[eval_idx] = -2;
+		} else {
+			eval_to_flat[eval_idx] = static_cast<int32_t>(program.srt_reads[slot].flat_offset);
+		}
+	}
+	program.direct_max_user_data   = max_user_data;
+	program.direct_eval_all_unique = all_unique;
 	auto& offsets = program.direct_descriptor_offsets;
 	offsets.assign(program.descriptor_sources.size() * 8u, -1);
+	auto& fast_desc = program.direct_descriptor_fast;
+	fast_desc.assign(program.descriptor_sources.size(), {});
 	for (size_t source = 0; source < program.descriptor_sources.size(); ++source) {
 		const auto& descriptor = program.descriptor_sources[source];
 		for (uint32_t i = 0; i < descriptor.dword_count && i < 8u; ++i) {
@@ -3479,7 +3571,7 @@ bool BuildDirectSrtReads(const ResourcePlan& program, std::span<const uint8_t> c
 			uint32_t read_slot = UINT32_MAX;
 			if (inst->GetOpcode() == ValueOpcode::ReadConst) {
 				const auto slot = inst->Arg(1).Resolve();
-				if (slot.IsImmediate() && slot.GetType() == Type::U32 &&
+				if (slot.IsImmediate() && slot.GetType() != Type::Void && slot.GetType() == Type::U32 &&
 				    slot.U32() < program.srt_reads.size()) {
 					read_slot = slot.U32();
 				}
@@ -3488,6 +3580,17 @@ bool BuildDirectSrtReads(const ResourcePlan& program, std::span<const uint8_t> c
 			}
 			if (read_slot >= program.srt_reads.size()) continue;
 			offsets[source * 8u + i] = static_cast<int32_t>(program.srt_reads[read_slot].flat_offset);
+		}
+		if (descriptor.dword_count > 0 && descriptor.dword_count <= 8u) {
+			const int32_t base_off = offsets[source * 8u];
+			bool contiguous = base_off >= 0;
+			for (uint32_t i = 1; contiguous && i < descriptor.dword_count; ++i) {
+				contiguous = offsets[source * 8u + i] == base_off + static_cast<int32_t>(i);
+			}
+			if (contiguous) {
+				fast_desc[source] = {.base_offset = base_off,
+				                     .dword_count = static_cast<uint8_t>(descriptor.dword_count)};
+			}
 		}
 	}
 	// Group contiguous dwords read through the same pointer into runs (one reader call each).
@@ -3514,7 +3617,9 @@ void SetDirectSrtReadsOverride(int value) {
 	g_direct_srt_override.store(value, std::memory_order_relaxed);
 }
 
-bool SrtWalker::DirectReadRun(uint32_t slot, uint32_t count, std::vector<uint32_t>& flat) {
+bool SrtWalker::DirectReadRun(uint32_t slot, uint32_t count, std::vector<uint32_t>& flat,
+                              bool skip_memo, bool clean_from_direct, uint32_t& cached_lo,
+                              uint32_t& cached_hi, uint64_t& cached_base) {
 	const auto& direct = m_program.direct_srt_reads;
 	if (count == 0 || slot >= direct.size() || count > direct.size() - slot) return false;
 	const auto& head = direct[slot];
@@ -3525,23 +3630,69 @@ bool SrtWalker::DirectReadRun(uint32_t slot, uint32_t count, std::vector<uint32_
 	if (head.low_register >= user_data.size() || head.high_register >= user_data.size()) return false;
 	// The pointer registers are inputs like any GetUserData (a resource memo collecting its register
 	// dependencies otherwise reuses resources read through another pointer).
-	if (const auto& observer = m_runtime.observe_user_data != nullptr ? m_runtime : evaluator.m_runtime;
-	    observer.observe_user_data != nullptr) {
+	if (m_runtime.observe_user_data != nullptr || evaluator.m_runtime.observe_user_data != nullptr) [[unlikely]] {
+		const auto& observer = m_runtime.observe_user_data != nullptr ? m_runtime : evaluator.m_runtime;
 		observer.observe_user_data(observer.user_data_observer_userdata, head.low_register);
 		observer.observe_user_data(observer.user_data_observer_userdata, head.high_register);
 	}
-	const auto base = ((static_cast<uint64_t>(user_data[head.high_register]) << 32u) |
-	                   user_data[head.low_register]) &
-	                  AddressMask;
+	uint64_t base;
+	if (head.low_register == cached_lo && head.high_register == cached_hi) {
+		base = cached_base;
+	} else {
+		base        = ((static_cast<uint64_t>(user_data[head.high_register]) << 32u) |
+		               user_data[head.low_register]) &
+		              (AddressMask & ~uint64_t {3});
+		cached_lo   = head.low_register;
+		cached_hi   = head.high_register;
+		cached_base = base;
+	}
 	uint64_t   address = 0;
 	const auto bytes   = static_cast<uint64_t>(count) * 4u;
-	if (!AddSignedAddress(base & ~uint64_t {3}, head.relative, address) || address > AddressMask ||
+	if (!AddSignedAddress(base, head.relative, address) || address > AddressMask ||
 	    bytes - 1 > AddressMask - address) {
 		return false;
 	}
 	const auto first = m_program.srt_reads[slot].flat_offset;
 	if (first > flat.size() || count > flat.size() - first) return false;
 	const auto words = std::span(flat).subspan(first, count);
+	const auto do_read = [&]() -> bool {
+		if (m_direct_capture_ranges != nullptr) {
+			if (head.clean) {
+				if (m_direct_raw_read_strict == nullptr ||
+				    !m_direct_raw_read_strict(m_direct_raw_userdata, address, words)) {
+					return false;
+				}
+				m_direct_capture_ranges->emplace_back(address, bytes);
+				return true;
+			}
+			if (m_direct_raw_read_memory != nullptr) {
+				if (!m_direct_raw_read_memory(m_direct_raw_userdata, address, words)) return false;
+			} else if (!Common::Experiments::Enabled(Common::Experiments::FaultPageDirect) ||
+			           !TryFaultPageRead(address, words.data(), bytes)) {
+				std::memcpy(words.data(), reinterpret_cast<const void*>(address), bytes);
+			}
+			if (m_direct_capture_coalesce && !m_direct_capture_ranges->empty() &&
+			    m_direct_capture_ranges->back().first + m_direct_capture_ranges->back().second == address) {
+				m_direct_capture_ranges->back().second += bytes;
+			} else {
+				m_direct_capture_ranges->emplace_back(address, bytes);
+			}
+			return true;
+		}
+		if (evaluator.m_runtime.read_memory != nullptr) {
+			return evaluator.m_runtime.read_memory(evaluator.m_runtime.userdata, address, words);
+		}
+		if (!Common::Experiments::Enabled(Common::Experiments::FaultPageDirect) ||
+		    !TryFaultPageRead(address, words.data(), bytes)) {
+			// Experiment FaultPageDirect: clean bytes of a page that faulted before (the GPU wrote
+			// others) come from the backing; the plain read would fault and wait for the GPU.
+			std::memcpy(words.data(), reinterpret_cast<const void*>(address), bytes);
+		}
+		return true;
+	};
+	if (skip_memo) {
+		return do_read();
+	}
 	// Descriptor evaluation may already have read these words through the memo
 	// (a descriptor evaluated before the flat refresh shares its reads with it).
 	auto& values = evaluator.m_context.values;
@@ -3558,20 +3709,15 @@ bool SrtWalker::DirectReadRun(uint32_t slot, uint32_t count, std::vector<uint32_
 		for (uint32_t i = 0; i < count; ++i) {
 			words[i] = static_cast<uint32_t>(values[direct[slot + i].evaluation_index].value);
 		}
-	} else if (evaluator.m_runtime.read_memory != nullptr) {
-		if (!evaluator.m_runtime.read_memory(evaluator.m_runtime.userdata, address, words)) return false;
-	} else if (!Common::Experiments::Enabled(Common::Experiments::FaultPageDirect) ||
-	           !TryFaultPageRead(address, words.data(), words.size_bytes())) {
-		// Experiment FaultPageDirect: clean bytes of a page that faulted before (the GPU wrote
-		// others) come from the backing; the plain read would fault and wait for the GPU.
-		std::memcpy(words.data(), reinterpret_cast<const void*>(address), words.size_bytes());
+	} else if (!do_read()) {
+		return false;
 	}
 	// Descriptor and condition expressions refer back to these reads through the memo.
 	for (uint32_t i = 0; i < count; ++i) {
 		values[direct[slot + i].evaluation_index] = {words[i], evaluator.m_context.generation};
 	}
 	if (m_clean_evaluator != nullptr) {
-		if (!head.clean && Common::Experiments::Enabled(Common::Experiments::CleanFromDirect)) {
+		if (!head.clean && clean_from_direct) {
 			// Experiment CleanFromDirect: ExtractResourcePlan replaces ReadConst with its
 			// LoadAddressU32, so seed the strict evaluator's value memo too.
 			auto& clean_values = m_clean_evaluator->m_context.values;
@@ -3610,10 +3756,21 @@ void SrtWalker::ShareDirectFlat(const std::vector<uint32_t>& flat, const std::ve
 bool SrtWalker::RefreshDirectFlat(std::vector<uint32_t>& flat) {
 	const auto& direct = m_program.direct_srt_reads;
 	flat.resize(m_program.srt_reads.size());
+	const bool clean_from_direct =
+	    m_clean_evaluator != nullptr && Common::Experiments::Enabled(Common::Experiments::CleanFromDirect);
+	const bool skip_memo = m_program.direct_eval_all_unique && !m_wrote_memo &&
+	                       (m_clean_evaluator == nullptr ||
+	                        (!m_clean_evaluator->m_wrote_memo && clean_from_direct));
+	uint32_t cached_lo   = UINT32_MAX;
+	uint32_t cached_hi   = UINT32_MAX;
+	uint64_t cached_base = 0;
 	for (size_t slot = 0; slot < direct.size();) {
 		// Without batching every slot is its own read, as in the scalar walk.
 		const uint32_t count = m_runtime.batch_reads ? direct[slot].run : 1u;
-		if (!DirectReadRun(static_cast<uint32_t>(slot), count, flat)) return false;
+		if (!DirectReadRun(static_cast<uint32_t>(slot), count, flat, skip_memo, clean_from_direct,
+		                   cached_lo, cached_hi, cached_base)) {
+			return false;
+		}
 		slot += count;
 	}
 	m_direct_flat   = &flat;
@@ -3779,7 +3936,13 @@ bool SrtWalker::RefreshDirectControlFlow(std::vector<uint32_t>& flat) {
 	auto&       filled    = m_program.direct_filled;
 	flat.assign(srt_reads.size(), 0u);
 	filled.assign(srt_reads.size(), 0u);
+	const bool clean_from_direct =
+	    m_clean_evaluator != nullptr && Common::Experiments::Enabled(Common::Experiments::CleanFromDirect);
+	const bool allow_skip_memo = m_program.direct_eval_all_unique &&
+	                             (m_clean_evaluator == nullptr || clean_from_direct);
 	// Conditions below see the words of the blocks visited so far.
+	m_direct_flat   = &flat;
+	m_direct_filled = &filled;
 	ShareDirectFlat(flat, &filled);
 	m_program.active_sources = m_program.direct_cf_active;
 	auto& active  = m_program.active_sources;
@@ -3788,7 +3951,10 @@ bool SrtWalker::RefreshDirectControlFlow(std::vector<uint32_t>& flat) {
 	visited.assign(blocks.size(), 0u);
 	pending.clear();
 	pending.push_back(0u);
-	auto& predicate = m_clean_evaluator != nullptr ? *m_clean_evaluator : *this;
+	auto&    predicate   = m_clean_evaluator != nullptr ? *m_clean_evaluator : *this;
+	uint32_t cached_lo   = UINT32_MAX;
+	uint32_t cached_hi   = UINT32_MAX;
+	uint64_t cached_base = 0;
 	while (!pending.empty()) {
 		const auto index = pending.back();
 		pending.pop_back();
@@ -3797,12 +3963,24 @@ bool SrtWalker::RefreshDirectControlFlow(std::vector<uint32_t>& flat) {
 		const auto& block = blocks[index];
 		for (const auto source: block.sources) active[source] = 1u;
 		ActivateImages(block);
+		const bool skip_memo = allow_skip_memo && !m_wrote_memo &&
+		                       (m_clean_evaluator == nullptr || !m_clean_evaluator->m_wrote_memo);
 		for (uint32_t r = run_begin[index]; r < run_begin[index + 1]; ++r) {
 			const auto run = runs[r];
-			if (!DirectReadRun(run.slot, run.count, flat)) return false;
-			for (uint32_t i = 0; i < run.count; ++i) {
-				const auto offset = srt_reads[run.slot + i].flat_offset;
-				if (offset < filled.size()) filled[offset] = 1u;
+			if (!DirectReadRun(run.slot, run.count, flat, skip_memo, clean_from_direct, cached_lo,
+			                   cached_hi, cached_base)) {
+				m_direct_flat   = nullptr;
+				m_direct_filled = nullptr;
+				if (m_clean_evaluator != nullptr) {
+					m_clean_evaluator->m_direct_flat   = nullptr;
+					m_clean_evaluator->m_direct_filled = nullptr;
+				}
+				return false;
+			}
+			const auto first = srt_reads[run.slot].flat_offset;
+			if (first < filled.size()) {
+				const auto n = std::min<size_t>(run.count, filled.size() - first);
+				std::memset(filled.data() + first, 1, n);
 			}
 		}
 		uint32_t condition = 0;

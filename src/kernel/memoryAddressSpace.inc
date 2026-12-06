@@ -79,10 +79,12 @@ public:
 		}
 		m_backing_base = static_cast<uint8_t*>(backing);
 #endif
+		BumpBackingEpoch();
 	}
 
 	// Guest views outlive the alias and the handle; the address-space owner releases them.
 	~GuestBackingStore() {
+		BumpBackingEpoch();
 		for (auto& bucket: m_pages) {
 			delete[] bucket.load(std::memory_order_relaxed);
 		}
@@ -180,13 +182,19 @@ public:
 		return ok;
 	}
 
-	// Resource reads are mostly a descriptor or a few dwords: copy small power-of-two sizes inline.
+	// Resource reads are mostly a descriptor or a few dwords: copy small sizes inline to avoid
+	// CRT memcpy call overhead on hot SRT paths.
 	static void CopyGuestBytes(uint8_t* destination, const uint8_t* source, uint64_t size) {
 		switch (size) {
 			case 4: std::memcpy(destination, source, 4); return;
 			case 8: std::memcpy(destination, source, 8); return;
+			case 12: std::memcpy(destination, source, 12); return;
 			case 16: std::memcpy(destination, source, 16); return;
+			case 20: std::memcpy(destination, source, 20); return;
+			case 24: std::memcpy(destination, source, 24); return;
 			case 32: std::memcpy(destination, source, 32); return;
+			case 48: std::memcpy(destination, source, 48); return;
+			case 64: std::memcpy(destination, source, 64); return;
 			default: std::memcpy(destination, source, size); return;
 		}
 	}
@@ -199,12 +207,28 @@ public:
 		}
 		const auto page = vaddr >> PageBits;
 		if (((vaddr + size - 1u) >> PageBits) == page) {
-			const auto entry = LoadPage(page);
-			if (entry == 0) {
-				return false;
+			struct BackingPageCacheEntry {
+				const GuestBackingStore* store = nullptr;
+				uint64_t                 page  = ~uint64_t {0};
+				uint64_t                 epoch = 0;
+				const uint8_t*           base  = nullptr;
+			};
+			static constexpr size_t kCacheSlots = 128;
+			static thread_local std::array<BackingPageCacheEntry, kCacheSlots> t_cache {};
+			const auto epoch = BackingEpoch();
+			auto&      slot  = t_cache[(page ^ (page >> 7u)) & (kCacheSlots - 1u)];
+			const uint8_t* page_base = nullptr;
+			if (slot.store == this && slot.page == page && slot.epoch == epoch) {
+				page_base = slot.base;
+			} else {
+				const auto entry = LoadPage(page);
+				if (entry == 0) {
+					return false;
+				}
+				page_base = m_backing_base + (uint64_t {entry - 1u} << PageBits);
+				slot      = {this, page, epoch, page_base};
 			}
-			const auto offset = (uint64_t {entry - 1u} << PageBits) + (vaddr & PageMask);
-			CopyGuestBytes(static_cast<uint8_t*>(data), m_backing_base + offset, size);
+			CopyGuestBytes(static_cast<uint8_t*>(data), page_base + (vaddr & PageMask), size);
 			return true;
 		}
 		if (!IsBacked(vaddr, size)) {
@@ -336,6 +360,7 @@ public:
 		EXIT_IF(!UnmapViewPreservePlaceholder(reinterpret_cast<void*>(vaddr), size));
 		ClearPages(vaddr, size);
 #endif
+		BumpBackingEpoch();
 	}
 
 private:

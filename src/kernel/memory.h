@@ -198,6 +198,9 @@ bool                   IsGpuCleanRange(uint64_t vaddr, uint64_t size, bool gpu_i
 // Any thread: whether bytes of the range may be GPU-dirty (conservatively true while any download
 // is pending; see BufferCache::HasGpuDirtyBytesShared).
 bool                   HasGpuDirtyBytesShared(uint64_t vaddr, uint64_t size);
+// Any thread: combined 4 KiB page check (IsGpuReadProtected(page, 0x1000) || HasGpuDirtyBytesShared(page, 0x1000))
+// backed by a versioned thread-local cache.
+[[nodiscard]] bool     IsGpuPageUnsafeShared(uint64_t page) noexcept;
 // TryValidateCleanBacking for a range IsGpuCleanRange already passed (Dirty is never returned).
 CleanBackingCompare    CompareCleanBacking(uint64_t vaddr, const void* expected, uint64_t size);
 // The GPU thread reads through the backing on GPU-dirty pages when no image write-back is pending.

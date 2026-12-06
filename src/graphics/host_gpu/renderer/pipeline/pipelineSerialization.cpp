@@ -256,6 +256,8 @@ bool PipelineCache::LoadRecord(std::span<const uint8_t>& records) {
 			if (inserted &&
 			    !ShaderRecompiler::IR::LoadResourcePlan(plan, program->second.resource_plan)) {
 				m_program_cache.erase(program);
+	m_last_sources  = {};
+	m_ahead_sources = {};
 				return false;
 			}
 			CompilePipelineModule(m_graphics, module, spirv);

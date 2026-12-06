@@ -1379,6 +1379,13 @@ bool HasGpuDirtyBytesShared(uint64_t vaddr, uint64_t size) {
 	return IsGpuAddressRange(vaddr, size) && GetGpuResources().GetBufferCache().HasGpuDirtyBytesShared(vaddr, size);
 }
 
+bool IsGpuPageUnsafeShared(uint64_t page) noexcept {
+	if (g_gpu_resources == nullptr) {
+		return true;
+	}
+	return g_gpu_resources->IsPageUnsafeShared(page);
+}
+
 CleanBackingCompare CompareCleanBacking(uint64_t vaddr, const void* expected, uint64_t size) {
 	if (g_guest_address_space == nullptr || expected == nullptr || !Graphics::GuestRange {vaddr, size}.Valid()) {
 		return CleanBackingCompare::Unavailable;

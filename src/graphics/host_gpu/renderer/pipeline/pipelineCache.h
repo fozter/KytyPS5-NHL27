@@ -49,9 +49,10 @@ public:
 		m_bytes.clear();
 		m_failed      = false;
 		m_fail_reason = 0;
-		m_base       = t_resolve_base;
-		m_base_valid = t_resolve_base_valid;
-		m_unsafe_pages.fill(~uint64_t {0});
+		m_base        = t_resolve_base;
+		m_base_valid  = t_resolve_base_valid;
+		m_last_page   = ~uint64_t {0};
+		m_last_unsafe = false;
 	}
 	// Resolve thread, before each resolution: the last operation the execution thread finished.
 	// Reads of pages no operation after it writes (PageWriteSeq) need no check.
@@ -110,11 +111,10 @@ private:
 	uint8_t              m_fail_reason = 0; // 1 plain read, 2 strict read, 3 other (program/permutation)
 	uint64_t             m_base       = 0;
 	bool                 m_base_valid = false;
-	// The last pages Read() looked up and whether their bytes may be GPU-owned.
-	std::array<uint64_t, 8> m_unsafe_pages {~uint64_t {0}, ~uint64_t {0}, ~uint64_t {0}, ~uint64_t {0},
-	                                        ~uint64_t {0}, ~uint64_t {0}, ~uint64_t {0}, ~uint64_t {0}};
-	std::array<bool, 8>     m_unsafe_values {};
-	size_t                  m_unsafe_next = 0;
+	// Last single-page safety answer within this log; cross-draw hits use the versioned TLS cache
+	// inside IsGpuPageUnsafeShared().
+	uint64_t m_last_page   = ~uint64_t {0};
+	bool     m_last_unsafe = false;
 	inline static thread_local uint64_t t_resolve_base       = 0;
 	inline static thread_local bool     t_resolve_base_valid = false;
 };
@@ -431,6 +431,9 @@ private:
 		Program*          source = nullptr;
 	};
 	std::array<LastSource, static_cast<size_t>(ShaderType::TessellationEvaluation) + 1> m_last_sources {};
+	// 2-way MRU per stage for GetProgramAhead (protected by m_program_lock).
+	std::array<std::array<LastSource, 2>, static_cast<size_t>(ShaderType::TessellationEvaluation) + 1>
+	    m_ahead_sources {};
 	uint64_t m_lookups = 0, m_source_hits = 0, m_resource_hits = 0, m_materializations = 0, m_module_hits = 0;
 	bool     m_resource_timing        = false;
 	bool     m_batch_reads            = false;

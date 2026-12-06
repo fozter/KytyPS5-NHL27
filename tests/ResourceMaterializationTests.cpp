@@ -4047,7 +4047,7 @@ void TestDirectCfConditionCacheAndCleanFromDirect() {
     block.terminator.kind = other ? TerminatorKind::ConditionalBranch : TerminatorKind::Branch;
     block.terminator.true_block = &target;
     block.terminator.false_block = other;
-    block.condition = condition;
+    if (other) block.SetCondition(condition);
     block.AddBranch(&target);
     if (other) block.AddBranch(other);
   };
@@ -4303,6 +4303,100 @@ void TestDirectCfConditionCacheAndCleanFromDirect() {
   }
 }
 
+void TestDirectCaptureAndSpecCacheParity() {
+  using namespace Libs::Graphics::ShaderRecompiler::IR;
+  using Libs::Graphics::ShaderRecompiler::CFG::TerminatorKind;
+  struct DirectOverrideGuard {
+    ~DirectOverrideGuard() { SetDirectSrtReadsOverride(-1); }
+  } direct_guard;
+
+  Program program;
+  program.stage = Libs::Graphics::ShaderType::Pixel;
+  program.user_data_count = 2;
+  program.srt_plan_complete = program.resource_tracking_complete = true;
+  program.capture_specialization_reads = true;
+  auto &entry = AddValueBlock(program);
+  entry.terminator.kind = TerminatorKind::Return;
+  program.memory_info.push_back({.kind = ResourceKind::ScalarAddress});
+  const auto table = Value(&entry.AppendNewInst(ValueOpcode::GetAddressResource,
+      {Value(&entry.AppendNewInst(ValueOpcode::GetUserData, {Value(ScalarReg(0))})),
+       Value(&entry.AppendNewInst(ValueOpcode::GetUserData, {Value(ScalarReg(1))}))}));
+  const auto add_srt = [&](uint32_t offset, uint32_t slot) -> Value {
+    auto &inst = entry.AppendNewInst(ValueOpcode::LoadAddressU32, {table, Value(offset), Value(0u), Value(true)});
+    inst.SetFlags(MemoryFlags{.index = 0});
+    program.srt_reads.push_back({Value(&inst), slot});
+    auto &rc = entry.AppendNewInst(ValueOpcode::ReadConst,
+                                   {Value(&entry.AppendNewInst(ValueOpcode::GetSrtResource)), Value(slot)});
+    return Value(&rc);
+  };
+  DescriptorSource buf_src{.dword_count = 4u};
+  for (uint32_t i = 0; i < 4u; ++i) buf_src.dwords[i] = add_srt(i * 4u, i);
+  program.descriptor_sources.push_back(buf_src);
+  program.info.buffers.push_back({.source = 0u, .formatted = true});
+
+  DescriptorSource img_src{.dword_count = 8u};
+  for (uint32_t i = 0; i < 8u; ++i) img_src.dwords[i] = add_srt((4u + i) * 4u, 4u + i);
+  program.descriptor_sources.push_back(img_src);
+  program.info.images.push_back(
+      {.source = 1u,
+       .resource_class = ImageResourceClass::Sampled,
+       .dimension = Libs::Graphics::ShaderRecompiler::Decoder::ImageDimension::Dim2D});
+
+  auto extracted = Extract(program);
+  const auto saved = SaveResourcePlan(extracted);
+  ResourcePlan plan;
+  Check(LoadResourcePlan(saved, plan), "LoadResourcePlan round-trip failed");
+
+  struct Mem {
+    std::array<uint32_t, 12> words{};
+  } mem;
+  const auto reader = +[](void *userdata, uint64_t address, std::span<uint32_t> values) -> bool {
+    auto &m = *static_cast<Mem *>(userdata);
+    if (address < 0x4000u || address + values.size() * 4u > 0x4030u) return false;
+    std::copy_n(m.words.begin() + (address - 0x4000u) / 4u, values.size(), values.begin());
+    return true;
+  };
+  std::array<uint32_t, 2> ud{0x4000u, 0u};
+  ResourceSpecializationCache spec_cache;
+  const auto run_case = [&](uint32_t addr_lo, uint32_t stride_word, uint32_t fmt_word) {
+    mem.words.fill(0u);
+    mem.words[0] = addr_lo;
+    mem.words[1] = stride_word;
+    mem.words[2] = 256u;
+    mem.words[3] = fmt_word;
+    SrtRuntime rt_ref{
+        .user_data = ud,
+        .read_memory = reader,
+        .userdata = &mem,
+        .read_specialization_memory = reader,
+        .batch_reads = true,
+    };
+    SrtRuntime rt_fast = rt_ref;
+    rt_fast.specialization_cache = &spec_cache;
+    ResourceSnapshot snap_ref, snap_fast;
+    ResourceSpecialization spec_ref, spec_fast;
+    SetDirectSrtReadsOverride(0);
+    Check(MaterializeResources(plan, rt_ref, snap_ref, spec_ref), "reference materialize failed");
+    SetDirectSrtReadsOverride(1);
+    Check(MaterializeResources(plan, rt_fast, snap_fast, spec_fast), "direct fast materialize failed");
+    Check(snap_fast.flattened_srt == snap_ref.flattened_srt &&
+              snap_fast.buffers == snap_ref.buffers &&
+              snap_fast.images == snap_ref.images &&
+              snap_fast.specialization_reads == snap_ref.specialization_reads &&
+              spec_fast == spec_ref,
+          "direct capture + spec cache parity mismatch");
+    Check(plan.direct_descriptor_fast.size() == 2u &&
+              plan.direct_descriptor_fast[0].base_offset == 0 &&
+              plan.direct_descriptor_fast[1].base_offset == 4,
+          "expected contiguous DirectDescriptorFast metadata");
+  };
+  run_case(0x80000u, 16u << 16u, (1u << 12u) | (4u << 19u));
+  // Address-only change: hits specialization_cache.
+  run_case(0x90000u, 16u << 16u, (1u << 12u) | (4u << 19u));
+  // Stride/format change: misses specialization_cache and updates cleanly.
+  run_case(0xa0000u, 32u << 16u, (2u << 12u) | (5u << 19u));
+}
+
 int main(int argc, char **argv) {
   Common::RuntimeFlags::Refresh(true);
   // The legacy cases assert exact reader-call counts; the compiled executor merges adjacent loads.
@@ -4430,6 +4524,7 @@ int main(int argc, char **argv) {
   for (const bool mixed : {false, true}) TestIndirectImageSamplerClasses(mixed);
   TestShaderCacheRecords();
   TestDirectCfConditionCacheAndCleanFromDirect();
+  TestDirectCaptureAndSpecCacheParity();
   std::puts("ResourceMaterializationTests: all cases passed");
   return 0;
 }

@@ -418,29 +418,36 @@ bool GuestReadLog::Read(uint64_t address, void* data, uint64_t size, bool strict
 		return false;
 	}
 	const auto offset = static_cast<uint32_t>(m_bytes.size());
-	m_bytes.insert(m_bytes.end(), static_cast<const uint8_t*>(data),
-	               static_cast<const uint8_t*>(data) + size);
-	// Bytes the GPU may own (the backing holds older ones) are always checked; see StillValid. Looked
-	// up per page (a page answer covers every read in it), for the last few pages of this log.
+	const size_t new_size = static_cast<size_t>(offset) + static_cast<size_t>(size);
+	if (m_bytes.capacity() < new_size) [[unlikely]] {
+		m_bytes.reserve(std::max<size_t>(new_size, std::max<size_t>(1024u, m_bytes.capacity() * 2u)));
+	}
+	m_bytes.resize(new_size);
+	uint8_t* dst = m_bytes.data() + offset;
+	switch (size) {
+		case 4: std::memcpy(dst, data, 4); break;
+		case 8: std::memcpy(dst, data, 8); break;
+		case 12: std::memcpy(dst, data, 12); break;
+		case 16: std::memcpy(dst, data, 16); break;
+		case 20: std::memcpy(dst, data, 20); break;
+		case 24: std::memcpy(dst, data, 24); break;
+		case 32: std::memcpy(dst, data, 32); break;
+		case 48: std::memcpy(dst, data, 48); break;
+		case 64: std::memcpy(dst, data, 64); break;
+		default: std::memcpy(dst, data, static_cast<size_t>(size)); break;
+	}
+	// Bytes the GPU may own (the backing holds older ones) are always checked; see StillValid.
+	// Single-page hits use a 1-slot per-log fast path backed by a 256-slot versioned TLS cache.
 	bool       unsafe      = !m_base_valid;
 	const auto first_page  = address & ~uint64_t {0xfff};
 	const bool single_page = first_page == ((address + size - 1) & ~uint64_t {0xfff});
 	if (!unsafe && single_page) {
-		size_t found = m_unsafe_pages.size();
-		for (size_t i = 0; i < m_unsafe_pages.size(); i++) {
-			if (m_unsafe_pages[i] == first_page) {
-				found = i;
-				break;
-			}
-		}
-		if (found != m_unsafe_pages.size()) {
-			unsafe = m_unsafe_values[found];
+		if (m_last_page == first_page) {
+			unsafe = m_last_unsafe;
 		} else {
-			unsafe = Libs::LibKernel::Memory::IsGpuReadProtected(first_page, 0x1000) ||
-			         Libs::LibKernel::Memory::HasGpuDirtyBytesShared(first_page, 0x1000);
-			m_unsafe_pages[m_unsafe_next]  = first_page;
-			m_unsafe_values[m_unsafe_next] = unsafe;
-			m_unsafe_next                  = (m_unsafe_next + 1) % m_unsafe_pages.size();
+			unsafe        = Libs::LibKernel::Memory::IsGpuPageUnsafeShared(first_page);
+			m_last_page   = first_page;
+			m_last_unsafe = unsafe;
 		}
 	} else if (!unsafe) {
 		unsafe = Libs::LibKernel::Memory::IsGpuReadProtected(address, size) ||
@@ -1425,21 +1432,30 @@ const ShaderModule* PipelineCache::GetProgramAhead(const ShaderParams& params, I
 		BuildStageStaticKey(input_info, m_lookup_key.static_state);
 	};
 	make_lookup_key();
-	const auto entry = m_program_cache.find(m_lookup_key);
+	auto&    mru   = m_ahead_sources[static_cast<size_t>(stage)];
+	Program* found = nullptr;
+	if (mru[0].key != nullptr && *mru[0].key == m_lookup_key) {
+		found = mru[0].source;
+	} else if (mru[1].key != nullptr && *mru[1].key == m_lookup_key) {
+		std::swap(mru[0], mru[1]);
+		found = mru[0].source;
+	} else if (const auto entry = m_program_cache.find(m_lookup_key); entry != m_program_cache.end()) {
+		found  = &entry->second;
+		mru[1] = mru[0];
+		mru[0] = {&entry->first, found};
+	}
 	// Compute programs are compiled by the execution thread itself.
 	if constexpr (!compute) {
-		if (m_compiler && entry == m_program_cache.end() &&
-		    ahead.stages != ProgramResolution::MaxStages) {
+		if (m_compiler && found == nullptr && ahead.stages != ProgramResolution::MaxStages) {
 			m_compiler->QueueCompile(m_lookup_key, params, input_info, push_data, nullptr);
 		}
 	}
 	// Experiment DrawResolver: the other draw resolver materializes this program; wait for it
 	// without the lock (a busy entry would leave the draw to the execution thread).
 	if constexpr (!compute) {
-		if (entry != m_program_cache.end() &&
-		    entry->second.busy.load(std::memory_order_acquire) &&
+		if (found != nullptr && found->busy.load(std::memory_order_acquire) &&
 		    Common::Experiments::Enabled(Common::Experiments::DrawResolver)) {
-			const auto& waited = entry->second;
+			const auto& waited = *found;
 			UnlockPrograms();
 			while (waited.busy.load(std::memory_order_acquire)) {
 				Common::SpinPause();
@@ -1450,21 +1466,25 @@ const ShaderModule* PipelineCache::GetProgramAhead(const ShaderParams& params, I
 	}
 	// SWAPPC programs link the functions they call from guest memory: the execution thread
 	// resolves them.
-	if (entry == m_program_cache.end() || ahead.stages == ProgramResolution::MaxStages ||
-	    entry->second.call_source || entry->second.skip_dispatch ||
-	    entry->second.busy.load(std::memory_order_acquire)) {
+	if (found == nullptr || ahead.stages == ProgramResolution::MaxStages ||
+	    found->call_source || found->skip_dispatch ||
+	    found->busy.load(std::memory_order_acquire)) {
 		ahead.reads.Fail();
 		return nullptr;
 	}
 	const auto stage_index    = ahead.stages++;
 	auto&      resources      = ahead.resources[stage_index];
 	auto&      specialization = ahead.specializations[stage_index];
+	auto&      source         = *found;
 	ShaderRecompiler::IR::SrtRuntime runtime {
 	    .user_data                  = std::span(params.user_data).first(params.user_data_count),
 	    .shader_base                = params.Base(),
 	    .read_memory                = ReadAheadPlain,
 	    .userdata                   = &ahead.reads,
 	    .read_specialization_memory = ReadAheadStrict,
+	    .specialization_cache       = Common::RuntimeFlags::Current().resource_spec_cache
+	                                      ? &source.specialization_cache
+	                                      : nullptr,
 	};
 	if constexpr (compute) {
 		runtime.workgroup_counts      = input_info.workgroup_counts;
@@ -1472,8 +1492,7 @@ const ShaderModule* PipelineCache::GetProgramAhead(const ShaderParams& params, I
 	}
 	runtime.batch_reads =
 	    m_env_batch_reads || Common::Experiments::Enabled(Common::Experiments::SrtBatchReads);
-	auto& source       = entry->second;
-	bool  materialized = false;
+	bool materialized = false;
 	if (Common::Experiments::Enabled(Common::Experiments::AheadUnlocked)) {
 		source.busy.store(true, std::memory_order_release);
 		UnlockPrograms();
@@ -1484,7 +1503,6 @@ const ShaderModule* PipelineCache::GetProgramAhead(const ShaderParams& params, I
 		}
 		LockPrograms();
 		source.busy.store(false, std::memory_order_release);
-		make_lookup_key();
 	} else {
 		const PlanFlagGuard plan_guard(source.plan_busy.flag);
 		materialized = ShaderRecompiler::IR::MaterializeResources(source.resource_plan, runtime,
@@ -1513,6 +1531,7 @@ const ShaderModule* PipelineCache::GetProgramAhead(const ShaderParams& params, I
 	if (permutation == source.modules.end()) {
 		if constexpr (!compute) {
 			if (m_compiler) {
+				make_lookup_key();
 				m_compiler->QueueCompile(m_lookup_key, params, input_info, push_data,
 				                         &specialization);
 			}
@@ -1575,6 +1594,9 @@ const ShaderModule* PipelineCache::GetProgramAheadUnlocked(
 	    .read_memory                = ReadAheadPlain,
 	    .userdata                   = &ahead.reads,
 	    .read_specialization_memory = ReadAheadStrict,
+	    .specialization_cache       = Common::RuntimeFlags::Current().resource_spec_cache
+	                                      ? &source.specialization_cache
+	                                      : nullptr,
 	};
 	runtime.batch_reads =
 	    m_env_batch_reads || Common::Experiments::Enabled(Common::Experiments::SrtBatchReads);

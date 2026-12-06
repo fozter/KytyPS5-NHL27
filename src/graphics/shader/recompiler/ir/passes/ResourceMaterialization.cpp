@@ -1891,11 +1891,19 @@ static bool DerivePlanState(ResourcePlan& plan) {
 			if (!inserted) it->second = UINT32_MAX;
 		}
 	}
+	uint8_t desc_flags = 1u;
 	plan.descriptor_gathers.assign(plan.descriptor_sources.size(), {});
 	for (size_t source_index = 0; source_index < plan.descriptor_sources.size(); ++source_index) {
 		const auto& source = plan.descriptor_sources[source_index];
 		auto&       gather = plan.descriptor_gathers[source_index];
-		if (source.indirect_descriptor.has_value() || source.dword_count > gather.words.size()) continue;
+		if (source.indirect_descriptor.has_value()) {
+			desc_flags |= 2u;
+			if (source.indirect_descriptor->workgroup_axis != UINT32_MAX) {
+				desc_flags |= 4u;
+			}
+			continue;
+		}
+		if (source.dword_count > gather.words.size()) continue;
 		gather.valid = true;
 		for (uint32_t word = 0; word < source.dword_count; ++word) {
 			const auto value  = source.dwords[word].Resolve();
@@ -2024,6 +2032,7 @@ static bool DerivePlanState(ResourcePlan& plan) {
 			first += count;
 		}
 	}
+	plan.descriptor_source_flags = desc_flags;
 	if (plan.srt_plan_complete && plan.resource_tracking_complete) CompileSrtWalker(plan);
 	return true;
 }
@@ -2275,7 +2284,9 @@ static bool MaterializeResourcesCore(const ResourcePlan& program, const SrtRunti
                                      ResourceSnapshot& snapshot, ResourceSpecialization& specialization) {
 	SRT_PROF_SCOPE(SrtProf::MatTotal);
 	const Common::RuntimeFlags::EvaluationScope flags_scope;
-	FrameBreakdown::g_counters.mat_calls.fetch_add(FrameBreakdown::Enabled() ? 1u : 0u, std::memory_order_relaxed);
+	if (FrameBreakdown::Enabled()) [[unlikely]] {
+		FrameBreakdown::g_counters.mat_calls.fetch_add(1u, std::memory_order_relaxed);
+	}
 	FrameBreakdown::Timer mat_total_timer(FrameBreakdown::g_counters.mat_total_ns);
 	// Measurement only: the low-level readers feed g_spec_collect, so straight-line (tape) reads
 	// that never reach snapshot.specialization_reads are still observed.
@@ -2301,11 +2312,31 @@ static bool MaterializeResourcesCore(const ResourcePlan& program, const SrtRunti
 	if (cache != nullptr && cache->active) cache = nullptr;
 	if (cache != nullptr) {
 		if (cache->owner != &program || cache->buffers.size() != program.info.buffers.size() ||
-		    cache->images.size() != program.info.images.size()) {
+		    cache->images.size() != program.info.images.size() ||
+		    cache->default_images.size() != program.info.images.size()) {
 			cache->Reset();
 			cache->owner = &program;
 			cache->buffers.resize(program.info.buffers.size());
 			cache->images.resize(program.info.images.size());
+			cache->default_images.resize(program.info.images.size());
+			for (uint32_t i = 0; i < program.info.images.size(); ++i) {
+				const auto& image        = program.info.images[i];
+				cache->default_images[i] = {
+				    .numeric_class              = image.numeric_class,
+				    .dimension                  = image.dimension,
+				    .mip_count                  = image.mip_count,
+				    .conversion_format          = image.conversion_format,
+				    .shader_swizzle             = image.shader_swizzle,
+				    .indirect_root              = image.indirect_root,
+				    .indirect_mapping_offset    = image.indirect_mapping_offset,
+				    .indirect_search_iterations = image.indirect_search_iterations,
+				    .table                      = image.table,
+				    .table_capacity             = image.table_capacity,
+				    .table_mapping_offset       = image.table_mapping_offset,
+				    .table_entry_mask           = image.table_entry_mask,
+				    .cube                       = image.cube,
+				};
+			}
 		}
 		cache->active = true;
 		++g_specialization_cache_stats.calls;
@@ -2338,11 +2369,29 @@ static bool MaterializeResourcesCore(const ResourcePlan& program, const SrtRunti
 	const auto uses_workgroup_count = [](const DescriptorSource& source) {
 		return source.indirect_descriptor && source.indirect_descriptor->workgroup_axis != UINT32_MAX;
 	};
+	uint8_t desc_flags = program.descriptor_source_flags;
+	if (desc_flags == 0u) [[unlikely]] {
+		desc_flags = 1u;
+		for (const auto& source : program.descriptor_sources) {
+			if (source.indirect_descriptor.has_value()) {
+				desc_flags |= 2u;
+				if (source.indirect_descriptor->workgroup_axis != UINT32_MAX) {
+					desc_flags |= 4u;
+				}
+			}
+		}
+		program.descriptor_source_flags = desc_flags;
+	}
+	const bool has_indirect_descriptors   = (desc_flags & 2u) != 0u;
+	const bool has_workgroup_count_source = (desc_flags & 4u) != 0u;
 	const bool capture_reads = program.capture_specialization_reads || !program.source_reads.empty() ||
-	    (runtime.indirect_args_address != 0u &&
-	     std::ranges::any_of(program.descriptor_sources, uses_workgroup_count));
+	    (runtime.indirect_args_address != 0u && has_workgroup_count_source);
 	auto& reads = snapshot.specialization_reads;
-	reads = program.source_reads;
+	if (program.source_reads.empty()) {
+		reads.clear();
+	} else {
+		reads = program.source_reads;
+	}
 	ReadCapture capture {runtime, reads, Common::RuntimeFlags::Current().srt_source_reuse};
 	SrtRuntime observed = runtime;
 	if (capture_reads) {
@@ -2363,16 +2412,24 @@ static bool MaterializeResourcesCore(const ResourcePlan& program, const SrtRunti
 		FrameBreakdown::Timer flat_timer(FrameBreakdown::g_counters.mat_flat_ns);
 		flat_ok = WalkSrt(program, runtime, snapshot.flattened_srt, capture_reads ? &reads : nullptr);
 	} else {
-		clean_walker.emplace(program, CleanRuntime(observed));
+		const bool pass_clean = capture_reads || program.requires_specialization_memory;
+		const bool need_clean = pass_clean || program.uniform_fill.fill.words != 0 ||
+		                        has_indirect_descriptors || !program.control_flow.empty();
+		if (need_clean) {
+			clean_walker.emplace(program, CleanRuntime(observed));
+		}
 		main_walker.emplace(program, observed, program.clean_flat_slots,
-		                    capture_reads || program.requires_specialization_memory ? &*clean_walker : nullptr);
+		                    pass_clean ? &*clean_walker : nullptr);
+		if (capture_reads) {
+			main_walker->SetDirectCapture(runtime, &reads, capture.coalesce);
+		}
 		FrameBreakdown::Timer flat_timer(FrameBreakdown::g_counters.mat_flat_ns);
 		flat_ok = main_walker->RefreshFlatBuffer(snapshot.flattened_srt);
 	}
 	if (!flat_ok) {
 		return false;
 	}
-	const CleanEval clean {program, use_jit_walker ? nullptr : &*clean_walker};
+	const CleanEval clean {program, !use_jit_walker && clean_walker.has_value() ? &*clean_walker : nullptr};
 	const auto is_source_active = [&](uint32_t source) {
 		return use_jit_walker ? WalkedActive(program, source) : main_walker->IsSourceActive(source);
 	};
@@ -2473,7 +2530,9 @@ static bool MaterializeResourcesCore(const ResourcePlan& program, const SrtRunti
 				    SpecializationFail(fmt::format("descriptor evaluation source={}", source));
 			}
 			FrameBreakdown::Timer eval_timer(FrameBreakdown::g_counters.mat_eval_ns);
-			FrameBreakdown::g_counters.mat_evals.fetch_add(FrameBreakdown::Enabled() ? 1u : 0u, std::memory_order_relaxed);
+			if (FrameBreakdown::Enabled()) [[unlikely]] {
+				FrameBreakdown::g_counters.mat_evals.fetch_add(1u, std::memory_order_relaxed);
+			}
 			return (capture_reads && written ? *clean_walker : *main_walker).EvaluateDescriptor(source, value);
 		}
 		value = {};
@@ -2488,7 +2547,12 @@ static bool MaterializeResourcesCore(const ResourcePlan& program, const SrtRunti
 	timer.Step(MaterializationTimings::Phase::Buffers);
 	bool validate_buffer_keys = false;
 	snapshot.buffers.resize(program.info.buffers.size());
-	specialization.buffers.assign(program.info.buffers.size(), {});
+	const bool fast_buffer_spec = cache != nullptr && !has_indirect_descriptors;
+	if (fast_buffer_spec) {
+		specialization.buffers.resize(program.info.buffers.size());
+	} else {
+		specialization.buffers.assign(program.info.buffers.size(), {});
+	}
 	for (uint32_t i = 0; i < snapshot.buffers.size(); ++i) {
 		const auto base_index =
 		    i < program.info.buffers.size() ? i : specialization.buffers[i].indirect_root;
@@ -2554,6 +2618,7 @@ static bool MaterializeResourcesCore(const ResourcePlan& program, const SrtRunti
 			packed_stride &= ~(3u << 16u);
 		}
 		auto& buffer         = specialization.buffers[i];
+		if (fast_buffer_spec) buffer = {};
 		buffer.packed_stride = packed_stride;
 		buffer.descriptor_format =
 		    base.formatted ? descriptor.Format() : Prospero::BufferFormat::kInvalid;
@@ -2573,27 +2638,36 @@ static bool MaterializeResourcesCore(const ResourcePlan& program, const SrtRunti
 	}
 	timer.Step(MaterializationTimings::Phase::Images);
 	snapshot.images.resize(program.info.images.size());
-	specialization.images.resize(program.info.images.size());
-	auto previous_tables = std::move(snapshot.image_tables);
-	snapshot.image_tables.clear();
+	if (cache != nullptr) {
+		specialization.images = cache->default_images;
+	} else {
+		specialization.images.resize(program.info.images.size());
+	}
+	decltype(snapshot.image_tables) previous_tables;
+	if (!snapshot.image_tables.empty()) {
+		previous_tables = std::move(snapshot.image_tables);
+		snapshot.image_tables.clear();
+	}
 	std::vector<uint32_t> table_mappings;
 	for (uint32_t i = 0; i < program.info.images.size(); ++i) {
 		const auto& image = program.info.images[i];
-		specialization.images[i] = {
-		    .numeric_class = image.numeric_class,
-		    .dimension = image.dimension,
-		    .mip_count = image.mip_count,
-		    .conversion_format = image.conversion_format,
-		    .shader_swizzle = image.shader_swizzle,
-		    .indirect_root = image.indirect_root,
-		    .indirect_mapping_offset = image.indirect_mapping_offset,
-		    .indirect_search_iterations = image.indirect_search_iterations,
-		    .table = image.table,
-		    .table_capacity = image.table_capacity,
-		    .table_mapping_offset = image.table_mapping_offset,
-		    .table_entry_mask = image.table_entry_mask,
-		    .cube = image.cube,
-		};
+		if (cache == nullptr) {
+			specialization.images[i] = {
+			    .numeric_class = image.numeric_class,
+			    .dimension = image.dimension,
+			    .mip_count = image.mip_count,
+			    .conversion_format = image.conversion_format,
+			    .shader_swizzle = image.shader_swizzle,
+			    .indirect_root = image.indirect_root,
+			    .indirect_mapping_offset = image.indirect_mapping_offset,
+			    .indirect_search_iterations = image.indirect_search_iterations,
+			    .table = image.table,
+			    .table_capacity = image.table_capacity,
+			    .table_mapping_offset = image.table_mapping_offset,
+			    .table_entry_mask = image.table_entry_mask,
+			    .cube = image.cube,
+			};
+		}
 		const auto* source = Source(program, image.source);
 		if (source == nullptr) {
 			return false;
@@ -3246,7 +3320,9 @@ template <class S, class P> void IoPlan(S& io, P& plan) {
 	       evaluation_value_count, active_sources, active_images, init_active_images,
 	       has_block_images, visited_blocks, reachable_blocks, pending_blocks,
 	       material_keys, srt_evaluation_indices, direct_srt_state, direct_srt_reads,
-	       direct_descriptor_offsets, direct_filled, direct_cf_runs, direct_cf_run_begin,
+	       direct_eval_to_flat, direct_max_user_data, direct_eval_all_unique,
+	       direct_descriptor_offsets, direct_descriptor_fast, descriptor_source_flags, direct_filled,
+	       direct_cf_runs, direct_cf_run_begin,
 	       direct_cf_active, direct_cf_batch, direct_cf_valid, direct_cf_conditions, srt_tapes,
 	       cfg_srt_tapes, srt_tape_values, cfg_traces, cfg_trace_scratch, compiled_nocfg, compiled_cfg,
 	       source_reuse_plans, source_reuse_last, source_reuse_valid, selector_keys] = plan;

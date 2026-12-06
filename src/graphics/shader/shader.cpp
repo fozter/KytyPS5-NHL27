@@ -478,6 +478,13 @@ public:
 		EXIT_IF(m_size == m_words.size());
 		m_words[m_size++] = word;
 	}
+	void push_words(const uint32_t* data, uint32_t count) {
+		EXIT_IF(count > m_words.size() - m_size);
+		if (count != 0) {
+			std::memcpy(m_words.data() + m_size, data, static_cast<size_t>(count) * sizeof(uint32_t));
+			m_size += count;
+		}
+	}
 	void insert(std::initializer_list<uint32_t> words) {
 		for (const auto word: words) {
 			push_back(word);
@@ -498,10 +505,60 @@ private:
 	uint32_t                  m_size = 0;
 };
 
-void AppendBdaGroupOptions(StaticKeyBuilder& words) {
-	if (ShaderBdaGroupCoalesce()) words.push_back(0x42444331u);
-	if (ShaderBdaGroupHelpers()) words.push_back(0x42444832u);
-	if (ShaderBdaGroupWideLoads()) words.push_back(0x42445731u);
+// All stage static keys end with the same process/device/experiment codegen words.
+// Caching them per thread keyed on (Experiments::Mask, device capability bits) avoids
+// ~35 helper checks and atomic loads on every single draw/dispatch stage key build.
+void AppendCachedCodegenOptions(StaticKeyBuilder& words, bool include_lds_lane_slots) {
+	struct CachedTail {
+		uint64_t                exp_mask = ~uint64_t {0};
+		uint32_t                dev_bits = ~uint32_t {0};
+		std::array<uint32_t, 16> gfx_words {};
+		uint32_t                gfx_count = 0;
+		std::array<uint32_t, 16> cs_words {};
+		uint32_t                cs_count = 0;
+	};
+	static thread_local CachedTail cache {};
+	const uint64_t exp_mask = Common::Experiments::Mask();
+	const uint32_t dev_bits =
+	    (static_cast<uint32_t>(g_shader_native_fp16.load(std::memory_order_relaxed)) << 0u) |
+	    (static_cast<uint32_t>(g_shader_robust_buffer_access2.load(std::memory_order_relaxed)) << 1u) |
+	    (static_cast<uint32_t>(g_shader_native_pkrtz.load(std::memory_order_relaxed)) << 2u) |
+	    (static_cast<uint32_t>(g_shader_early_late_tests.load(std::memory_order_relaxed)) << 3u) |
+	    (static_cast<uint32_t>(g_shader_ftz32.load(std::memory_order_relaxed)) << 4u) |
+	    (static_cast<uint32_t>(g_shader_storage_align4.load(std::memory_order_relaxed)) << 5u) |
+	    (static_cast<uint32_t>(g_shader_robust_buffer2.load(std::memory_order_relaxed)) << 6u) |
+	    ((g_shader_native_fp16_modes.load(std::memory_order_relaxed) & 0xffu) << 8u);
+	if (cache.exp_mask != exp_mask || cache.dev_bits != dev_bits) [[unlikely]] {
+		const auto build = [](std::array<uint32_t, 16>& out, uint32_t& count, bool with_lds) {
+			count = 0;
+			const auto push = [&](uint32_t w) { out[count++] = w; };
+			push(ShaderFloatCodegenKey());
+			push(static_cast<uint32_t>(ShaderExecSelects()));
+			if (with_lds) push(static_cast<uint32_t>(ShaderLdsLaneSlots()));
+			if (ShaderFastMinMax()) push(0x464d4d31u);
+			if (ShaderNanClamp()) push(0x4e434c31u);
+			if (ShaderSkipBoundsChecks()) push(0x53424331u);
+			if (ShaderF16LoadOpt()) push(0x4631364cu);
+			if (ShaderBdaGroupCoalesce()) push(0x42444331u);
+			if (ShaderBdaGroupHelpers()) push(0x42444832u);
+			if (ShaderBdaGroupWideLoads()) push(0x42445731u);
+			if (ShaderRecompiler::Spirv::HalfVectorEnabled()) push(0x48564331u);
+			if (ShaderRecompiler::Spirv::LaneDemandEnabled()) push(0x4c444d32u);
+			if (ShaderRecompiler::Spirv::LaneRegionsEnabled()) {
+				push(0x4c524730u + static_cast<uint32_t>(ShaderRecompiler::Spirv::LaneRegionsMode()) + 0x10u);
+			}
+			if (ShaderRecompiler::Spirv::FastDenormEnabled()) push(0x46444e31u);
+		};
+		build(cache.gfx_words, cache.gfx_count, true);
+		build(cache.cs_words, cache.cs_count, false);
+		cache.exp_mask = exp_mask;
+		cache.dev_bits = dev_bits;
+	}
+	if (include_lds_lane_slots) {
+		words.push_words(cache.gfx_words.data(), cache.gfx_count);
+	} else {
+		words.push_words(cache.cs_words.data(), cache.cs_count);
+	}
 }
 
 // The part of each raw buffer format a vertex module depends on: its channel count and, for
@@ -536,20 +593,7 @@ void BuildStageStaticKey(const ShaderVertexInputInfo& info, std::vector<uint32_t
 	words.push_back(info.wave_size | (uint32_t {ShaderFlushF16Inputs(info.float_mode)} << 8u));
 	words.push_back(info.scratch_size_dwords);
 	words.push_back(info.lds_size_dwords);
-	words.push_back(ShaderFloatCodegenKey());
-	words.push_back(static_cast<uint32_t>(ShaderExecSelects()));
-	words.push_back(static_cast<uint32_t>(ShaderLdsLaneSlots()));
-	if (ShaderFastMinMax()) words.push_back(0x464d4d31u);
-	if (ShaderNanClamp()) words.push_back(0x4e434c31u);
-	if (ShaderSkipBoundsChecks()) words.push_back(0x53424331u);
-	if (ShaderF16LoadOpt()) words.push_back(0x4631364cu);
-	AppendBdaGroupOptions(words);
-	if (ShaderRecompiler::Spirv::HalfVectorEnabled()) words.push_back(0x48564331u);
-	if (ShaderRecompiler::Spirv::LaneDemandEnabled()) words.push_back(0x4c444d32u);
-	if (ShaderRecompiler::Spirv::LaneRegionsEnabled()) {
-		words.push_back(0x4c524730u + static_cast<uint32_t>(ShaderRecompiler::Spirv::LaneRegionsMode()) + 0x10u);
-	}
-	if (ShaderRecompiler::Spirv::FastDenormEnabled()) words.push_back(0x46444e31u);
+	AppendCachedCodegenOptions(words, true);
 	words.push_back(info.pa_cl_vs_out_cntl);
 	words.push_back(info.user_clip_planes);
 	words.push_back(info.indirect_offsets.vertex | (uint32_t {info.indirect_offsets.instance} << 8u) |
@@ -654,20 +698,7 @@ void BuildStageStaticKey(const ShaderPixelInputInfo& info, std::vector<uint32_t>
 	}
 	words.insert(std::begin(info.interpolator_settings),
 	             std::begin(info.interpolator_settings) + info.input_num);
-	words.push_back(ShaderFloatCodegenKey());
-	words.push_back(static_cast<uint32_t>(ShaderExecSelects()));
-	words.push_back(static_cast<uint32_t>(ShaderLdsLaneSlots()));
-	if (ShaderFastMinMax()) words.push_back(0x464d4d31u);
-	if (ShaderNanClamp()) words.push_back(0x4e434c31u);
-	if (ShaderSkipBoundsChecks()) words.push_back(0x53424331u);
-	if (ShaderF16LoadOpt()) words.push_back(0x4631364cu);
-	AppendBdaGroupOptions(words);
-	if (ShaderRecompiler::Spirv::HalfVectorEnabled()) words.push_back(0x48564331u);
-	if (ShaderRecompiler::Spirv::LaneDemandEnabled()) words.push_back(0x4c444d32u);
-	if (ShaderRecompiler::Spirv::LaneRegionsEnabled()) {
-		words.push_back(0x4c524730u + static_cast<uint32_t>(ShaderRecompiler::Spirv::LaneRegionsMode()) + 0x10u);
-	}
-	if (ShaderRecompiler::Spirv::FastDenormEnabled()) words.push_back(0x46444e31u);
+	AppendCachedCodegenOptions(words, true);
 	words.CopyTo(key);
 }
 
@@ -685,19 +716,7 @@ void BuildStageStaticKey(const ShaderComputeInputInfo& info, std::vector<uint32_
 		words.push_back(static_cast<uint32_t>(info.group_id[i]));
 	}
 	words.push_back(static_cast<uint32_t>(info.tg_size_en));
-	words.push_back(ShaderFloatCodegenKey());
-	words.push_back(static_cast<uint32_t>(ShaderExecSelects()));
-	if (ShaderFastMinMax()) words.push_back(0x464d4d31u);
-	if (ShaderNanClamp()) words.push_back(0x4e434c31u);
-	if (ShaderSkipBoundsChecks()) words.push_back(0x53424331u);
-	if (ShaderF16LoadOpt()) words.push_back(0x4631364cu);
-	AppendBdaGroupOptions(words);
-	if (ShaderRecompiler::Spirv::HalfVectorEnabled()) words.push_back(0x48564331u);
-	if (ShaderRecompiler::Spirv::LaneDemandEnabled()) words.push_back(0x4c444d32u);
-	if (ShaderRecompiler::Spirv::LaneRegionsEnabled()) {
-		words.push_back(0x4c524730u + static_cast<uint32_t>(ShaderRecompiler::Spirv::LaneRegionsMode()) + 0x10u);
-	}
-	if (ShaderRecompiler::Spirv::FastDenormEnabled()) words.push_back(0x46444e31u);
+	AppendCachedCodegenOptions(words, false);
 	words.CopyTo(key);
 }
 

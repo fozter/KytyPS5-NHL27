@@ -71,6 +71,8 @@ public:
 	[[nodiscard]] bool IsWatched(uint64_t vaddr) const;
 	// Whether reads of the page holding vaddr fault (it holds GPU-written bytes not downloaded).
 	[[nodiscard]] bool IsReadWatched(uint64_t vaddr) const;
+	// Advances whenever any page gains or loses its read watcher.
+	[[nodiscard]] uint64_t ReadWatchVersion() const noexcept;
 
 	template <bool track, bool is_read = false>
 	void UpdatePageWatchers(uint64_t vaddr, uint64_t size);

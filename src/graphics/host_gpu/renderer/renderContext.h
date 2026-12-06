@@ -109,6 +109,9 @@ public:
 	}
 	// Whether a read of the range would fault on a page holding GPU-written bytes. Any thread.
 	[[nodiscard]] bool IsReadProtected(uint64_t vaddr, uint64_t size) const noexcept;
+	// Combined per-4KiB-page check (IsReadProtected || HasGpuDirtyBytesShared) with a versioned
+	// thread-local cache for ahead resource resolution. Any thread.
+	[[nodiscard]] bool IsPageUnsafeShared(uint64_t page) const noexcept;
 	// Advances whenever a range is mapped or unmapped.
 	[[nodiscard]] uint64_t MappedRangesVersion() const noexcept;
 	void               MapMemory(uint64_t vaddr, uint64_t size);

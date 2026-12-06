@@ -899,9 +899,23 @@ struct ResourcePlan {
 	enum class DirectSrtState : uint8_t { Unknown, Direct, Unsupported };
 	mutable DirectSrtState             direct_srt_state = DirectSrtState::Unknown;
 	mutable std::vector<DirectSrtRead> direct_srt_reads;
+	// Dense map from Inst evaluation_index -> flat_offset for unique direct SRT reads (-1 = none).
+	// Lets EvaluateWide read direct SRT words straight from m_direct_flat without per-run memo scatter.
+	mutable std::vector<int32_t>       direct_eval_to_flat;
+	mutable uint32_t                   direct_max_user_data   = 0;
+	mutable bool                       direct_eval_all_unique = false;
 	// Per descriptor source, 8 entries: the flat offset a dword copies (ReadConst of one slot),
 	// or -1 when the dword needs the IR walk. Built with direct_srt_reads.
 	mutable std::vector<int32_t>       direct_descriptor_offsets;
+	// Fast summary per descriptor source when all dword_count words sit contiguously in flat.
+	struct DirectDescriptorFast {
+		int32_t base_offset = -1; // >= 0 iff all dword_count words are contiguous at [base_offset, base_offset+dword_count)
+		uint8_t dword_count = 0;
+	};
+	mutable std::vector<DirectDescriptorFast> direct_descriptor_fast;
+	// Precomputed in DerivePlanState (or lazily on first materialization):
+	// bit 0 = initialized, bit 1 = has indirect descriptors, bit 2 = has workgroup count source.
+	mutable uint8_t                    descriptor_source_flags = 0;
 	// Flat slots a direct refresh filled (plans with control flow skip unreached blocks).
 	mutable std::vector<uint8_t>       direct_filled;
 	// Direct plans with control flow: each block's read runs (direct_cf_run_begin has one entry

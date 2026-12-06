@@ -570,6 +570,10 @@ bool PageManager::IsReadWatched(uint64_t vaddr) const {
 	return watched;
 }
 
+uint64_t PageManager::ReadWatchVersion() const noexcept {
+	return m_impl->read_watch_version.load(std::memory_order_acquire);
+}
+
 template <bool track, bool is_read>
 void PageManager::UpdatePageWatchers(uint64_t vaddr, uint64_t size) {
 	m_impl->UpdatePageWatchers<track, is_read>(vaddr, size);

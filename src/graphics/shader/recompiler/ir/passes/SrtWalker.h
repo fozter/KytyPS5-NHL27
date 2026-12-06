@@ -255,6 +255,10 @@ public:
 	bool EvaluateDescriptor(uint32_t source, DescriptorValue& result);
 	// Refreshes reachable scalar reads and active descriptor sources in one walk.
 	bool RefreshFlatBuffer(std::vector<uint32_t>& flat);
+	// Direct SRT fast path: bypasses the CaptureOrdinaryRead/CaptureStrictRead wrapper bounce
+	// when fixture recording is off, invoking raw_runtime's readers directly and appending ranges inline.
+	void SetDirectCapture(const SrtRuntime& raw_runtime,
+	                      std::vector<std::pair<uint64_t, uint64_t>>* ranges, bool coalesce) noexcept;
 	bool IsSourceActive(uint32_t source) const;
 	bool IsImageActive(uint32_t image) const;
 
@@ -271,7 +275,9 @@ private:
 	bool RefreshDirectFlat(std::vector<uint32_t>& flat);
 	bool RefreshDirectControlFlow(std::vector<uint32_t>& flat);
 	void BuildDirectCfRuns(bool batch);
-	bool DirectReadRun(uint32_t slot, uint32_t count, std::vector<uint32_t>& flat);
+	bool DirectReadRun(uint32_t slot, uint32_t count, std::vector<uint32_t>& flat,
+	                   bool skip_memo, bool clean_from_direct, uint32_t& cached_lo,
+	                   uint32_t& cached_hi, uint64_t& cached_base);
 	// Lets the strict evaluator take resource-table words the direct reads fetched.
 	void ShareDirectFlat(const std::vector<uint32_t>& flat, const std::vector<uint8_t>* filled);
 	size_t TryScalarReadBatch(std::span<const Value> values, bool strict,
@@ -306,6 +312,14 @@ private:
 	const std::vector<uint32_t>*     m_direct_flat = nullptr;
 	// When set, only these flat slots were filled by the direct refresh.
 	const std::vector<uint8_t>*      m_direct_filled = nullptr;
+	// Set once EvaluateWide writes into m_context.values for this walker's generation.
+	bool                             m_wrote_memo = false;
+	// Optional direct-capture bypass for DirectReadRun (avoids CaptureOrdinaryRead indirect bounce).
+	SrtMemoryReader                  m_direct_raw_read_memory = nullptr;
+	SrtMemoryReader                  m_direct_raw_read_strict = nullptr;
+	void*                            m_direct_raw_userdata    = nullptr;
+	std::vector<std::pair<uint64_t, uint64_t>>* m_direct_capture_ranges = nullptr;
+	bool                             m_direct_capture_coalesce = false;
 	bool                             m_skip_tape = false;
 	bool                             m_cfg_verifying = false;
 	bool                             m_cfg_tape_enabled = false;

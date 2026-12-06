@@ -91,7 +91,8 @@ struct ResourceSpecializationCache {
 	bool active = false; // A nested materialization falls back instead of sharing mutable entries.
 	std::vector<BufferEntry> buffers;
 	std::vector<ImageEntry> images;
-	void Reset() { owner = nullptr; active = false; buffers.clear(); images.clear(); }
+	std::vector<ResourceSpecialization::Image> default_images;
+	void Reset() { owner = nullptr; active = false; buffers.clear(); images.clear(); default_images.clear(); }
 };
 
 struct ResourceSpecializationCacheStats {
