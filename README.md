@@ -5,6 +5,11 @@ A working fork of [KytyPS5](https://github.com/KytyPS5/KytyPS5) focused exclusiv
 is `nhl27`, rebased onto upstream KytyPS5 `main` (through `d3e32515`) and the
 [pengui07/KytyPS5-nhl](https://github.com/pengui07/KytyPS5-nhl) performance/rendering base.
 
+> [!NOTE]
+> This fork is currently **only tested on and optimized for an NVIDIA RTX 3060 Ti (Windows 11,
+> Wave32)**. Performance tuning, shader flags, and stability have not been verified on AMD, Intel,
+> or other NVIDIA GPU architectures, so results on other hardware may vary.
+
 > [!IMPORTANT]
 > Not affiliated with Sony Interactive Entertainment, PlayStation, or Electronic Arts. No game files
 > or copyrighted system software are distributed. Use only game files that you have obtained legally.
