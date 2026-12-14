@@ -14,9 +14,9 @@ is `nhl27`, rebased onto upstream KytyPS5 `main` (through `d3e32515`) and the
 | Area | NHL 27 (`PPSA34063`) |
 | --- | --- |
 | Boots to menus | Yes |
-| Franchise / Play Now / ONES menus | Yes |
+| Franchise / Play Now menus | Yes |
 | Loads into full matches & periods | Yes (~50–54 s warm startup with pipeline cache) |
-| Player / arena lighting & strand hair | Working (front-face encoding, HTile/stencil & hair fixes; ONES outdoor exposure fixed with `--readback-linear-images true`) |
+| Player / arena lighting & strand hair | Working (front-face encoding, HTile/stencil & hair fixes) |
 | Commentary audio | Working (AJM Opus multistream); minor volume normalization / occasional garbled lines |
 | Save / profile & multi-controller | Working |
 
@@ -49,7 +49,6 @@ NVIDIA driver 621.47):
 
 - **Rendering & lighting:**
   - Front-face input follows `SPI_BARYC_CNTL.FRONT_FACE_ALL_BITS` (integer `1/0` instead of float `±1`), fixing dark direct lighting on players and ice (found by Cryan).
-  - Readback of GPU-written linear images (`--readback-linear-images true`) fixes ONES outdoor overexposure.
   - Strand-hair, HTile/stencil ownership, transient GC pool clobber, DCC/CMASK color-clear fallback (`KYTY_GPU_COLOR_CLEAR=0`), and single-wave Workgroup LDS synchronization fixes.
   - D16 depth sampled as R16, D32 depth-compare placeholders, BC6H storage-write redirect, and optional FSR1/FSR3 presentation hooks.
 - **Commentary audio:**
@@ -74,8 +73,6 @@ kyty_emulator.exe --game "D:\PS5_GAMES\NHL27\NHL27_PPSA34063.zar" --screen-width
 ```
 
 - You can pass either a `.zar` dump or a directory / `eboot.bin` path to `--game`.
-- Add `--readback-linear-images true` when playing **ONES** outdoor mode (defaults to `false` in
-  `src/common/emulatorConfig.h`; disabling readback leaves ONES outdoor exposure severely washed out).
 - Disable third-party overlay layers if they interfere with Vulkan timing or stability:
   `VK_LOADER_LAYERS_DISABLE=VK_LAYER_RTSS,VK_LAYER_OBS_HOOK`.
 
